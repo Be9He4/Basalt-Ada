@@ -131,8 +131,8 @@ private:
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
 
 /// The device bytes a session's drafter takes for `context` positions with a tap of `tap_rows` rows (0 without a drafter).
-/// A session's drafter bytes (its caches and its steps' scratch), the shared tap aside.
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context);
+/// When `bounded_full` is true, the full-attention layer uses a bounded ring instead of growing with `context`.
+uint64_t dspark_session_bytes(const Pack& pack, int64_t context, bool bounded_full = false);
 /// The tap of `tap_rows` rows: the target's features of a call's rows, which every session's commit reads (one shared).
 uint64_t dspark_tap_bytes(int tap_rows);
 
@@ -149,8 +149,9 @@ public:
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
     /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes). `backed` > 0: the full layers' caches reserve the context and
     /// back only the cells of the first `backed` positions (and a block past them), growing with the target's (ensure).
+    /// `bounded_full`: cap any non-SWA layer at a fixed ring (kDsFullCapZha) so long contexts fit in small VRAM.
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-              int64_t backed, std::string& err);
+              int64_t backed, std::string& err, bool bounded_full = false);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
     bool dumping() const { return dump_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
@@ -218,6 +219,7 @@ private:
     struct Cache {
         uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width], position p at cell p % cap
         int64_t cap = 0;
+        int64_t window = 0;
         bool ring = false;
     };
     void* dev(size_t bytes, bool& ok);

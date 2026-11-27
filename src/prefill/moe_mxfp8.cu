@@ -38,6 +38,7 @@ void ck(const char* what) {
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC >= 89
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -56,6 +57,7 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +65,27 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+    float f[4] = {0.f, 0.f, 0.f, 0.f};
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31, tig = lane & 3;
+    const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, lane & ~1);
+    const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, (lane & ~1) | 1);
+    const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, tig * 8);
+    const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
+    auto ue = [](unsigned u) -> float { return u ? __uint_as_float(u << 23) : 0.0f; };
+    const float fa0 = ue((sa0 >> (KS * 8)) & 0xffu);
+    const float fa1 = ue((sa1 >> (KS * 8)) & 0xffu);
+    const float fb0 = ue((sb0 >> (KS * 8)) & 0xffu);
+    const float fb1 = ue((sb1 >> (KS * 8)) & 0xffu);
+    c[0] += f[0] * (fa0 * fb0);
+    c[1] += f[1] * (fa0 * fb1);
+    c[2] += f[2] * (fa1 * fb0);
+    c[3] += f[3] * (fa1 * fb1);
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -458,5 +481,19 @@ void run(const Product& p, void* stream) {
     else                         gemm_kernel<false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
 }
+
+#else  // BASALT_CUDA_CC < 100
+}  // namespace
+
+size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
+static void no_mxfp8(const char* what) {
+    basalt::log::error("basalt", "prefill mxfp8: %s requires sm_100+ (Blackwell)", what);
+    std::exit(1);
+}
+void plan_blocks(const int32_t*, int, int32_t*, void*) { no_mxfp8("plan_blocks"); }
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) { no_mxfp8("quantize_tokens"); }
+void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) { no_mxfp8("quantize_f16"); }
+void run(const Product&, void*) { no_mxfp8("run"); }
+#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::mxfp8

@@ -48,11 +48,15 @@ constexpr int kSlice = 8;                  // rows of one commit step (MMVQ's wi
 constexpr int kRingExtra = 64;             // a sliding-window layer's ring: its window, a block and a window's rows past it
 constexpr int kDumpBlocks = 24;            // blocks --diag-dump writes
 constexpr int kFp4Mats = 7;                // a layer's block products in NVFP4 planes: q, k, v, o, gate, up, down
+constexpr int64_t kDsFullCapZha = 8192;    // bounded full-attention ring capacity when ZHA is active
 
 uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34; }
 
 int64_t ring_cells(const DsparkGeometry& d) { return (int64_t) d.window + kRingExtra; }
 int64_t full_cells(int64_t context) { return context + kDsBlock; }
+int64_t dspark_full_cap(int64_t context, bool bounded_full) {
+    return bounded_full ? std::min<int64_t>(context, kDsFullCapZha) + kRingExtra : full_cells(context);
+}
 
 bk::RopeSpec rope_of(const DsparkGeometry& d) {
     bk::RopeSpec r;
@@ -317,21 +321,21 @@ DsHead DsparkWeights::head_args() const {
 
 uint64_t dspark_tap_bytes(int tap_rows) { return 4ull * (uint64_t) std::max(tap_rows, kSlice) * kE * 4; }
 
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context) {
+uint64_t dspark_session_bytes(const Pack& pack, int64_t context, bool bounded_full) {
     if (pack.dflash2.present) return dflash2_session_bytes(pack);
     const DsparkGeometry& d = pack.dspark;
     if (!d.present) return 0;
     const uint64_t E = kE;
     uint64_t n = (kFrRing * E + 3 * kDsRank + E + kDsBlock) * 4 + 1024;
     for (int l = 0; l < d.n_layers; ++l)
-        n += 2ull * (uint64_t) (d.swa[(size_t) l] ? ring_cells(d) : full_cells(context)) * kKV * 2;
+        n += 2ull * (uint64_t) (d.swa[(size_t) l] ? ring_cells(d) : dspark_full_cap(context, bounded_full)) * kKV * 2;
     return n;
 }
 
 const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t context, std::string& err) const {
     auto* self = const_cast<DsparkWeights*>(this);
     SharedScratch& s = self->shared_scr_;
-    const int64_t want_cells = std::max(ring_cells(geo), full_cells(context));
+    const int64_t want_cells = std::max(ring_cells(geo), context);
     if (s.mix != nullptr && s.att_cells >= want_cells) return &s;
     const size_t E = kE, V = (size_t) n_vocab, ff = (size_t) geo.n_ff, R = kDsBlock;
     bool ok = true;
@@ -422,7 +426,7 @@ void* DsparkHook::dev(size_t bytes, bool& ok) {
 }
 
 bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-                      int64_t backed, std::string& err) {
+                      int64_t backed, std::string& err, bool bounded_full) {
     if (!w) return true;
     if (w->df2) {
         tap_rows_ = std::max(tap_rows, kSlice);
@@ -433,7 +437,8 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     }
     const DsparkGeometry& d = w->geo;
     const size_t E = kE;
-    const auto* scr = w->ensure_shared_scratch(context, err);
+    const int64_t full_want = dspark_full_cap(context, bounded_full);
+    const auto* scr = w->ensure_shared_scratch(full_want, err);
     if (!scr) return false;
     bool ok = true;
     {
@@ -441,9 +446,9 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
         size_t need = align256(kFrRing * E * 4) + align256(2 * kDsRank * 4) + align256(kDsRank * 4) +
                       align256(4) + align256(kDsBlock * 4) + align256(kDsBlock * 4);
         for (int l = 0; l < d.n_layers; ++l) {
-            const bool ring = d.swa[(size_t) l];
+            const bool ring = d.swa[(size_t) l] || bounded_full;
             if (ring || backed <= 0) {
-                const int64_t cap = ring ? ring_cells(d) : full_cells(context);
+                const int64_t cap = d.swa[(size_t) l] ? ring_cells(d) : full_want;
                 need += 2 * align256((size_t) cap * kKV * 2);
             }
         }
@@ -473,8 +478,10 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     cache_.assign((size_t) d.n_layers, Cache{});
     for (int l = 0; l < d.n_layers; ++l) {
         Cache& c = cache_[(size_t) l];
-        c.ring = d.swa[(size_t) l];
-        c.cap = c.ring ? ring_cells(d) : full_cells(context);
+        const bool swa = d.swa[(size_t) l];
+        c.ring = swa || bounded_full;
+        c.window = swa ? (int64_t) d.window : std::min<int64_t>(context, kDsFullCapZha);
+        c.cap = swa ? ring_cells(d) : full_want;
         if (!c.ring && backed > 0) {   // the range reserved, the first positions' cells backed
             for (int j = 0; j < 2; ++j) {
                 auto a = std::make_unique<core::ElasticArray>();
@@ -777,7 +784,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
             if (k > 0) {
                 const Cache& c = cache_[(size_t) k - 1];
                 // a sliding-window layer sees its window before the block, the full one every position, and both the block
-                const int64_t window = c.ring ? (int64_t) d.window + 1 : pos + kDsBlock;
+                const int64_t window = c.ring ? c.window + 1 : pos + kDsBlock;
                 // the splits from the cells the block reads, not from the scratch's capacity (this call is not captured): a
                 // short context runs few splits; the drafts only shape the speed
                 const int64_t cells = pos + kDsBlock - std::max<int64_t>(0, pos - window + 1) + 64;

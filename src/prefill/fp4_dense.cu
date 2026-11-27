@@ -52,7 +52,7 @@ void ck(cudaError_t e, const char* what) {
 }
 
 // ------------------------------------------------------------------------------------------------- device
-
+#if BASALT_CUDA_CC >= 100
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
@@ -671,7 +671,8 @@ void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) {
-    return (size_t) rows * (size_t) (cols / 2) + (size_t) padded(rows) * (size_t) (cols / 16);
+    const int64_t pad = (rows + kBT - 1) / kBT * kBT;
+    return (size_t) rows * (size_t) (cols / 2) + (size_t) pad * (size_t) (cols / 16);
 }
 
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
@@ -781,5 +782,26 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
 }
+
+#else  // BASALT_CUDA_CC < 100
+}  // namespace
+
+size_t act_bytes(int64_t rows, int64_t cols) {
+    const int64_t pad = (rows + kBT - 1) / kBT * kBT;
+    return (size_t) rows * (size_t) (cols / 2) + (size_t) pad * (size_t) (cols / 16);
+}
+static void no_fp4_dense(const char* what) {
+    basalt::log::error("basalt", "fp4 dense: %s requires sm_100+ (Blackwell)", what);
+    std::exit(1);
+}
+void quantize(const float*, int64_t, int64_t, int64_t, void*, float*, void*) { no_fp4_dense("quantize"); }
+void quantize_amax(const uint16_t*, const float*, int64_t, int64_t, int64_t, void*, float*, void*) { no_fp4_dense("quantize_amax"); }
+void rms_norm_quantize(const float*, const float*, float, int64_t, int64_t, void*, float*, float*, void*) { no_fp4_dense("rms_norm_quantize"); }
+void product(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, float*, int64_t, bool, void*) { no_fp4_dense("product"); }
+void product_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { no_fp4_dense("product_bf16"); }
+void product_add_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { no_fp4_dense("product_add_bf16"); }
+void rms_norm_quantize(const uint16_t*, const float*, float, int64_t, int64_t, void*, float*, uint16_t*, void*) { no_fp4_dense("rms_norm_quantize_bf16"); }
+void swiglu(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*, float*) { no_fp4_dense("swiglu"); }
+#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::fp4_dense

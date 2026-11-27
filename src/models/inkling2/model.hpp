@@ -7,6 +7,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "models/inkling2/copy_heat.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/split_hooks.hpp"
@@ -15,10 +16,12 @@
 #include "models/inkling2/spill.hpp"
 #include "models/inkling2/vision_encoder.hpp"   // [vision]
 #include "models/inkling2/wide_chunk.hpp"
+#include "models/inkling2/zha_state.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,6 +42,7 @@ struct LayerWeights {
     const float* attn_norm = nullptr;        ///< sliding-window layers
     const float* q_norm = nullptr, *k_norm = nullptr, *v_norm = nullptr;   ///< full layers
     const float* q_clip = nullptr, *r_clip = nullptr, *rel_table = nullptr;
+    const float* rel_table_t = nullptr;      ///< full layers with ZHA: [kExtent][kRel] transposed from rel_table
     const float* k_conv = nullptr, *v_conv = nullptr, *attn_post_conv = nullptr, *ffn_post_conv = nullptr;
     const float* attn_query = nullptr;       ///< [1 or 3][n_embd]; null on layer 0
     const float* ffn_query = nullptr;
@@ -54,6 +58,7 @@ struct LayerWeights {
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
     const int32_t* slot_full = nullptr;      ///< gpu-mode peer: slot_map with the second card's experts in their slots too (slot_map has -1 for them)
     const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (pinned), null without a spill
+    std::vector<int32_t> spill_expert;       ///< [slot - keep] -> expert id when spill_mapped_ is true
     const float* msg_query = nullptr;        ///< core layers: [kStreams][n_embd]
     const uint16_t* ctrl_down[kStreams] = {};   ///< BF16 [gate_rank][2 n_embd]
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
@@ -93,6 +98,8 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
     bool cache_int8() const { return int8_; }
+    bool zha_on() const { return zha_.enabled; }
+    const ZhaConfig& zha() const { return zha_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
@@ -193,6 +200,8 @@ public:
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
+    uint64_t ram_experts_bytes() const { return spill_host_bytes_; }
+    uint64_t mmap_experts_bytes() const { return spill_mmap_bytes_; }
     /// gpu-mode peer (docs/design/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
@@ -282,7 +291,20 @@ private:
     SpillPlan spill_;
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
+    std::string pack_path_;
     uint8_t* spill_host_ = nullptr;
+    bool spill_host_pinned_ = false;
+    bool spill_mapped_ = false;
+    uint64_t spill_host_bytes_ = 0;
+    uint64_t spill_mmap_bytes_ = 0;
+    int64_t spill_mmap_count_ = 0;
+    std::vector<const uint8_t*> ram_ptr_;
+    std::optional<platform::MappedFile> experts_map_;
+    mutable uint8_t* stage_bounce_ = nullptr;
+    mutable uint64_t stage_bounce_bytes_ = 0;
+    mutable void* stage_bounce_done_ = nullptr;
+    mutable bool stage_bounce_armed_ = false;
+    ZhaConfig zha_;
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
     bool elastic_ = false;
@@ -298,6 +320,7 @@ private:
     bool join_placement();
     uint64_t copy_stride(size_t pair) const;
     const uint8_t* copy_source(size_t pair) const;
+    bool upload_expert(void* dst, size_t pair, void* stream) const;
     bool publish_copy(size_t pair, const void* ptr);
     // the copies back to back in one reserved range (spill.hpp CopyLayout); its granules are mapped while a copy uses them,
     // one handle each from the range's start

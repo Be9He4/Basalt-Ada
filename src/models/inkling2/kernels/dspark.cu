@@ -531,8 +531,7 @@ __global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __
     }
     __syncthreads();
     px::pick_block<false>(f, n, n_tiles, nullptr, part, prev, conf + i);
-    __syncthreads();
-    const int pick = *prev;
+    const int pick = f.cnt < 0x7fffffff ? f.cnt : 0;
     if (tid == 0) ids[i] = pick;
     for (int c = warp; c < n; c += 16)
         if (f.list[c] == pick) reinterpret_cast<uint4*>(w1_row)[lane] = wr[c][lane];
@@ -1011,8 +1010,7 @@ __global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q
     }
     __syncthreads();
     px::pick_block<false>(f, n, n_tiles, nullptr, part, prev_b, conf_b + step_i);
-    __syncthreads();
-    const int pick = *prev_b;
+    const int pick = f.cnt < 0x7fffffff ? f.cnt : 0;
     if (tid == 0) ids_b[step_i] = pick;
     for (int c = warp; c < n; c += 16)
         if (f.list[c] == pick) reinterpret_cast<uint4*>(w1_b)[lane] = wr[c][lane];

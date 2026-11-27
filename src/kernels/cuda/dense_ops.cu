@@ -370,6 +370,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
+#if BASALT_CUDA_CC >= 90
 template <class In>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
@@ -476,6 +477,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
 __device__ __forceinline__ float ldf(const float* p) { return *p; }
@@ -858,6 +860,7 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if BASALT_CUDA_CC >= 90
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -865,10 +868,16 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
     gdn_gating_proj_kernel<float><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#else
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
+    basalt::log::error("basalt", "gdn_gating_proj requires sm_90+ thread-block clusters");
+    std::abort();
+#endif
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if BASALT_CUDA_CC >= 90
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -876,6 +885,11 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     gdn_gating_proj_kernel<__nv_bfloat16><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#else
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
+    basalt::log::error("basalt", "gdn_gating_proj requires sm_90+ thread-block clusters");
+    std::abort();
+#endif
 }
 
 namespace {

@@ -40,6 +40,7 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC >= 100
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -851,6 +852,7 @@ size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
 size_t scale_count(int64_t rows, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens;
 }
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
 
 void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     plan_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off);
@@ -893,8 +895,6 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
 }
-
-size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
 
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
                      bool two) {
@@ -1034,5 +1034,33 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     }
     return runs;
 }
+
+#else  // BASALT_CUDA_CC < 100
+}  // namespace
+
+size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
+    return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) (cols / kKTile) * kAStage;
+}
+size_t scale_count(int64_t rows, int experts) {
+    return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens;
+}
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
+
+static void no_fp4(const char* what) {
+    basalt::log::error("basalt", "prefill fp4: %s requires sm_100+ (Blackwell)", what);
+    std::exit(1);
+}
+void plan(const int32_t*, int, int32_t*, void*) { no_fp4("plan"); }
+void plan_blocks(const int32_t*, int, int32_t*, int32_t*, void*) { no_fp4("plan_blocks"); }
+void rebase(const int32_t*, int, int32_t*, void*) { no_fp4("rebase"); }
+void quantize(const float*, const int32_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*, bool) { no_fp4("quantize"); }
+void quantize_f16(const uint16_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*) { no_fp4("quantize_f16"); }
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, float*, void*, bool) { no_fp4("quantize_tokens"); }
+void gather_tails(const Product&, size_t, float*, void*) { no_fp4("gather_tails"); }
+void run(const Product&, void*) { no_fp4("run"); }
+int run_length(const Group&, int, int64_t) { no_fp4("run_length"); return 0; }
+void run_experts(const Group&, int, int, void*) { no_fp4("run_experts"); }
+int run_group(const Group&, int64_t, void*) { no_fp4("run_group"); return 0; }
+#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::fp4

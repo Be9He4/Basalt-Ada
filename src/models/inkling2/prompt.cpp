@@ -23,6 +23,7 @@
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
+#include "models/inkling2/zha_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -325,7 +326,8 @@ public:
         }
     };
     WideOpen widen(int n) {
-        if (!wide_va_ || n <= kPromptChunk || chunk_ != kPromptChunk || m_.loaned() > 0) return WideOpen::Narrow;
+        if (m_.zha_on() || !wide_va_ || n <= kPromptChunk || chunk_ != kPromptChunk || m_.loaned() > 0)
+            return WideOpen::Narrow;
         const bool tap = ds_->on();
         const uint64_t extra = wide_bytes_ - narrow_bytes_ + (tap ? dspark_tap_bytes(kWidePromptChunk) : 0);
         wide_ops_.short_ = false;
@@ -423,15 +425,15 @@ public:
     }
 
     model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist, const std::vector<VisitCache>& caches,
-                       DsparkHook& dspark, void* stream, const Prepare& prepare) override {
-        bind(caches, dspark, stream);
+                       DsparkHook& dspark, ZhaSession* zha, void* stream, const Prepare& prepare) override {
+        bind(caches, dspark, zha, stream);
         return run(r.tokens, nullptr, r.n_tokens, r.pos, r, hist, 0, prepare);
     }
 
     model::Result read_rows(const float* rows, int n, int64_t pos, int32_t pad, std::vector<int32_t>& hist,
-                            const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream,
+                            const std::vector<VisitCache>& caches, DsparkHook& dspark, ZhaSession* zha, void* stream,
                             const Prepare& prepare) override {
-        bind(caches, dspark, stream);
+        bind(caches, dspark, zha, stream);
         model::PrefillRequest r;
         r.n_tokens = n;
         r.pos = pos;
@@ -447,9 +449,10 @@ private:
     Bufs& b() { return lane_[cur_].b; }
     cudaStream_t strm() const { return lane_[cur_].stream; }
     float* buf(Buf x) { return b().role[(int) x]; }
-    void bind(const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream) {
+    void bind(const std::vector<VisitCache>& caches, DsparkHook& dspark, ZhaSession* zha, void* stream) {
         vc_ = &caches;
         ds_ = &dspark;
+        zha_ = zha;
         cur_ = 0;
         lane_[0].stream = (cudaStream_t) stream;
         if (m_.cards() > 1) {   // the second card after whatever the session queued (its windows' second-card work)
@@ -605,8 +608,9 @@ private:
                     else tap_across(k, buf(s.hid), rows);
                 }
                 step_ = (int) si;
+                zha_err_.clear();
                 if (!layer(s, rows, pos0)) {
-                    err = staging_failed();
+                    err = !zha_err_.empty() ? zha_err_ : staging_failed();
                     return false;
                 }
             }
@@ -704,6 +708,8 @@ private:
                      q8::Epilogue::Store, strm());
         }
         // convolutions, clips and the keys: a sliding-window visit stages the chunk's own, a full visit writes its cells
+        // (or stages FP16 into b().k_stage/v_stage when ZHA handles the full layer).
+        const bool use_zha = !c.ring && zha_ != nullptr;
         const bool fp8 = m_.cache_fp8();
         const bool int8 = m_.cache_int8();
         AttnPrep ap;
@@ -724,34 +730,40 @@ private:
         ap.log_alpha = g_.log_alpha;
         ap.k_ring = c.k_ring;
         ap.v_ring = c.v_ring;
-        ap.k_cache = c.ring ? b().k_stage : c.k;
-        ap.v_cache = c.ring ? b().v_stage : c.v;
-        ap.cap = c.ring ? chunk_ : c.cap;
-        ap.fp8 = fp8;
-        ap.int8 = int8;
+        ap.k_cache = (c.ring || use_zha) ? b().k_stage : c.k;
+        ap.v_cache = (c.ring || use_zha) ? b().v_stage : c.v;
+        ap.cap = (c.ring || use_zha) ? chunk_ : c.cap;
+        ap.fp8 = use_zha ? false : fp8;
+        ap.int8 = use_zha ? false : int8;
         ap.q = b().q;
         ap.r = b().r;
         ap.sink = b().sink;
         attn_prepare(ap, rows, strm());
-        AttnPromptArgs aa;
-        aa.q = b().q;
-        aa.r = b().r;
-        aa.sink = b().sink;
-        aa.rel_table = w.rel_table;
-        aa.pos0 = pos0;
-        aa.k_cache = c.k;
-        aa.v_cache = c.v;
-        aa.cap = c.cap;
-        aa.k_chunk = ap.k_cache;
-        aa.v_chunk = ap.v_cache;
-        aa.chunk_cap = ap.cap;
-        aa.fp8 = fp8;
-        aa.int8 = int8;
-        aa.window = c.ring ? g_.window : 0;
-        aa.scale = 1.0f / std::sqrt((float) kHeadDim);
-        attention_prompt(aa, rows, b().attn, strm());
-        if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows, g_.window,
-                                  kv_cache_row_bytes(fp8, int8), strm());
+        if (use_zha) {
+            if (!zha_->attend(v.slot, b().q, b().r, b().sink, b().k_stage, b().v_stage, chunk_, pos0, rows,
+                              w.rel_table_t, b().attn, strm(), zha_err_))
+                return false;
+        } else {
+            AttnPromptArgs aa;
+            aa.q = b().q;
+            aa.r = b().r;
+            aa.sink = b().sink;
+            aa.rel_table = w.rel_table;
+            aa.pos0 = pos0;
+            aa.k_cache = c.k;
+            aa.v_cache = c.v;
+            aa.cap = c.cap;
+            aa.k_chunk = ap.k_cache;
+            aa.v_chunk = ap.v_cache;
+            aa.chunk_cap = ap.cap;
+            aa.fp8 = fp8;
+            aa.int8 = int8;
+            aa.window = c.ring ? g_.window : 0;
+            aa.scale = 1.0f / std::sqrt((float) kHeadDim);
+            attention_prompt(aa, rows, b().attn, strm());
+            if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows, g_.window,
+                                      kv_cache_row_bytes(fp8, int8), strm());
+        }
         attn_gate_q8_planes_prompt(b().attn, b().yq, one ? kProj : kProjQ, rows, b().xqd, strm());
         q8::gemm(reinterpret_cast<const int8_t*>(w.out), w.out_sc_t, E, kOut, b().xqd, rows, b().o, E,
                  q8::Epilogue::Store, strm());
@@ -875,7 +887,7 @@ private:
         form.up_softcap = g_.up_softcap;
         form.row_expert = b().exp;
         form.tail_stride = w.expert_stride;
-        const bool nvfp4 = w.gu_type == kTypeNvfp4;
+        const bool nvfp4 = w.gu_type == kTypeNvfp4 || w.d_type == kTypeNvfp4;
         mmq::swiglu(b().gu, b().h, pairs, F, false, strm(), nvfp4 ? (const float*) (w.experts + L.bytes - 16) : nullptr, nullptr, 0,
                     form);
         mmq::quantize(b().h, nullptr, b().xq, w.d_type, F, F, pairs, strm());
@@ -937,8 +949,16 @@ private:
     // as two FP4 terms (its rounding and the rounding of the rest, E4M3 scales per 16 under one token scale, about 8 bits;
     // one FP4 term costs KLD 0.0025 -> 0.0041), both through each weight fragment on one fp32 chain. Gate/up from the token
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
+#if BASALT_CUDA_CC >= 100
     bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
+#elif BASALT_CUDA_CC >= 89
+    bool fp4_shape() const { return false; }
+    bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
+#else
+    bool fp4_shape() const { return false; }
+    bool mxfp8_shape() const { return false; }
+#endif
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
@@ -1050,6 +1070,8 @@ private:
     WideChunk<WideOps> wide_{wide_ops_};
     const std::vector<VisitCache>* vc_ = nullptr;   // the reading session's caches, drafter and stream
     DsparkHook* ds_ = nullptr;
+    ZhaSession* zha_ = nullptr;
+    std::string zha_err_;
     Walk walk_;
     std::vector<Segment> segs_;   // the walk's runs of visits on each card (walk.hpp split_walk)
     Lane lane_[2];                // each card's buffers, products and stream

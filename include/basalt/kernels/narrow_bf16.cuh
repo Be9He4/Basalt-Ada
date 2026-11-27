@@ -10,7 +10,8 @@
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000)
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
 #define BASALT_CVT_BF16X2_NARROW 0
@@ -44,6 +45,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +59,19 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#else
+    auto nibble_bf16 = [](unsigned c) -> unsigned {
+        const unsigned m = c & 7u;
+        const unsigned hi = m == 0u ? 0u : (m < 4u ? 0x3F00u : 0x4000u);
+        const unsigned lo = m >= 2u ? ((m & 3u) << 6) : 0u;
+        return ((c & 8u) << 12) | hi | lo;
+    };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned b = (w >> (8 * i)) & 0xffu;
+        h[i] = nibble_bf16(b & 0xfu) | (nibble_bf16(b >> 4) << 16);
+    }
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -68,6 +83,23 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
     return h;
 #else
     return e4m3x2_bf16x2_via_f16(x);
+#endif
+}
+
+/// two bf16x2 words multiplied elementwise, rounding to nearest even
+__device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#else
+    const float fa0 = __uint_as_float((a & 0xffffu) << 16);
+    const float fa1 = __uint_as_float(a & 0xffff0000u);
+    const float fb0 = __uint_as_float((b & 0xffffu) << 16);
+    const float fb1 = __uint_as_float(b & 0xffff0000u);
+    unsigned d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(fa1 * fb1), "f"(fa0 * fb0));
+    return d;
 #endif
 }
 
@@ -94,7 +126,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) h[i] = bf16x2_mul(t[i], sc);
 #endif
 }
 
