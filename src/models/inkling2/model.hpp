@@ -204,6 +204,8 @@ public:
     /// [slot]: only the slots set (null: every one). `with_peer`: the second card's experts' slots too, from their card
     /// copies (all_copied). False when a copy could not be queued.
     bool stage(int l, const uint8_t* want, void* stream, bool with_peer) const;
+    /// Issues OS read-ahead (PrefetchVirtualMemory / MADV_WILLNEED) for cold mmap-backed experts of layer l.
+    void prefetch_spill_layer(int l) const;
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
@@ -310,10 +312,15 @@ private:
     int64_t spill_mmap_count_ = 0;
     std::vector<const uint8_t*> ram_ptr_;
     std::optional<platform::MappedFile> experts_map_;
-    mutable uint8_t* stage_bounce_ = nullptr;
+    struct StagePool;
+    std::unique_ptr<StagePool> stage_pool_;
+    static constexpr int kStageBounceSlots = 2;
+    mutable uint8_t* stage_bounce_[kStageBounceSlots] = {};
     mutable uint64_t stage_bounce_bytes_ = 0;
-    mutable void* stage_bounce_done_ = nullptr;
-    mutable bool stage_bounce_armed_ = false;
+    mutable void* stage_bounce_done_[kStageBounceSlots] = {};
+    mutable bool stage_bounce_armed_[kStageBounceSlots] = {};
+    mutable int stage_bounce_slots_ = 0;
+    mutable int stage_bounce_idx_ = 0;
     ZhaConfig zha_;
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;

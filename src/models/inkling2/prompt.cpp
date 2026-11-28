@@ -913,6 +913,10 @@ private:
         Lane& k = lane();
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
+        const int nxt = next_spill_[(size_t) si];
+        if (nxt >= 0) m_.prefetch_spill_layer(g_.visits[(size_t) walk_.steps[(size_t) nxt].visit].layer);
+        else if (next_long_ && first_spill_ >= 0)
+            m_.prefetch_spill_layer(g_.visits[(size_t) walk_.steps[(size_t) first_spill_].visit].layer);
         return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, !m_.peer_runs(l)) &&
                ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));

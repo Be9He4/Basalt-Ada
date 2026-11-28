@@ -30,15 +30,19 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::inkling2 {
@@ -122,17 +126,120 @@ uint64_t shared_bytes(const Geometry& g, bool drafter, bool head) {
            (head ? kernels::sampler_wide_bytes((int) g.n_vocab) : 0);
 }
 
+struct InklingModel::StagePool {
+    struct Job {
+        const uint8_t* const* ram_ptr = nullptr;
+        const int32_t* spill_expert = nullptr;
+        size_t layer_base = 0;
+        int op_slot = 0;
+        int n = 0;
+        uint8_t* buf = nullptr;
+        uint64_t stride = 0;
+        uint64_t blob_bytes = 0;
+        uint64_t tail = 0;
+        std::atomic<int> next{0};
+        std::atomic<bool> ok{true};
+    };
+
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    Job job;
+    uint64_t gen = 0;
+    int active = 0;
+    bool stop = false;
+
+    explicit StagePool(int n_threads) {
+        workers.reserve((size_t) n_threads);
+        for (int i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&] { return stop || gen != seen; });
+                        if (stop) return;
+                        seen = gen;
+                    }
+                    work_loop();
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~StagePool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            cv_work.notify_all();
+        }
+        for (auto& t : workers)
+            if (t.joinable()) t.join();
+    }
+
+    void work_loop() {
+        for (;;) {
+            const int k = job.next.fetch_add(1, std::memory_order_relaxed);
+            if (k >= job.n) break;
+            const int e_id = job.spill_expert[(size_t) (job.op_slot + k)];
+            const uint8_t* src = e_id >= 0 ? job.ram_ptr[job.layer_base + (size_t) e_id] : nullptr;
+            if (!src) {
+                job.ok.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            uint8_t* dst = job.buf + (uint64_t) k * job.stride;
+            std::memcpy(dst, src, job.blob_bytes);
+            if (job.tail > 0) std::memset(dst + job.blob_bytes, 0, job.tail);
+        }
+    }
+
+    bool run(const uint8_t* const* ram_ptr, const int32_t* spill_expert, size_t layer_base, int op_slot, int n,
+             uint8_t* buf, uint64_t stride, uint64_t blob_bytes, uint64_t tail) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            job.ram_ptr = ram_ptr;
+            job.spill_expert = spill_expert;
+            job.layer_base = layer_base;
+            job.op_slot = op_slot;
+            job.n = n;
+            job.buf = buf;
+            job.stride = stride;
+            job.blob_bytes = blob_bytes;
+            job.tail = tail;
+            job.next.store(0, std::memory_order_relaxed);
+            job.ok.store(true, std::memory_order_relaxed);
+            active = (int) workers.size();
+            ++gen;
+        }
+        cv_work.notify_all();
+        work_loop();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return active == 0; });
+        }
+        return job.ok.load(std::memory_order_relaxed);
+    }
+};
+
 InklingModel::InklingModel() = default;
 
 InklingModel::~InklingModel() {
     // an upload that may still run keeps everything it reads or writes (and the stream it runs on)
     if (!drain_loan_upload() || loan_stuck_) return;
+    stage_pool_.reset();
     if (experts_map_) {
         platform::ram_guard_reclaim_view(nullptr, 0);
         experts_map_.reset();
     }
-    if (stage_bounce_done_) cudaEventDestroy(static_cast<cudaEvent_t>(stage_bounce_done_));
-    if (stage_bounce_) cudaFreeHost(stage_bounce_);
+    for (int i = 0; i < kStageBounceSlots; ++i) {
+        if (stage_bounce_done_[i]) cudaEventDestroy(static_cast<cudaEvent_t>(stage_bounce_done_[i]));
+        if (stage_bounce_[i]) cudaFreeHost(stage_bounce_[i]);
+    }
     if (loan_event_) cudaEventDestroy((cudaEvent_t) loan_event_);
     if (loan_stream_) cudaStreamDestroy((cudaStream_t) loan_stream_);
     peer_.reset();
@@ -729,17 +836,26 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             for (int l = 0; l < g.n_layers; ++l)
                 max_layer_spill = std::max(max_layer_spill, (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride);
             if (max_layer_spill > 0) {
-                cudaEvent_t ev = nullptr;
-                if (cudaHostAlloc(reinterpret_cast<void**>(&stage_bounce_), max_layer_spill, cudaHostAllocPortable) == cudaSuccess &&
-                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
-                    stage_bounce_bytes_ = max_layer_spill;
-                    stage_bounce_done_ = ev;
-                } else {
-                    cudaGetLastError();
-                    if (stage_bounce_) { cudaFreeHost(stage_bounce_); stage_bounce_ = nullptr; }
-                    if (ev) cudaEventDestroy(ev);
+                const uint64_t avail_after_hot = platform::available_memory();
+                const int want_slots = avail_after_hot > 2 * max_layer_spill + 2 * kGiB ? kStageBounceSlots : 1;
+                stage_bounce_bytes_ = max_layer_spill;
+                for (int s = 0; s < want_slots; ++s) {
+                    cudaEvent_t ev = nullptr;
+                    if (cudaHostAlloc(reinterpret_cast<void**>(&stage_bounce_[s]), max_layer_spill, cudaHostAllocPortable) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+                        stage_bounce_done_[s] = ev;
+                        ++stage_bounce_slots_;
+                    } else {
+                        cudaGetLastError();
+                        if (stage_bounce_[s]) { cudaFreeHost(stage_bounce_[s]); stage_bounce_[s] = nullptr; }
+                        if (ev) cudaEventDestroy(ev);
+                        break;
+                    }
                 }
+                if (stage_bounce_slots_ == 0) stage_bounce_bytes_ = 0;
             }
+            const int nw = std::min(6, std::max(2, (int) (std::thread::hardware_concurrency() / 2)));
+            stage_pool_ = std::make_unique<StagePool>(nw);
         } else {
             host = 0;
             for (int l = 0; l < g.n_layers; ++l) {
@@ -1483,24 +1599,31 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
     const cudaStream_t st = (cudaStream_t) stream;
     uint64_t bounce_off = 0;
     bool bounced = false;
-    if (spill_mapped_ && stage_bounce_ && stage_bounce_armed_) {
-        if (cudaEventSynchronize(static_cast<cudaEvent_t>(stage_bounce_done_)) != cudaSuccess) return false;
-        stage_bounce_armed_ = false;
+    const int bs = stage_bounce_slots_ > 0 ? stage_bounce_idx_ : 0;
+    if (spill_mapped_ && stage_bounce_slots_ > 0 && stage_bounce_armed_[bs]) {
+        if (cudaEventSynchronize(static_cast<cudaEvent_t>(stage_bounce_done_[bs])) != cudaSuccess) return false;
+        stage_bounce_armed_[bs] = false;
     }
     for (const StageOp& op : stage_plan(n, has.data(), want ? want + keep : nullptr, keep > 0)) {
         uint8_t* dst = w.experts + (uint64_t) (keep + op.slot) * w.expert_stride;
         if (op.kind == StageOp::Ram && spill_mapped_) {
             const uint64_t run_bytes = (uint64_t) op.n * w.expert_stride;
             const uint64_t tail = w.expert_stride > w.blob_bytes ? w.expert_stride - w.blob_bytes : 0;
-            if (stage_bounce_ && bounce_off + run_bytes <= stage_bounce_bytes_) {
-                uint8_t* buf = stage_bounce_ + bounce_off;
-                for (int k = 0; k < op.n; ++k) {
-                    const int e_id = w.spill_expert[(size_t) (op.slot + k)];
-                    const uint8_t* src = e_id >= 0 ? ram_ptr_[(size_t) l * ne + (size_t) e_id] : nullptr;
-                    if (!src) return false;
-                    uint8_t* slot_dst = buf + (uint64_t) k * w.expert_stride;
-                    std::memcpy(slot_dst, src, w.blob_bytes);
-                    if (tail > 0) std::memset(slot_dst + w.blob_bytes, 0, tail);
+            if (stage_bounce_slots_ > 0 && bounce_off + run_bytes <= stage_bounce_bytes_) {
+                uint8_t* buf = stage_bounce_[bs] + bounce_off;
+                if (op.n >= 4 && stage_pool_) {
+                    if (!stage_pool_->run(ram_ptr_.data(), w.spill_expert.data(), (size_t) l * ne, op.slot, op.n, buf,
+                                          w.expert_stride, w.blob_bytes, tail))
+                        return false;
+                } else {
+                    for (int k = 0; k < op.n; ++k) {
+                        const int e_id = w.spill_expert[(size_t) (op.slot + k)];
+                        const uint8_t* src = e_id >= 0 ? ram_ptr_[(size_t) l * ne + (size_t) e_id] : nullptr;
+                        if (!src) return false;
+                        uint8_t* slot_dst = buf + (uint64_t) k * w.expert_stride;
+                        std::memcpy(slot_dst, src, w.blob_bytes);
+                        if (tail > 0) std::memset(slot_dst + w.blob_bytes, 0, tail);
+                    }
                 }
                 if (cudaMemcpyAsync(dst, buf, run_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
                 bounce_off += run_bytes;
@@ -1527,10 +1650,40 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
         if (e != cudaSuccess) return false;
     }
     if (bounced) {
-        if (cudaEventRecord(static_cast<cudaEvent_t>(stage_bounce_done_), st) != cudaSuccess) return false;
-        stage_bounce_armed_ = true;
+        if (cudaEventRecord(static_cast<cudaEvent_t>(stage_bounce_done_[bs]), st) != cudaSuccess) return false;
+        stage_bounce_armed_[bs] = true;
+        stage_bounce_idx_ = (bs + 1) % stage_bounce_slots_;
     }
     return true;
+}
+
+void InklingModel::prefetch_spill_layer(int l) const {
+    if (!spill_mapped_ || l < 0 || l >= geo().n_layers) return;
+    static const bool on = []() {
+        const char* v = std::getenv("BASALT_MMAP_PREFETCH");
+        return !v || std::string(v) != "0";
+    }();
+    if (!on) return;
+    const LayerWeights& w = layers_[(size_t) l];
+    if (w.n_spill <= 0) return;
+    const int ne = geo().n_expert;
+    const uint8_t* const hot0 = spill_host_;
+    const uint8_t* const hot1 = spill_host_ ? spill_host_ + spill_host_bytes_ : nullptr;
+    std::vector<const void*> addrs;
+    std::vector<uint64_t> sizes;
+    addrs.reserve((size_t) w.n_spill);
+    sizes.reserve((size_t) w.n_spill);
+    for (int e = 0; e < ne; ++e) {
+        const size_t pair = (size_t) l * ne + (size_t) e;
+        if (!on_card(l, e) && copy_[pair] == nullptr && !peer_held(l, e)) {
+            const uint8_t* src = ram_ptr_[pair];
+            if (src && !(hot0 && src >= hot0 && src < hot1)) {
+                addrs.push_back(src);
+                sizes.push_back(w.blob_bytes);
+            }
+        }
+    }
+    if (!addrs.empty()) platform::advise_willneed(addrs.data(), sizes.data(), addrs.size());
 }
 
 bool InklingModel::demote(uint64_t bytes, uint64_t& freed) {
