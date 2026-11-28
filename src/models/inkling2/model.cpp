@@ -510,7 +510,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.gu_type = el.gu_type;
         w.d_type = el.d_type;
         w.blob_bytes = el.blob_bytes;
-        w.expert_stride = kernels::native_expert_stride(el.gu_type, el.blob_bytes);
+        w.expert_stride = kernels::native_expert_stride(el.gu_type, el.blob_bytes, el.d_type);
     }
     ldev_ = device_;
     cudaSetDevice(device_);
@@ -1052,7 +1052,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
         const uint64_t full = (cells + gran - 1) / gran * gran;
         const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8) * n_sess
                                               : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
-        s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
+        s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes, el.d_type) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
     s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true) + batch_graphs_bytes(n_sess) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),

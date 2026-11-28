@@ -3488,15 +3488,43 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
-uint64_t native_expert_stride(int type, uint64_t blob) {
-    const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4, MXFP8
-    uint64_t a = block, b = 16;
-    while (b) {
-        const uint64_t t = a % b;
-        a = b;
-        b = t;
+namespace {
+uint64_t iq_block_bytes(int t) noexcept {
+    switch (t) {
+        case 16: return sizeof(block_iq2_xxs);
+        case 17: return sizeof(block_iq2_xs);
+        case 18: return sizeof(block_iq3_xxs);
+        case 19: return sizeof(block_iq1_s);
+        case 20: return sizeof(block_iq4_nl);
+        case 21: return sizeof(block_iq3_s);
+        case 22: return sizeof(block_iq2_s);
+        case 23: return sizeof(block_iq4_xs);
+        case 29: return sizeof(block_iq1_m);
+        case 10: return sizeof(block_q2_K);
+        case 11: return sizeof(block_q3_K);
+        case 12: return sizeof(block_q4_K);
+        case 13: return sizeof(block_q5_K);
+        case 14: return sizeof(block_q6_K);
+        case 6:  return sizeof(block_q5_0);
+        case 7:  return sizeof(block_q5_1);
+        case 8:  return sizeof(block_q8_0);
+        case 39: return sizeof(block_mxfp4);
+        case 40: return sizeof(block_nvfp4);
+        case 42: return sizeof(block_q2_0);
+        case 46: return sizeof(block_mxfp8);
+        default: return 1;
     }
-    const uint64_t unit = block / a * 16;
+}
+uint64_t lcm_u64(uint64_t a, uint64_t b) noexcept {
+    uint64_t x = a, y = b;
+    while (y) { const uint64_t t = x % y; x = y; y = t; }
+    return x ? (a / x * b) : a;
+}
+}  // namespace
+
+uint64_t native_expert_stride(int type, uint64_t blob, int d_type) {
+    uint64_t unit = lcm_u64(iq_block_bytes(type), 16);
+    if (d_type >= 0 && d_type != type) unit = lcm_u64(unit, iq_block_bytes(d_type));
     return (blob + unit - 1) / unit * unit;
 }
 
