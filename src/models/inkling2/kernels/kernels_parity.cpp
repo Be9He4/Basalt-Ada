@@ -2304,6 +2304,31 @@ void test_router_select_plan() {
     cudaFree(rn_ref); cudaFree(rn_got); cudaFree(tl_ref); cudaFree(tl_got);
 }
 
+void test_attn_gate_q8_1() {
+    std::printf("attn_gate_q8_1\n");
+    constexpr int kOutCols = kHeads * kHeadDim;
+    constexpr int RMAX = 4;
+    const std::vector<float> a = randn((size_t) RMAX * kOutCols, 2.f), yq = randn((size_t) RMAX * kProjQ, 2.f);
+    float *da = dev(a), *dyq = dev(yq), *dout = zeros<float>((size_t) RMAX * kOutCols);
+    const size_t q8_bytes = bk::native_q8_1_bytes(kOutCols, RMAX);
+    uint8_t *dq_ref = poisoned(q8_bytes), *dq_got = poisoned(q8_bytes);
+    cudaStream_t st = nullptr;
+    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    for (int R : {1, RMAX}) {
+        const size_t rb = bk::native_q8_1_bytes(kOutCols, R);
+        attn_gate(da, dyq, R, dout, st);
+        bk::native_quantize_q8_1(dout, dq_ref, kOutCols, R, st);
+        attn_gate_q8_1(da, dyq, R, dq_got, st);
+        cudaStreamSynchronize(st);
+        const auto h_ref = host(dq_ref, rb), h_got = host(dq_got, rb);
+        char tag[48];
+        std::snprintf(tag, sizeof tag, "  rows=%d vs attn_gate+q8_1", R);
+        same_bits(tag, h_got.data(), h_ref.data(), rb);
+    }
+    cudaStreamDestroy(st);
+    cudaFree(da); cudaFree(dyq); cudaFree(dout); cudaFree(dq_ref); cudaFree(dq_got);
+}
+
 }  // namespace
 
 int main() {
@@ -2334,6 +2359,7 @@ int main() {
     test_batch_window();
     test_attention_window_boundary();
     test_router_select_plan();
+    test_attn_gate_q8_1();
     std::printf("inkling2_kernels_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

@@ -3,6 +3,7 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -10,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::models::inkling2 {
@@ -364,6 +366,18 @@ __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __
         make_float4(a.x * sigmoidf_(g.x), a.y * sigmoidf_(g.y), a.z * sigmoidf_(g.z), a.w * sigmoidf_(g.w));
 }
 
+__global__ void __launch_bounds__(32) attn_gate_q8_1_kernel(const float* __restrict__ attn, const float* __restrict__ yq,
+                                                            int64_t yq_ld, bk::Q81Fm* __restrict__ xq) {
+    constexpr int kOutCols = kHeads * kHeadDim;
+    constexpr int kBlocks = kOutCols / 32;
+    const int r = blockIdx.y, blk = blockIdx.x, lane = threadIdx.x;
+    const int c = blk * 32 + lane;
+    const float a = attn[(size_t) r * kOutCols + c];
+    const float g = yq[(size_t) r * yq_ld + kOffGate + c];
+    const float v = a * sigmoidf_(g);
+    bk::q8_1_store_fm(v, xq, (size_t) r * kBlocks + blk, lane);
+}
+
 constexpr int kPostConvThreads = 192;
 constexpr int kPostConvTile = 32;
 static_assert(kWidth % (4 * kPostConvThreads) == 0, "kWidth splits into float4 blocks for post_conv");
@@ -520,11 +534,20 @@ __global__ void __launch_bounds__(kMergeThreads) moe_cpu_merge_kernel(const int3
 }
 
 constexpr int kAheadBlocks = 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 constexpr uint64_t kAheadStep = 128 << 10;
-// Block b requests steps b, b + blocks, ... of the blobs' first `bytes` laid end to end, 32 KiB at a time, then reads the
-// step's last 16 bytes, so each block keeps one step in flight.
-__global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned long long* __restrict__ blobs, const int32_t* __restrict__ n,
-                                                               uint64_t bytes) {
+#else
+constexpr uint64_t kAdaAheadMaxBytes = 16ull << 20;   // cap Ada L2 read-ahead below 16 MiB (48 MiB L2 on RTX 4070 SUPER)
+#endif
+// On sm_90+, block b issues 32 KiB cp.async.bulk.prefetch.L2.global steps; on Ada/Ampere, 256 threads/block issue 4x unrolled __ldcg loads.
+__global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __launch_bounds__(32)
+#else
+    __launch_bounds__(256)
+#endif
+    expert_read_ahead_kernel(const unsigned long long* __restrict__ blobs, const int32_t* __restrict__ n, uint64_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x != 0) return;
     const uint64_t total = (uint64_t) *n * bytes;
     uint32_t acc = 0;
@@ -535,9 +558,7 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
-#endif
             last = src + take - 16;
             o += take;
         }
@@ -545,6 +566,34 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
         acc ^= w.x ^ w.y ^ w.z ^ w.w;
     }
     if (acc == 0x9e3779b9u && total == 1) asm volatile("" ::"r"(acc));   // keeps the reads
+#else
+    const int nb = *n;
+    if (nb <= 0) return;
+    const uint64_t raw_total = (uint64_t) nb * bytes;
+    const uint64_t total = raw_total < kAdaAheadMaxBytes ? raw_total : kAdaAheadMaxBytes;
+    const uint64_t n16 = total >> 4;
+    const uint64_t n16_blob = bytes >> 4;
+    if (n16 == 0 || n16_blob == 0) return;
+    const uint64_t T = (uint64_t) gridDim.x * blockDim.x;
+    uint32_t acc = 0;
+    for (uint64_t c = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; c < n16; c += 4 * T) {
+        uint4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint64_t idx = c + (uint64_t) u * T;
+            if (idx < n16) {
+                const uint64_t bi = idx / n16_blob;
+                const uint64_t ro = (idx - bi * n16_blob) << 4;
+                v[u] = __ldcg(reinterpret_cast<const uint4*>((const char*) blobs[bi] + ro));
+            } else {
+                v[u] = make_uint4(0, 0, 0, 0);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
+    }
+    if (acc == 0x9e3779b9u && total == 1) asm volatile("" ::"r"(acc));
+#endif
 }
 
 // Every block loads its share of the experts' first `bytes`, 16 bytes a thread at a time, four loads in flight.
@@ -646,6 +695,14 @@ void attn_gate(const float* attn, const float* yq, int rows, float* out, void* s
     check("attn_gate");
 }
 
+void attn_gate_q8_1(const float* attn, const float* yq, int rows, void* xq, void* stream, int64_t yq_ld) {
+    if (rows <= 0) return;
+    constexpr int kBlocks = (kHeads * kHeadDim) / 32;
+    attn_gate_q8_1_kernel<<<dim3(kBlocks, (unsigned) rows), 32, 0, (cudaStream_t) stream>>>(
+        attn, yq, yq_ld, static_cast<bk::Q81Fm*>(xq));
+    check("attn_gate_q8_1");
+}
+
 void post_conv(const float* x, const int32_t* pos, const float* taps, float* ring, const float* add, int rows, float* out,
                void* stream) {
     if (rows <= 0) return;
@@ -695,9 +752,28 @@ void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long
     check("moe_cpu_merge");
 }
 
+bool expert_read_ahead_enabled() {
+#if BASALT_CUDA_CC >= 90
+    return true;
+#else
+    // On < sm_90 (no cp.async.bulk.prefetch.L2.global), L2 streaming read-ahead contends with active MMVQ; skip by default.
+    static const bool enabled = []() {
+        const char* v = std::getenv("BASALT_ADA_READAHEAD");
+        return v && std::string(v) == "1";
+    }();
+    return enabled;
+#endif
+}
+
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
     if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
-    expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
+    if (!expert_read_ahead_enabled()) return;
+#if BASALT_CUDA_CC >= 90
+    constexpr int kThreadsAhead = 32;
+#else
+    constexpr int kThreadsAhead = 256;
+#endif
+    expert_read_ahead_kernel<<<kAheadBlocks, kThreadsAhead, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
     check("expert_read_ahead");
 }
 

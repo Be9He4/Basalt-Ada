@@ -184,6 +184,8 @@ void attention_decode_int8_test_set_slices(int slices);
 
 /// out[r] = attn[r] * sigmoid(yq[r][kOffGate..]), the attention output gated by its own row's gate projection.
 void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int64_t yq_ld = kProjQ);
+/// Same as attn_gate followed by native_quantize_q8_1(out, xq, kHeads * kHeadDim, rows, stream), fused in one launch.
+void attn_gate_q8_1(const float* attn, const float* yq, int rows, void* xq, void* stream, int64_t yq_ld = kProjQ);
 
 // ---- the sublayers' output convolutions --------------------------------------------------------------------------------
 
@@ -245,9 +247,11 @@ constexpr int kAheadExperts = basalt::kernels::kPlanAhead;   ///< the groups of 
 /// most `row_stride`, k choices) adds 1 to tally[layer[v] * n_expert + id]. One block a visit.
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
                uint32_t* tally, void* stream);
-/// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
-/// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
+/// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit); on sm_90+ 32 blocks keep one
+/// 128 KiB bulk prefetch in flight; on Ada/Ampere opt-in via BASALT_ADA_READAHEAD=1 (skipped by default).
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream);
+/// Whether expert_read_ahead is enabled on the compiled architecture (true on sm_90+, false by default on < sm_90).
+bool expert_read_ahead_enabled();
 /// Requests into L2 the first `bytes` of the blobs of the distinct experts among ids[0..n) (blobs[e]: expert e's device
 /// address, 0 when it is not on the card: skipped; a guess at a visit's experts), by 16-byte loads over every block: run on a side stream while the attention and the glue
 /// before the experts run. Reads only; `sink` (4 bytes) is written on a 2^-32 chance so the loads are kept.
