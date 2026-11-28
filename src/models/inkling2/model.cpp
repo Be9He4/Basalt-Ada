@@ -95,26 +95,30 @@ const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
 
 namespace {
 // The cached keys and values of one visit of layer `layer` for `context` positions (a sliding-window layer: its ring).
-uint64_t visit_cache_bytes(const Geometry& g, int layer, int64_t context, bool fp8, bool int8) {
-    const uint64_t per_pos = 2ull * kKvHeads * kv_cache_row_bytes(fp8, int8);
-    return per_pos * (uint64_t) visit_cells(g.swa[(size_t) layer], (int64_t) g.window, context);
+// Under --kv nvfp4, the fixed-size sliding-window rings stay in FP8 while the context-scaling full visits use NVFP4.
+uint64_t visit_cache_bytes(const Geometry& g, int layer, int64_t context, bool fp8, bool int8, bool nvfp4 = false) {
+    const bool swa = g.swa[(size_t) layer];
+    const bool use_fp8 = fp8 || (nvfp4 && swa);
+    const bool use_nvfp4 = nvfp4 && !swa;
+    const uint64_t per_pos = 2ull * kKvHeads * kv_cache_row_bytes(use_fp8, int8, use_nvfp4);
+    return per_pos * (uint64_t) visit_cells(swa, (int64_t) g.window, context);
 }
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, int cut, int card) {
+uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card) {
     // a visit's window caches, its four convolution rings, and the window's routed ids the copies' ranking keeps
     uint64_t own = kSessionMargin + 3ull * (uint64_t) g.n_layers * (uint64_t) g.n_expert * 4;
     for (const Visit& v : g.visits) {
         if ((cut > 0 && v.layer >= cut ? 1 : 0) != card) continue;
-        if (g.swa[(size_t) v.layer]) own += visit_cache_bytes(g, v.layer, context, fp8, int8);
+        if (g.swa[(size_t) v.layer]) own += visit_cache_bytes(g, v.layer, context, fp8, int8, nvfp4);
         own += (uint64_t) kConvRing * (2ull * kKvHeads * kHeadDim + 2ull * (uint64_t) g.n_embd) * 4;
         own += (uint64_t) kBatchRows * (uint64_t) g.n_used * 4;
     }
     return own;
 }
 
-uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, uint64_t gran, int cut, int card) {
-    const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8) * (uint64_t) positions;
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card) {
+    const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
     uint64_t n = 0;
     for (const Visit& v : g.visits)
         if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += 2 * ((cells + gran - 1) / gran * gran);
@@ -344,8 +348,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     cudaGetDevice(&device_);
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
+    nvfp4_ = req.kv == "nvfp4";
     const Geometry& g = pack_.geo;
     if (!zha_.load_from_env(g, err)) return {model::Status::Error, "inkling2: " + err};
+    if (zha_.enabled && nvfp4_)
+        return {model::Status::Error, "inkling2: ZHA index (BASALT_INK_ZHA) does not support --kv nvfp4"};
     if (zha_.enabled && (req.gpus.mode == program::GpuMode::Split || std::max(req.sessions, 1) > 1))
         return {model::Status::Error, "inkling2: ZHA index (BASALT_INK_ZHA) runs on one card and one session (--parallel 1)"};
     desc_.arch = "inkling2";
@@ -516,6 +523,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     cudaSetDevice(device_);
     fp8_ = req.kv == "fp8";
     int8_ = req.kv == "int8";
+    nvfp4_ = req.kv == "nvfp4";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
         if (model::Result r = dspark_plan(pack_, reads, file, device_, dspark_); !r.ok()) return r;
@@ -562,13 +570,13 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t gran = core::vmm::granularity();
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         const auto own_on = [&](int c) {
-            return session_bytes(g, want, fp8_, int8_, cut_, c) +
+            return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) +
                    (c == 0 && zha_.enabled ? zha_.vram_estimate_bytes(want) : 0) +
                    (c == 0 && dspark_ ? dspark_session_bytes(pack_, want, zha_.enabled) : 0);
         };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            const uint64_t target = zha_.enabled ? 0 : pool_bytes(g, positions, fp8_, int8_, round, cut_, c);
+            const uint64_t target = zha_.enabled ? 0 : pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c);
             const uint64_t draft = (c == 0 && dspark_) ? dspark_pool_bytes(pack_, positions, round, int8_, zha_.enabled) : 0;
             return target + draft;
         };
@@ -597,7 +605,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   " MiB on CUDA" + std::to_string(card_device(c)) + "; " + std::to_string(room >> 20) +
                                                   " MiB are left beside the weights and the slots' own buffers (about " +
                                                   std::to_string(per ? room / per : 0) + " positions" +
-                                                  (fp8_ || int8_ ? ")" : "; --kv fp8 halves a position's bytes)")};
+                                                  (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
             kv_pool_[c].set_budget(free_b - kept);
             return {};
@@ -1037,7 +1045,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     // card already, so its room is what is free now)
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8";
+    const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8", nvfp4 = req.kv == "nvfp4";
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
     std::vector<int> visits((size_t) g.n_layers, 0);
     for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
@@ -1050,13 +1058,13 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
                                prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072);
         // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
         // whole context or every slot at one granule (with --kv-pool off, every slot at the whole context)
-        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8) * (uint64_t) want;
+        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
         const uint64_t full = (cells + gran - 1) / gran * gran;
-        const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8) * n_sess
+        const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
                                               : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
         s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes, el.d_type) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
-    const uint64_t slot_rest = session_bytes(g, want, fp8, int8, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
+    const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
     s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true) + batch_graphs_bytes(n_sess) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),
                kCardSpare + shared_bytes(g, false, false) + slot_rest * n_sess};
     for (const model::GpuCards::Card& card : c.cards) {
