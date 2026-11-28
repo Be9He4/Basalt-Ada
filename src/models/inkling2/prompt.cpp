@@ -30,7 +30,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace basalt::models::inkling2 {
@@ -109,10 +111,18 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk) {
     b.h = x.take<float>(P * (size_t) g.n_ff_exp);
     b.moe = b.h;
     // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows)
+#if BASALT_CUDA_CC >= 100
     const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
     if (a4h + 256 + a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = b.xq;
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;
+#else
+    // On Ada (sm_89), NVFP4 reads FP16 tokens from b.a4x inside xq and H directly from b.h (a4h unused).
+    const size_t a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
+    if (a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
+    b.a4h = nullptr;
+    b.a4x = b.xq;
+#endif
     // the experts' input rows are rounded from nrm while it is read, so they end before it
     if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
@@ -958,7 +968,14 @@ private:
     bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
 #elif BASALT_CUDA_CC >= 89
-    bool fp4_shape() const { return false; }
+    static bool ada_fp4_enabled() {
+        static const bool on = []() {
+            const char* v = std::getenv("BASALT_ADA_FP4_PREFILL");
+            return !v || std::string(v) != "0";
+        }();
+        return on;
+    }
+    bool fp4_shape() const { return g_.n_embd % 64 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024 && ada_fp4_enabled(); }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
 #else
     bool fp4_shape() const { return false; }
@@ -1037,14 +1054,20 @@ private:
         gu.two = true;
         if (!staged_ready(w)) return false;
         fp4::run(gu, strm());
+#if BASALT_CUDA_CC >= 100
         fp4::quantize_f16(h16, b().bounds, b().tile_off, n, b().a4h, b().gsh, F, F, pairs, strm());
+#endif
         fp4::Product d = gu;
         d.swiglu = false;
         d.ids = nullptr;
         d.w_off = L.down_off;
         d.w_rows = E;
         d.w_cols = F;
+#if BASALT_CUDA_CC >= 100
         d.a4 = b().a4h;
+#else
+        d.a4 = h16;
+#endif
         d.gs = b().gsh;
         d.tile_off = b().tile_off;
         auto* gu16 = reinterpret_cast<uint16_t*>(b().gu);
