@@ -486,8 +486,12 @@ void ZhaSession::commit_decode(int64_t committed) {
     const int C = cfg_.params.C;
     for (Slot& s : slots_) {
         if (s.layer >= 0 && s.zpos > committed) {
+            const int next_built = (int) (committed / C);
+            if (next_built < s.zbuilt) {
+                zha::zha_cache_clear(s.zcache, kKvHeads, max_chunks_, nullptr);
+                s.zbuilt = next_built;
+            }
             s.zpos = committed;
-            s.zbuilt = std::min(s.zbuilt, (int) (committed / C));
             s.leaf_used = std::min<int64_t>(s.leaf_used, committed);
         }
     }

@@ -40,6 +40,8 @@ void store_f16_to_q4_q8(const void*, const void*, int64_t, int64_t, int, int, in
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 
 namespace basalt::models::inkling2::zha {
 namespace {
@@ -453,32 +455,116 @@ __global__ void zha_union_kernel(const uint8_t* __restrict__ sel, int sels, size
     }
 }
 
-// The staged chunks' keys and values of KV head g, from the leaves into the staging buffer (128 values a key).
-// A block a chunk, a thread 8 bytes of codes or 4 fp16 values.
-__global__ void zha_gather_kernel(ZhaKv leaves, int g, int C, const int* __restrict__ cmap,
-                                  const int* __restrict__ glist, ZhaKv stage) {
-    if ((int) blockIdx.x >= glist[0]) return;
-    const int c = glist[1 + blockIdx.x];
-    const int slot = cmap[c];
-    for (int i = threadIdx.x; i < C * (kZhaDim / 4); i += blockDim.x) {
-        const int j = i / (kZhaDim / 4), d = 4 * (i % (kZhaDim / 4));
-        const size_t from = (size_t) ((long long) c * C + j) * leaves.row + (size_t) g * kZhaDim + d;
-        const size_t to = ((size_t) slot * C + j) * kZhaDim + d;
-        if (leaves.q4) {   // 4 codes in 2 bytes
-            *reinterpret_cast<uint16_t*>(const_cast<int8_t*>(stage.kc) + to / 2) = *reinterpret_cast<const uint16_t*>(leaves.kc + from / 2);
-            *reinterpret_cast<uint16_t*>(const_cast<int8_t*>(stage.vc) + to / 2) = *reinterpret_cast<const uint16_t*>(leaves.vc + from / 2);
-        } else if (leaves.kc) {
-            *reinterpret_cast<char4*>(const_cast<int8_t*>(stage.kc) + to) = *reinterpret_cast<const char4*>(leaves.kc + from);
-            *reinterpret_cast<char4*>(const_cast<int8_t*>(stage.vc) + to) = *reinterpret_cast<const char4*>(leaves.vc + from);
-        } else {
-            *reinterpret_cast<uint2*>(const_cast<uint16_t*>(stage.k16) + to) = *reinterpret_cast<const uint2*>(leaves.k16 + from);
-            *reinterpret_cast<uint2*>(const_cast<uint16_t*>(stage.v16) + to) = *reinterpret_cast<const uint2*>(leaves.v16 + from);
-        }
-        if (leaves.kc && d % 32 == 0) {
-            const_cast<uint16_t*>(stage.ks)[to / 32] = leaves.ks[from / 32];
-            const_cast<uint16_t*>(stage.vs)[to / 32] = leaves.vs[from / 32];
+// One block, one thread: assigns prefill glist chunks into ZhaCache (pinning hits at stamp=now before evicting)
+// and marks cache misses in glist[1+i] with kZhaMiss so zha_gather_q4_kernel populates VRAM pool for hits + future calls.
+__global__ void zha_prefill_cache_assign_kernel(int* __restrict__ glist, int g, int P, int max_chunks, int built, int now,
+                                                int* __restrict__ owner, int* __restrict__ stamp, int* __restrict__ pmap,
+                                                int* __restrict__ aux) {
+    const int n = glist[0];
+    if (n <= 0) return;
+    int* own = owner + (size_t) g * P;
+    int* st = stamp + (size_t) g * P;
+    int* pm = pmap + (size_t) g * max_chunks;
+    int* a = aux + (size_t) g * (P + 2);
+    int h = a[0];
+    if (h < 0 || h >= P) h = 0;
+    for (int i = 0; i < n; ++i) {
+        const int c = glist[1 + i];
+        if (c >= 0 && c < built) {
+            const int s = pm[c];
+            if (s >= 0) st[s] = now;
         }
     }
+    for (int i = 0; i < n; ++i) {
+        const int c = glist[1 + i];
+        if (c >= 0 && c < built && pm[c] >= 0) continue;   // cache hit (kZhaMiss bit clear)
+        glist[1 + i] = c | kZhaMiss;
+        if (c < 0 || c >= built) continue;
+        int found = -1;
+        for (int k = 0; k < P; ++k) {
+            if (st[h] != now) { found = h; break; }
+            h = (h + 1) % P;
+        }
+        if (found < 0) continue;   // all P cache slots live in this batch: stage-only for excess misses
+        if (own[h] >= 0) pm[own[h]] = -1;
+        own[h] = c;
+        pm[c] = h;
+        st[h] = now;
+        h = (h + 1) % P;
+    }
+    a[0] = h;
+}
+
+// Coalesced 16-byte uint4 gather of Q4_0 C=64 chunks for KV head g: reads VRAM ZhaCache pool on hits, PCIe leaves on
+// misses, and writes misses back into ZhaCache pool when assigned a slot (pmap[g*max_chunks + c] >= 0).
+__global__ void __launch_bounds__(256) zha_gather_q4_kernel(ZhaKv leaves, int g, const int* __restrict__ cmap,
+                                                            const int* __restrict__ glist, ZhaKv stage, ZhaKv pool,
+                                                            const int* __restrict__ pmap, int P, int max_chunks,
+                                                            int built) {
+    if ((int) blockIdx.x >= glist[0]) return;
+    const int raw = glist[1 + blockIdx.x];
+    const bool miss = !pmap || (raw & kZhaMiss) != 0;
+    const int c = raw & ~kZhaMiss;
+    const int slot = cmap[c];
+    const int ps = (pmap && c >= 0 && c < built) ? pmap[(size_t) g * max_chunks + c] : -1;
+    const int j = threadIdx.x >> 2, part = threadIdx.x & 3;
+    const size_t to = ((size_t) slot * 64 + j) * kZhaDim;
+
+    uint4 k, v;
+    uint2 ks = make_uint2(0, 0), vs = ks;
+    const bool pool_hit = !miss && ps >= 0;
+    if (pool_hit) {
+        const size_t p_off = ((size_t) (g * P + ps) * 64 + j) * kZhaDim;
+        k = *reinterpret_cast<const uint4*>(pool.kc + p_off / 2 + 16 * part);
+        v = *reinterpret_cast<const uint4*>(pool.vc + p_off / 2 + 16 * part);
+        if (part == 0) {
+            ks = *reinterpret_cast<const uint2*>(pool.ks + p_off / 32);
+            vs = *reinterpret_cast<const uint2*>(pool.vs + p_off / 32);
+        }
+    } else {
+        const size_t from = (size_t) ((long long) c * 64 + j) * leaves.row + (size_t) g * kZhaDim;
+        k = *reinterpret_cast<const uint4*>(leaves.kc + from / 2 + 16 * part);
+        v = *reinterpret_cast<const uint4*>(leaves.vc + from / 2 + 16 * part);
+        if (part == 0) {
+            ks = *reinterpret_cast<const uint2*>(leaves.ks + from / 32);
+            vs = *reinterpret_cast<const uint2*>(leaves.vs + from / 32);
+        }
+        if (ps >= 0) {
+            const size_t p_off = ((size_t) (g * P + ps) * 64 + j) * kZhaDim;
+            *reinterpret_cast<uint4*>(const_cast<int8_t*>(pool.kc) + p_off / 2 + 16 * part) = k;
+            *reinterpret_cast<uint4*>(const_cast<int8_t*>(pool.vc) + p_off / 2 + 16 * part) = v;
+            if (part == 0) {
+                *reinterpret_cast<uint2*>(const_cast<uint16_t*>(pool.ks) + p_off / 32) = ks;
+                *reinterpret_cast<uint2*>(const_cast<uint16_t*>(pool.vs) + p_off / 32) = vs;
+            }
+        }
+    }
+    *reinterpret_cast<uint4*>(const_cast<int8_t*>(stage.kc) + to / 2 + 16 * part) = k;
+    *reinterpret_cast<uint4*>(const_cast<int8_t*>(stage.vc) + to / 2 + 16 * part) = v;
+    if (part == 0) {
+        *reinterpret_cast<uint2*>(const_cast<uint16_t*>(stage.ks) + to / 32) = ks;
+        *reinterpret_cast<uint2*>(const_cast<uint16_t*>(stage.vs) + to / 32) = vs;
+    }
+}
+
+struct ZhaSideStream {
+    cudaStream_t side = nullptr;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t filled = nullptr;
+};
+
+inline ZhaSideStream& zha_side_stream() {
+    static ZhaSideStream ss = []() {
+        ZhaSideStream r;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaStreamCreateWithPriority(&r.side, cudaStreamNonBlocking, hi) != cudaSuccess ||
+            cudaEventCreateWithFlags(&r.ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&r.filled, cudaEventDisableTiming) != cudaSuccess)
+            throw std::runtime_error("ink::zha_attend: the fill's stream");
+        return r;
+    }();
+    return ss;
 }
 
 // ---- an answer's token through the index (the cache's step, rows 1): scores, selection, exact part, tail ------
@@ -2526,27 +2612,18 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             return;
         }
         // the misses cross the bus (the fill waits on PCIe) while the tail reads VRAM: on a stream of their own
-        static cudaStream_t side = nullptr;
-        static cudaEvent_t ready = nullptr, filled = nullptr;
-        if (!side) {
-            int lo = 0, hi = 0;   // the fill's stream first: its few blocks wait on the bus, not on the SMs
-            cudaDeviceGetStreamPriorityRange(&lo, &hi);
-            if (cudaStreamCreateWithPriority(&side, cudaStreamNonBlocking, hi) != cudaSuccess ||
-                cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&filled, cudaEventDisableTiming) != cudaSuccess)
-                throw std::runtime_error("ink::zha_attend: the fill's stream");
-        }
-        cudaEventRecord(ready, cs(stream));
-        cudaStreamWaitEvent(side, ready, 0);
-        fill(side);
-        cudaEventRecord(filled, side);
+        ZhaSideStream& ss = zha_side_stream();
+        cudaEventRecord(ss.ready, cs(stream));
+        cudaStreamWaitEvent(ss.side, ss.ready, 0);
+        fill(ss.side);
+        cudaEventRecord(ss.filled, ss.side);
         // the tail in segments, then (the fill done) the exact part: the selected chunks, chunk 0 and the recent keys,
         // all joined with the sinks
         constexpr int segs_all = kSegExact + kSegTail;
         zha_tail_dec_kernel<<<dim3(n_head, kSegTail, rows), 128, 0, cs(stream)>>>(
             wk.score, wk.rstar, wk.sel, (const __half*) vhat, q8n, max_chunks, pos, n_head, kv_heads, z.R, z.C,
             z.recent, hs, sels, wk.S, kSegExact, segs_all);
-        cudaStreamWaitEvent(cs(stream), filled, 0);
+        cudaStreamWaitEvent(cs(stream), ss.filled, 0);
         if (per == 3 && nrel <= 16)   // a group's three heads in one launch
             zha_exact_dec_group_kernel<<<dim3(kv_heads, kSegExact, rows), 128, 0, cs(stream)>>>(
                 q, cache->pool, wk.cmap, wk.glist, ring, n_ring, max_chunks, pos, n_head, z.C, z.recent, r, table,
@@ -2558,6 +2635,17 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs_all, n_head, 0, sinks, out);
         return;
     }
+    static const bool prefill_cache = []() {
+        const char* v = std::getenv("BASALT_ZHA_PREFILL_CACHE");
+        return !v || std::string(v) != "0";
+    }();
+    static const bool prefill_overlap = []() {
+        const char* v = std::getenv("BASALT_ZHA_PREFILL_OVERLAP");
+        return !v || std::string(v) != "0";
+    }();
+    const bool use_prefill_cache = prefill_cache && !few && cache && cache->P > 0 && built > 0;
+    if (use_prefill_cache) ++cache->now;
+    if (!few && stream) cublasSetStream(h, cs(stream));
     for (int g = 0; g < kv_heads; ++g) {
         float* sc = few ? wk.score + (size_t) g * per * hs : wk.score;   // the group's heads' scores, hs apart
         uint8_t* rs = few ? wk.rstar + (size_t) g * per * hs : wk.rstar;
@@ -2633,16 +2721,34 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         zha_union_kernel<<<grid(max_chunks / 32, 64), 64, 0, cs(stream)>>>(wk.sel, sels, hs, rows, max_chunks, built,
                                                                            cmap, wk.count + hk, hk * max_chunks,
                                                                            wk.glist);
-        zha_gather_kernel<<<std::max(built, 1), 256, 0, cs(stream)>>>(leaves, g, z.C, cmap, wk.glist, wk.stage);
         if (!few) {
-            // a prompt batch: the exact keys on the tensor cores, the tail on its own, joined with the sinks.  In
-            // wk.S: the group's bias by distance [per][rows][extent], the blocks' bits, the partials.
+            // a prompt batch: overlap coalesced uint4 gather (+ ZhaCache reuse/populate) on the side stream with bias GEMM,
+            // bits, and tail MMA on the main compute stream, syncing right before zha_exact_kernel.
+            const auto run_gather = [&](cudaStream_t gs) {
+                if (use_prefill_cache) {
+                    zha_prefill_cache_assign_kernel<<<1, 1, 0, gs>>>(
+                        wk.glist, g, cache->P, max_chunks, built, cache->now, cache->owner, cache->stamp, cache->pmap,
+                        cache->aux);
+                }
+                zha_gather_q4_kernel<<<std::max(built, 1), 256, 0, gs>>>(
+                    leaves, g, cmap, wk.glist, wk.stage, cache ? cache->pool : ZhaKv{},
+                    use_prefill_cache ? cache->pmap : nullptr, cache ? cache->P : 0, max_chunks, built);
+            };
+            ZhaSideStream* ss = nullptr;
+            if (prefill_overlap) {
+                ss = &zha_side_stream();
+                cudaEventRecord(ss->ready, cs(stream));
+                cudaStreamWaitEvent(ss->side, ss->ready, 0);
+                run_gather(ss->side);
+                cudaEventRecord(ss->filled, ss->side);
+            } else {
+                run_gather(cs(stream));
+            }
             float* bias = wk.S;
             const int words = max_chunks / 32, blocks = (rows + kZhaTokens - 1) / kZhaTokens;
             uint32_t* bits = reinterpret_cast<uint32_t*>(bias + (size_t) per * rows * extent);
             float* part = reinterpret_cast<float*>(bits + (size_t) blocks * words + 64);
-            // the parts: the exact keys' at 0 .. kExactSplit - 1, the tail's after (the tensor-core tail, cut by
-            // chunks)
+            // the parts: the exact keys' at 0 .. kExactSplit - 1, the tail's after (the tensor-core tail, cut by chunks)
             const int tsplit = std::max(1, std::min(split, nch / (kZhaKeys / 4))), psegs = kExactSplit + tsplit;
             if ((size_t) (part - wk.S) + (size_t) rows * per * psegs * (kZhaDim + 2) > wk.s_floats)
                 throw std::runtime_error("ink::zha_attend: the scratch is too small for a prompt batch");
@@ -2654,6 +2760,10 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             }
             zha_bits_kernel<<<dim3(blocks, grid(words, 128)), 128, 0, cs(stream)>>>(wk.sel, sels, hs, rows, max_chunks,
                                                                                     bits, words, nullptr);
+            zha_tail_mma_kernel<4><<<dim3(blocks, tsplit), kZhaWarps * 32, 0, cs(stream)>>>(
+                sc, wk.sel, rs, (const __half*) vhat, max_chunks, pos, rows, g, per, z.C, z.recent, hs, sels, part,
+                psegs, kExactSplit, q8n);
+            if (ss) cudaStreamWaitEvent(cs(stream), ss->filled, 0);
             static bool attr = false;
             if (!attr) {
                 cudaFuncSetAttribute(zha_exact_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * kZhaRaw);
@@ -2662,12 +2772,11 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             zha_exact_kernel<<<dim3(blocks, kExactSplit), kZhaWarps * 32, 2 * kZhaRaw, cs(stream)>>>(
                 q, wk.stage, cmap, ring, n_ring, wk.sel, sels, hs, max_chunks, pos, rows, n_head, g, per, z.C,
                 z.recent, bias, extent, part, psegs, bits, words);
-            zha_tail_mma_kernel<4><<<dim3(blocks, tsplit), kZhaWarps * 32, 0, cs(stream)>>>(
-                sc, wk.sel, rs, (const __half*) vhat, max_chunks, pos, rows, g, per, z.C, z.recent, hs, sels, part,
-                psegs, kExactSplit, q8n);
             zha_join_group_kernel<<<dim3(rows, per), 32, 0, cs(stream)>>>(part, psegs, per, n_head, g * per, sinks, out);
             continue;
         }
+        zha_gather_q4_kernel<<<std::max(built, 1), 256, 0, cs(stream)>>>(
+            leaves, g, cmap, wk.glist, wk.stage, ZhaKv{}, nullptr, 0, max_chunks, built);
         zha_attend_kernel<<<dim3(rows, per, segs), 128, 0, cs(stream)>>>(
             q, wk.stage, cmap, ring, n_ring, sc, wk.sel, rs, (const __half*) vhat, max_chunks, pos, n_head, kv_heads,
             g * per, z.R, z.C, z.recent, 1, r, table, extent, nrel, sinks, out, hs, sels, wk.S, 1, 0, segs, n_head, 0,
