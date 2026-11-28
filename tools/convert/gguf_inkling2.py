@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import multiprocessing
 import os
 import pathlib
 import re
@@ -13,6 +15,7 @@ import struct
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -287,6 +290,9 @@ class _GGUFExperts:
 def build(a) -> None:
     gguf_path = pathlib.Path(a.gguf)
     dspark_path = pathlib.Path(a.dspark) if a.dspark else None
+    dflash2_dir = pathlib.Path(a.dflash2) if a.dflash2 else None
+    if dspark_path and dflash2_dir:
+        _conv.die("--dspark and --dflash2 are mutually exclusive")
     mmproj_path = pathlib.Path(a.mmproj) if a.mmproj else None
     out_path = pathlib.Path(a.out)
     partial = pathlib.Path(str(out_path) + ".partial")
@@ -301,6 +307,22 @@ def build(a) -> None:
     kv, n_vocab = _build_kv(main_g.metadata, dspark_g.metadata if dspark_g else None, name)
     n_layers = int(kv["inkling2.block_count"])
     n_expert = int(kv["inkling2.expert_count"])
+    dflash2 = None
+    if dflash2_dir is not None:
+        df_cfg = json.loads((dflash2_dir / "config.json").read_text(encoding="utf-8"))
+        ck_stub = SimpleNamespace(text={
+            "unpadded_vocab_size": n_vocab,
+            "hidden_size": int(kv["inkling2.embedding_length"]),
+            "vocab_size": int(df_cfg.get("vocab_size", n_vocab)),
+            "num_hidden_layers": n_layers,
+            "loop_config": {
+                "core_start": int(kv["inkling2.loop.start"]),
+                "core_end": int(kv["inkling2.loop.end"]),
+                "num_passes": int(kv["inkling2.loop.count"]),
+            },
+        })
+        dflash2 = CI.Dflash2(dflash2_dir, ck_stub)
+        kv.update(dflash2.kv())
     experts = _GGUFExperts(main_g, n_layers, n_expert)
 
     w = ModelWriter(str(partial))
@@ -430,7 +452,13 @@ def build(a) -> None:
                         parts.append((str(dspark_path), abs_off, nbytes))
                         spec_list.append((gname, "BF16", [int(d) for d in t.shape], nbytes))
 
-            offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
+            with (multiprocessing.Pool() if dflash2 is not None else contextlib.nullcontext()) as pool:
+                if dflash2 is not None:
+                    for n, info in dflash2.tensors.items():
+                        parts.append(Stream(info.expected_bytes(), dflash2.chunks(n, pool)) if info.type_name == "Q8_0" else dflash2.float_bytes(n))
+                        spec_list.append((n, info.type_name, [int(d) for d in info.ne], info.expected_bytes()))
+
+                offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t0)
             for (tname, ttype, tshape, tbytes), off in zip(spec_list, offs):
                 meta_tensors[tname] = {
@@ -444,7 +472,10 @@ def build(a) -> None:
             if mmproj_path is not None:
                 job.file("vision/mmproj", mmproj_path)
 
-            src_paths = [gguf_path] + ([dspark_path] if dspark_path else []) + ([mmproj_path] if mmproj_path else [])
+            src_paths = ([gguf_path]
+                         + ([dspark_path] if dspark_path else [])
+                         + (dflash2.files if dflash2 else [])
+                         + ([mmproj_path] if mmproj_path else []))
             meta = {
                 "format": "basalt",
                 "version": 2,
@@ -463,6 +494,7 @@ def build(a) -> None:
                 "tensors": meta_tensors,
                 **({"vision": {"projector": "inkling2v", "source": mmproj_path.name}} if mmproj_path else {}),
                 **({"dspark": {"source": dspark_path.name, "form": "BF16 and F32"}} if dspark_path else {}),
+                **({"dflash2": {"source": dflash2_dir.name, "form": "Q8_0 projections, F32 norms/conv, BF16 selector"}} if dflash2 else {}),
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
@@ -485,6 +517,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="Inkling-2-Mini GGUF file")
     ap.add_argument("--dspark", help="DSpark drafter GGUF file")
+    ap.add_argument("--dflash2", help="DFlash2 drafter directory (DFlash2DraftModel)")
     ap.add_argument("--mmproj", help="Vision mmproj GGUF file")
     ap.add_argument("--out", required=True, help="Output .basalt pack path")
     ap.add_argument("--name", help="Display name stored in pack metadata")
