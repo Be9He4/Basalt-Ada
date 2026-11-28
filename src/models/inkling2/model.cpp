@@ -634,7 +634,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 full += vg ? (eb + past + vg - 1) / vg * vg : eb + past;
             }
             // include the margin for tables, maps and driver rounding before deciding whether anything must spill
-            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? 128 * kMiB : 0);
+            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? 256 * kMiB : 0);
             const uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
             basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
                               "shared and spare %.2f GiB, the least pool %.2f GiB",
@@ -1746,6 +1746,27 @@ bool InklingModel::demote(uint64_t bytes, uint64_t& freed) {
 
 int InklingModel::rebalance(int max_swaps) {
     if (!elastic_ || lent_ || wedged() || copies_retired_ || copy_slots_.empty() || max_swaps <= 0) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+        const uint64_t target = held_free(kCardSpare);
+        const uint64_t low = target > 128 * kMiB ? target - 128 * kMiB : target;
+        if ((uint64_t) free_b < low && !copy_slots_.empty()) {
+            const uint64_t want = target - (uint64_t) free_b;
+            uint64_t freed = 0;
+            const int64_t before = card_copies();
+            if (!demote(want, freed)) return 0;
+            sync_room();
+            if (freed > 0) {
+                basalt::log::info("basalt inkling2",
+                                  "elastic spill: low VRAM (%.0f MiB free < %.0f MiB target), returned %.0f MiB of expert copies to RAM (%lld -> %lld)",
+                                  (double) free_b / (double) kMiB, (double) target / (double) kMiB,
+                                  (double) freed / (double) kMiB, (long long) before, (long long) card_copies());
+                if (copy_slots_.empty()) return 0;
+            }
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        }
+        if ((uint64_t) free_b < 256 * kMiB) return 0;
+    }
     const size_t ne = geo().n_expert;
     const auto plan = plan_swaps(heat_, copy_slots_, copy_candidates(),
                                  [&](size_t pair) { return copy_stride(pair); }, max_swaps);

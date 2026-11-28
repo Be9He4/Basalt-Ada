@@ -42,7 +42,8 @@ public:
     ZhaSession(const ZhaSession&) = delete;
     ZhaSession& operator=(const ZhaSession&) = delete;
 
-    bool init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err);
+    bool init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err,
+              uint64_t keep_free = 0);
 
     /// Append FP16 K/V rows (`[src_cap][kKvHeads * kHeadDim]` indexed by `(pos0 + r) % src_cap`) into ZHA leaves
     /// and compute attention output (`[rows][kHeads * kHeadDim]` FP32) using ZHA.
@@ -89,6 +90,7 @@ private:
 
     ZhaConfig cfg_;
     DemoteFn demote_;
+    uint64_t keep_free_ = 0;
     void* blas_ = nullptr;   // cublasHandle_t
     int64_t max_context_ = 0;
     int64_t zring_ = 0;

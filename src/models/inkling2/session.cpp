@@ -496,7 +496,12 @@ public:
         if (m_.zha_on()) {
             zha_ = std::make_unique<ZhaSession>();
             if (!zha_->init(m_.zha(), g_, m_.context(),
-                            [this](uint64_t need, uint64_t& freed) { return m_.demote(need, freed); }, err))
+                            [this](uint64_t need, uint64_t& freed) {
+                                const bool ok = m_.demote(need, freed);
+                                m_.sync_room();
+                                return ok;
+                            },
+                            err, m_.held_free(kElasticKeep)))
                 return false;
         }
         if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(call_rows, kPromptChunk), sh_->tap, m_.flags().diag_dump,   // DSPARK HOOK

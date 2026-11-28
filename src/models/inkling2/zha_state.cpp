@@ -1,6 +1,7 @@
 // src/models/inkling2/zha_state.cpp - ZHA configuration loader and per-session host/VRAM state for Inkling 2.
 #include "models/inkling2/zha_state.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 
 #include <cublas_v2.h>
@@ -164,6 +165,14 @@ ZhaSession::~ZhaSession() {
 void* ZhaSession::dev_alloc(size_t bytes, std::string& err) {
     void* p = nullptr;
     const size_t sz = std::max<size_t>(bytes, 256);
+    if (demote_ && keep_free_ > 0) {
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+            (uint64_t) free_b < (uint64_t) sz + keep_free_) {
+            uint64_t freed = 0;
+            demote_((uint64_t) sz + keep_free_ - (uint64_t) free_b, freed);
+        }
+    }
     if (cudaMalloc(&p, sz) != cudaSuccess) {
         if (demote_) {
             uint64_t freed = 0;
@@ -179,9 +188,11 @@ void* ZhaSession::dev_alloc(size_t bytes, std::string& err) {
     return p;
 }
 
-bool ZhaSession::init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err) {
+bool ZhaSession::init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err,
+                      uint64_t keep_free) {
     cfg_ = cfg;
     demote_ = std::move(demote);
+    keep_free_ = keep_free;
     max_context_ = max_context;
     max_chunks_ = max_chunks_of(max_context, cfg_.params.C);
     zring_ = zring_of(cfg_.params.recent, cfg_.params.C, kZhaSubRows);
@@ -330,6 +341,20 @@ bool ZhaSession::sum_recap(Slot& s, int new_cap, std::string& err) {
     const size_t arr_b = sum_array_bytes(new_cap, R);
     const size_t bhat_b = (size_t) kKvHeads * (size_t) new_cap * (size_t) R * sizeof(float);
     const size_t need_b = 2 * arr_b + bhat_b;
+    const uint64_t keep_vram = std::max<uint64_t>(keep_free_, 512ull << 20);
+    size_t free_b = 0, total_b = 0;
+    bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+    if (have_mem && demote_ && (uint64_t) free_b < need_b + keep_vram) {
+        uint64_t freed = 0;
+        demote_(need_b + keep_vram - (uint64_t) free_b, freed);
+        have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+    }
+    if (s.zk && have_mem && (uint64_t) free_b < need_b + (256ull << 20)) {
+        err = "ZHA: low VRAM for summaries (" + std::to_string(new_cap) + " chunks/head, " +
+              std::to_string(free_b >> 20) + " MiB free, " + std::to_string(need_b >> 20) +
+              " MiB needed; preventing WDDM overcommit)";
+        return false;
+    }
     void* p[3] = {};
     const size_t sizes[3] = {arr_b, arr_b, bhat_b};
     for (int i = 0; i < 3; ++i) {
