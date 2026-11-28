@@ -11,8 +11,8 @@ else()
   set(BASALT_ARM64 OFF)
 endif()
 
-# _basalt_cuda_arch_default is set before project() when the caller named no architecture; compiler detection has
-# since filled in the default of nvcc itself, which is replaced here.
+# _basalt_cuda_arch_default is set before project() when the caller named no architecture; compiler detection then
+# fills in the default of nvcc itself, which is replaced here.
 if(_basalt_cuda_arch_default)
   if(BASALT_ARM64)
     set(CMAKE_CUDA_ARCHITECTURES 121 CACHE STRING "CUDA architectures" FORCE)
