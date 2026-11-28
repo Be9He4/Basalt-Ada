@@ -255,6 +255,41 @@ class VisionCache(unittest.TestCase):
                 self.assertLessEqual(len(v.cache), 4)
                 self.assertLessEqual(v.cache_bytes, 4 * len(SVE))
 
+    def test_partial_batch_failure_keeps_committed_images(self):
+        from serve.engine.errors import EngineDied
+
+        calls: list[int] = []
+
+        class PartialFailEng:
+            def encode_images(self, jobs, timeout=None, on_ok=None):
+                calls.append(len(jobs))
+                if len(calls) == 1:
+                    _, part0 = jobs[0]
+                    part0.write_bytes(SVE)
+                    if on_ok is not None:
+                        on_ok(0, "OK 7 2 2 5")
+                    raise EngineDied("the engine did not answer the image command")
+                for _, part in jobs:
+                    part.write_bytes(SVE)
+                return ["OK 9 3 3 6"] * len(jobs)
+
+        v = EngineVision({})
+        v.attach(PartialFailEng())
+        try:
+            with self.assertRaises(EngineDied):
+                v.encode(blobs(["first", "second"]))
+            self.assertIn(key("first"), v.cache)
+            self.assertNotIn(key("second"), v.cache)
+            self.assertEqual(list(v.dir.glob("*.part")), [])
+            self.assertEqual(list(v.dir.glob("*.img")), [])
+
+            combined, counts = v.encode(blobs(["first", "second"]))
+            self.assertEqual(calls, [2, 1])                 # only "second" needed encoding on retry
+            self.assertEqual(counts, [7, 9])
+            self.assertEqual(combined.read_bytes(), SVE * 2)
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

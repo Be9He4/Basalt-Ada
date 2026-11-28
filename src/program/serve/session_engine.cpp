@@ -885,8 +885,13 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
             if (!ok) { fail = "cannot write " + words[i + 1]; break; }
-            replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)));
+            if (i + 2 < words.size()) {
+                std::printf("ENC OK %d %d %d %d\n", rows_n, grid.nx, grid.ny, ms_since(te));
+                std::fflush(stdout);
+            } else {
+                replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
+                                  std::to_string(ms_since(te)));
+            }
         }
     }
     session().images_done();

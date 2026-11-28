@@ -362,9 +362,9 @@ def make_handler(target: Service | Router):
         def _json(self, code, obj):
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = json.dumps(obj, ensure_ascii=True).encode("ascii")
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self._cors()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

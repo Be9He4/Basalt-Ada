@@ -817,11 +817,11 @@ class ProcessEngine:
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, on_ok=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
-        return self._encode("ENC " + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
+        return self._encode("ENC " + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout, on_ok=on_ok)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
@@ -842,7 +842,7 @@ class ProcessEngine:
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, on_ok=None) -> list[str]:
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -870,7 +870,11 @@ class ProcessEngine:
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
-                    got.append(line[4:])
+                    ok = line[4:]
+                    got.append(ok)
+                    deadline = time.monotonic() + timeout
+                    if on_ok is not None:
+                        on_ok(len(got) - 1, ok)
                 elif time.monotonic() > deadline:
                     self._retire(f"the {what} command timed out")
                     raise EngineDied(f"the engine did not answer the {what} command")

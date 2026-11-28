@@ -971,12 +971,15 @@ class Service:
             totals_with_cost(totals, self.cost_input_per_million, self.cost_output_per_million,
                              self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
+        encoding = int(s.get("encoding") or 0)
         if self.loading:
             state = "loading"
         elif busy and s.get("first_token") is None and not decoding:
             state = "reading"
         elif busy:
             state = "generating"
+        elif encoding:
+            state = "reading"
         elif not self.loaded():
             state = "unloaded"
         elif getattr(self.engine, "asleep", False) is True:
@@ -985,12 +988,14 @@ class Service:
             state = "idle"
         slots = self.slot_stats()
         rows, queue = self.slot_table()
+        elapsed_s = (round(time.time() - s["started"], 1) if busy and s.get("started") else
+                     round(time.time() - s["encoding_started"], 1) if encoding and s.get("encoding_started") else None)
         live = {"state": state, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue,
                 "prompt_tokens": s.get("prompt_tokens") if busy else None,
                 "generated": s.get("generated") if busy else None,
-                "elapsed_s": round(time.time() - s["started"], 1) if busy and s.get("started") else None,
+                "elapsed_s": elapsed_s,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
-                "phase": s.get("phase") if busy else None,
+                "phase": s.get("phase") if busy else ("encoding images" if encoding else None),
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
         info = dict(getattr(self.engine, "info", {}) or {})
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
@@ -1054,6 +1059,7 @@ class Service:
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
+        encoding = int(s.get("encoding") or 0)
         images = self.vision is not None
         return {
             "service": "basalt", "model": self.model,
@@ -1071,7 +1077,8 @@ class Service:
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
-            "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
+            "activity": {"requests": self.requests_done + int(busy) + encoding,
+                         "in_flight": int(busy) + int(s.get("queued") or 0) + encoding,
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
@@ -1294,6 +1301,12 @@ class Service:
             with self.fifo:
                 if getattr(self.vision, "in_engine", False):   # the encoder lives in the engine: it must be running
                     self.ensure_loaded()
+                with self.status_lock:
+                    enc_n = int(self.status.get("encoding") or 0) + 1
+                    self.status["encoding"] = enc_n
+                    if enc_n == 1:
+                        self.status["encoding_started"] = time.time()
+                    self.last_request_at = time.time()
                 try:
                     if not videos:
                         self.embeddings.path, counts = self.vision.encode(datas)
@@ -1306,6 +1319,12 @@ class Service:
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
                     raise
+                finally:
+                    with self.status_lock:
+                        enc_n = max(0, int(self.status.get("encoding") or 0) - 1)
+                        self.status["encoding"] = enc_n
+                        if enc_n == 0:
+                            self.status.pop("encoding_started", None)
         finally:
             with self.images_lock:
                 self.images_waiting -= held

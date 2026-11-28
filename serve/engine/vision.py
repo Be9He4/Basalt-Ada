@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -546,12 +547,25 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 if jobs:
-                    lines = self.engine.encode_images(jobs)
-                    for k, (_, part), line in zip(todo, jobs, lines):
+                    committed: set[int] = set()
+
+                    def commit(idx: int, line: str) -> None:
+                        if idx in committed or idx >= len(todo):
+                            return
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
+                        k, (_, part) = todo[idx], jobs[idx]
                         out = self.dir / f"{k}.sve"
                         os.replace(part, out)                 # published whole: a reader never sees half of it
                         self._remember(k, out, n)
+                        committed.add(idx)
+
+                    enc = self.engine.encode_images
+                    if "on_ok" in inspect.signature(enc).parameters:
+                        lines = enc(jobs, on_ok=commit)
+                    else:
+                        lines = enc(jobs)
+                    for idx, line in enumerate(lines):
+                        commit(idx, line)
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
