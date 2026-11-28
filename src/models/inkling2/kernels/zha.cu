@@ -475,22 +475,23 @@ __global__ void zha_prefill_cache_assign_kernel(int* __restrict__ glist, int g, 
             if (s >= 0) st[s] = now;
         }
     }
+    int scanned = 0;
     for (int i = 0; i < n; ++i) {
         const int c = glist[1 + i];
         if (c >= 0 && c < built && pm[c] >= 0) continue;   // cache hit (kZhaMiss bit clear)
         glist[1 + i] = c | kZhaMiss;
-        if (c < 0 || c >= built) continue;
-        int found = -1;
-        for (int k = 0; k < P; ++k) {
-            if (st[h] != now) { found = h; break; }
-            h = (h + 1) % P;
+        if (c < 0 || c >= built || scanned >= P) continue;
+        while (scanned < P && st[h] == now) {
+            if (++h == P) h = 0;
+            ++scanned;
         }
-        if (found < 0) continue;   // all P cache slots live in this batch: stage-only for excess misses
+        if (scanned >= P) continue;   // all P cache slots live in this batch: stage-only for excess misses
         if (own[h] >= 0) pm[own[h]] = -1;
         own[h] = c;
         pm[c] = h;
         st[h] = now;
-        h = (h + 1) % P;
+        if (++h == P) h = 0;
+        ++scanned;
     }
     a[0] = h;
 }
