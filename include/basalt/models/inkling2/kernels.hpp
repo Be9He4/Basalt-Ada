@@ -343,6 +343,7 @@ struct PostAttn {
     const float* query = nullptr;
     const float* norm = nullptr;
     float eps = 1e-6f;
+    void* q8 = nullptr;
     void* xh = nullptr;
     bool xh_bf16 = false;              ///< expert_input's type for the layer
     float* norm_out = nullptr;
@@ -375,6 +376,12 @@ struct MoeFinish {
 
 /// The activation rows' element type of a layer whose experts are `type`: true for bf16.
 constexpr bool expert_input_bf16(int type) { return type == 46; }
+/// Whether `experts_gate_up` / `experts_down` support a layer's expert formats (NVFP4=40 or MXFP8=46, gate/up/down alike).
+/// Other quant formats (Q8_0, Q4_K, IQ4_XS, IQ3_XS, mixed) fall back to `native_expert_grouped` + `experts_finish`.
+constexpr bool expert_tile_supported(int gu_type, int d_type, int up_type = -1) {
+    const int u = up_type < 0 ? gu_type : up_type;
+    return (gu_type == 40 || gu_type == 46) && d_type == gu_type && u == gu_type;
+}
 /// Bytes of the experts' scratch for `pairs` (row, slot) pairs: the down's input rows.
 size_t expert_h_bytes(int pairs, int64_t n_ff);
 /// Ints of the finish tickets (zeroed once; each call leaves them zero).

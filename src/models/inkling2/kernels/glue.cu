@@ -211,7 +211,7 @@ __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w
         }
         return;
     }
-    q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
+    if (q8) q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
 }
 
 using prep::conv_in;
@@ -826,7 +826,7 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
         for (int j = 0; j < kPer; ++j) a.mix_out[(size_t) r * kWidth + threadIdx.x + j * kThreads] = mixed[j];
         return;
     }
-    norm_out(mixed, nw, a.eps, nullptr, a.xh, a.xh_bf16, a.norm_out, r, red);
+    norm_out(mixed, nw, a.eps, a.q8, a.xh, a.xh_bf16, a.norm_out, r, red);
 }
 
 void check_rows(int rows, const char* what) {
