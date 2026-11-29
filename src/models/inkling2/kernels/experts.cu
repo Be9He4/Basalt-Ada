@@ -56,8 +56,10 @@ struct Finish {
                 float x;
                 if (r - j >= r0) {
                     x = 0.f;
-                    for (int q = 0; q < a.k; ++q)
-                        x = fmaf(a.w[(r - j) * a.k + q], __ldcg(a.rows + ((size_t) (r - j) * a.k + q) * kWidth + c), x);
+                    for (int q = 0; q < a.k; ++q) {
+                        const float wq = a.w[(r - j) * a.k + q];
+                        if (wq != 0.f) x = fmaf(wq, __ldcg(a.rows + ((size_t) (r - j) * a.k + q) * kWidth + c), x);
+                    }
                 } else {
                     const int p = a.pos[r] - j;
                     x = p < 0 ? 0.f : ring[(size_t) (p % kConvRing) * kWidth + c];
@@ -94,7 +96,10 @@ __global__ void __launch_bounds__(256) finish_rows_kernel(Finish f, int n_segs) 
 #pragma unroll
         for (int j = kConv - 1; j > 0; --j) xs[j] = xs[j - 1];
         float x = 0.f;
-        for (int q = 0; q < a.k; ++q) x = fmaf(a.w[r * a.k + q], __ldcg(a.rows + ((size_t) r * a.k + q) * kWidth + c), x);
+        for (int q = 0; q < a.k; ++q) {
+            const float wq = a.w[r * a.k + q];
+            if (wq != 0.f) x = fmaf(wq, __ldcg(a.rows + ((size_t) r * a.k + q) * kWidth + c), x);
+        }
         xs[0] = x;
         float acc = 0.f;
 #pragma unroll

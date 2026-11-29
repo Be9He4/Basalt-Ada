@@ -241,7 +241,7 @@ void router_select_plan(const float* logits, const float* bias, int rows, int k,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
                         int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream,
                         uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr,
-                        float cache_bias = 0.0f);
+                        float cache_bias = 0.0f, int tail_skip = 0);
 constexpr int kAheadExperts = basalt::kernels::kPlanAhead;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// The lookups of a window's first `rows` rows (the rows it keeps): for each of `visits` visits, ids[v][r][j] (row r of at
 /// most `row_stride`, k choices) adds 1 to tally[layer[v] * n_expert + id]. One block a visit.

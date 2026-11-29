@@ -11,6 +11,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
@@ -2296,6 +2297,70 @@ void test_router_select_plan() {
     }
     std::printf("%-34s %s\n", "  logits + select + plan (1..320)", ok ? "bitwise" : "FAIL");
     failures += !ok;
+
+    // ---- --route-tail-skip parity with ~half experts in RAM (0ull) + downstream -1 guards ----
+    std::vector<unsigned long long> ts_tab(NE);
+    for (int e = 0; e < NE; ++e) ts_tab[(size_t) e] = (e % 2 == 0) ? 0ull : (unsigned long long) (0x200000ull + (uint64_t) e * 4096ull);
+    unsigned long long* dt_ts = dev(ts_tab);
+    int32_t* di_base = zeros<int32_t>(RMAX * K);
+    float* dw_base = zeros<float>(RMAX * K);
+    int32_t* vl_ts = dev(std::vector<int32_t>{0});
+    CpuBell* bell_ts = nullptr;
+    CpuBell* bell_ts_d = nullptr;
+    cudaHostAlloc((void**) &bell_ts, sizeof(CpuBell), cudaHostAllocMapped);
+    *bell_ts = CpuBell{};
+    bell_ts->abort = 1u;
+    cudaHostGetDevicePointer((void**) &bell_ts_d, bell_ts, 0);
+    int32_t* ids_m_ts = nullptr;
+    int32_t* ids_m_ts_d = nullptr;
+    cudaHostAlloc((void**) &ids_m_ts, (size_t) RMAX * K * 4, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**) &ids_m_ts_d, ids_m_ts, 0);
+    float* cpu_ts = nullptr;
+    float* cpu_ts_d = nullptr;
+    cudaHostAlloc((void**) &cpu_ts, (size_t) RMAX * K * H * 4, cudaHostAllocMapped);
+    std::fill_n(cpu_ts, (size_t) RMAX * K * H, 1.0f);
+    cudaHostGetDevicePointer((void**) &cpu_ts_d, cpu_ts, 0);
+    float* out_ts = zeros<float>(RMAX * K * H);
+    uint32_t* seq_ts = zeros<uint32_t>(2);
+    bool ts_ok = true;
+    for (int R : {1, 2, 4, 16}) {
+        bk::router_logits(dx, dg, R, ra, dlog, nullptr);
+        cudaMemset(tl_ref, 0, NE * 4);
+        cudaMemset(tl_got, 0, NE * 4);
+        router_select_plan(dlog, db, R, K, NE, ra.weight_scale, di_base, dw_base, dt_ts, p_ref, s_ref, ng_ref, dst_ref, tok_ref, nullptr,
+                           tl_ref, rb_ref, rn_ref, 0.08f, 0);
+        router_select_plan(dlog, db, R, K, NE, ra.weight_scale, di_got, dw_got, dt_ts, p_got, s_got, ng_got, dst_got, tok_got, nullptr,
+                           tl_got, rb_got, rn_got, 0.08f, 4);
+        moe_cpu_ring(di_got, R, K, dt_ts, 0, ids_m_ts_d, bell_ts_d, seq_ts, nullptr);
+        moe_cpu_merge(di_got, R, K, dt_ts, cpu_ts_d, out_ts, tl_got, nullptr);
+        heat_fold(di_got, vl_ts, 1, R, R, K, NE, tl_got, nullptr);
+        ts_ok &= cudaDeviceSynchronize() == cudaSuccess;
+
+        auto ref_i = host(di_base, R * K);
+        auto ref_w = host(dw_base, R * K);
+        std::vector<uint8_t> tail((size_t) R * K);
+        for (int i = 0; i < R * K; ++i) tail[(size_t) i] = bk::route_weight_rank(ref_w.data(), i, K) >= 4;
+        for (int i = 0; i < R * K; ++i) {
+            const bool miss = ref_i[(size_t) i] >= 0 && !ts_tab[(size_t) ref_i[(size_t) i]];
+            if (bk::route_tail_drop(ref_i.data(), tail.data(), R * K, i, miss)) {
+                ref_i[(size_t) i] = -1;
+                ref_w[(size_t) i] = 0.0f;
+            }
+        }
+        const int g_r = host(ng_ref, 1)[0], g_g = host(ng_got, 1)[0];
+        const auto sr = host(s_ref, g_r + 2), sg = host(s_got, g_g + 2);
+        const int tot = sr[(size_t) g_r];
+        ts_ok &= g_r == g_g && sr == sg &&
+                 ref_i == host(di_got, R * K) &&
+                 std::memcmp(ref_w.data(), host(dw_got, R * K).data(), (size_t) R * K * 4) == 0 &&
+                 host(p_ref, g_r) == host(p_got, g_g) &&
+                 host(dst_ref, tot) == host(dst_got, tot) &&
+                 host(tok_ref, tot) == host(tok_got, tot);
+    }
+    std::printf("%-34s %s\n", "  router_select_plan tail_skip", ts_ok ? "bitwise" : "FAIL");
+    failures += !ts_ok;
+    cudaFree(dt_ts); cudaFree(di_base); cudaFree(dw_base); cudaFree(vl_ts); cudaFree(out_ts); cudaFree(seq_ts);
+    cudaFreeHost(bell_ts); cudaFreeHost(ids_m_ts); cudaFreeHost(cpu_ts);
     cudaFree(dx); cudaFree(dg); cudaFree(db); cudaFree(dlog); cudaFree(dlog1);
     cudaFree(dw_ref); cudaFree(dw_got); cudaFree(di_ref); cudaFree(di_got);
     cudaFree(dt); cudaFree(p_ref); cudaFree(p_got); cudaFree(rb_ref); cudaFree(rb_got);

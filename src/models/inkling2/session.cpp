@@ -1669,10 +1669,11 @@ private:
             k.ra_on = true;
         }
         if (g_.n_expert == 128 && rows <= kDecodeRows) {
+            const int tail_skip = m_.peer_experts() ? 0 : m_.flags().route.tail_skip;
             router_select_plan(x.rlog_, w.router_bias, rows, g_.n_used, g_.n_expert, g_.expert_scale, ids, x.rw_,
                                w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                                k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi,
-                               m_.flags().route.prior);
+                               m_.flags().route.prior, tail_skip);
         } else {
             basalt::kernels::moe_plan(ids, rows, g_.n_used, g_.n_expert, w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                      k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);

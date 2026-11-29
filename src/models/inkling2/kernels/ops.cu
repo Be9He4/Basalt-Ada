@@ -4,6 +4,7 @@
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -453,7 +454,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_cpu_ring_kernel(const int32_
     if (threadIdx.x < kRingWords) ram_rows[threadIdx.x] = 0ull;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
-        if (!blobs[ids[i]]) {
+        const int e = ids[i];
+        if (e >= 0 && !blobs[e]) {
             const int r = i / k;
             atomicOr(&ram_rows[r >> 6], 1ull << (r & 63));
         }
@@ -519,7 +521,7 @@ __global__ void __launch_bounds__(kMergeThreads) moe_cpu_merge_kernel(const int3
                                                                       uint32_t* __restrict__ tally, CpuBell* bell,
                                                                       const uint32_t* seq) {
     const int p = blockIdx.x, e = ids[p];
-    if (blobs[e]) return;
+    if (e < 0 || blobs[e]) return;
     if (bell) {   // the pool's rows land in mapped memory while this waits
         __shared__ uint32_t taken;
         if (threadIdx.x == 0) {
@@ -608,7 +610,7 @@ __global__ void __launch_bounds__(kPrefetchThreads) expert_prefetch_kernel(const
         for (int i = 0; i < n; ++i) {
             bool seen = false;
             for (int j = 0; j < i; ++j) seen |= ids[j] == ids[i];
-            if (!seen && blobs[ids[i]]) addr[m++] = blobs[ids[i]];   // 0: in RAM, the CPU's
+            if (ids[i] >= 0 && !seen && blobs[ids[i]]) addr[m++] = blobs[ids[i]];   // 0: in RAM, the CPU's
         }
         nu = m;
     }
@@ -719,7 +721,10 @@ __global__ void heat_fold_kernel(const int32_t* __restrict__ ids, const int32_t*
     const int v = blockIdx.x;
     const int32_t* vid = ids + (size_t) v * row_stride * k;
     uint32_t* t = tally + (size_t) layer[v] * n_expert;
-    for (int i = threadIdx.x; i < rows * k; i += blockDim.x) atomicAdd(t + vid[i], 1u);
+    for (int i = threadIdx.x; i < rows * k; i += blockDim.x) {
+        const int e = vid[i];
+        if (e >= 0) atomicAdd(t + e, 1u);
+    }
 }
 
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
@@ -793,7 +798,7 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
                           int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
                           int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
                           unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-                          float cache_bias) {
+                          float cache_bias, int tail_skip) {
     constexpr int NE = 128;
     __shared__ unsigned long long blob[NE];
     __shared__ unsigned long long gblob[NE];
@@ -834,7 +839,19 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sel[r];
         const float denom = sum + 1e-20f;
-        for (int r = 0; r < k; ++r) weights[r] = sel[r] / denom * weight_scale;
+        float wt[16];
+        for (int r = 0; r < k; ++r) {
+            wt[r] = sel[r] / denom * weight_scale;
+            weights[r] = wt[r];
+        }
+        if (tail_skip > 0 && tail_skip < k) {
+            for (int r = 0; r < k; ++r) {
+                if (!blob[sid[r]] && bk::route_weight_rank(wt, r, k) >= tail_skip) {
+                    ids[r] = -1;
+                    weights[r] = 0.0f;
+                }
+            }
+        }
     }
 
     int sv = c;
@@ -887,7 +904,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
                                 int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
                                 int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
                                 unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-                                float cache_bias) {
+                                float cache_bias, int tail_skip) {
     constexpr int NE = 128;
     __shared__ unsigned long long blob[NE];
     __shared__ unsigned long long gblob[NE];
@@ -897,6 +914,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
     __shared__ int32_t sid[kMaxPairs];
     __shared__ int32_t wcnt[8 * NE];
     __shared__ int wsum[4][2];
+    __shared__ uint8_t non_tail[NE];
     __shared__ int groups;
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
@@ -969,6 +987,22 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
     }
     __syncthreads();
 
+    if (tail_skip > 0 && tail_skip < k) {
+        if (tid < NE) non_tail[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < rows * k; i += 256)
+            if (bk::route_weight_rank(weights, i, k) < tail_skip) non_tail[sid[i]] = 1;
+        __syncthreads();
+        for (int i = tid; i < rows * k; i += 256) {
+            const int e = sid[i];
+            if (!blob[e] && !non_tail[e]) {
+                ids[i] = -1;
+                weights[i] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+
     if (tid < NE) {
         const int c = count[tid];
         int s = c, used = c > 0;
@@ -1030,18 +1064,19 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
                         int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream,
-                        uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float cache_bias) {
+                        uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float cache_bias,
+                        int tail_skip) {
     if (rows <= 0) return;
     if (n_expert != 128 || rows * k > kMaxPairs || k > 16)
         throw std::runtime_error("inkling2 router_select_plan: unsupported geometry");
     if (rows == 1) {
         bk::launch_pdl(router_select_plan_kernel, dim3(1), dim3(128), 0, (cudaStream_t) stream, logits, bias, k,
                        weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n,
-                       cache_bias);
+                       cache_bias, tail_skip);
     } else {
         bk::launch_pdl(router_select_plan_multi_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, logits, bias, rows, k,
                        weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n,
-                       cache_bias);
+                       cache_bias, tail_skip);
     }
     check("router_select_plan");
 }

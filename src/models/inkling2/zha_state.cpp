@@ -344,7 +344,7 @@ bool ZhaSession::sum_recap(Slot& s, int new_cap, std::string& err) {
     const uint64_t keep_vram = std::max<uint64_t>(keep_free_, 512ull << 20);
     size_t free_b = 0, total_b = 0;
     bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
-    if (have_mem && demote_ && (uint64_t) free_b < need_b + keep_vram) {
+    if (have_mem && demote_ && new_cap > s.zcap && (uint64_t) free_b < need_b + keep_vram) {
         uint64_t freed = 0;
         demote_(need_b + keep_vram - (uint64_t) free_b, freed);
         have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
@@ -405,8 +405,9 @@ bool ZhaSession::sum_recap(Slot& s, int new_cap, std::string& err) {
 
 bool ZhaSession::sum_room(Slot& s, int need_chunks, std::string& err) {
     if (need_chunks <= s.zcap) return true;
-    int cap = std::max(s.zcap, zcap0_);
-    while (cap < need_chunks && cap < max_chunks_) cap = std::min(max_chunks_, cap * 2);
+    constexpr int kZhaSumStep = 1024;   // +64k tokens (+78 MiB across all 8 global slots)
+    int cap = ((need_chunks + kZhaSumStep - 1) / kZhaSumStep) * kZhaSumStep;
+    cap = std::min(max_chunks_, std::max(cap, zcap0_));
     return sum_recap(s, cap, err);
 }
 
@@ -470,6 +471,23 @@ bool ZhaSession::attend(int visit_slot, const float* q, const float* r, const fl
                 }
                 s.zbuilt = std::min(s.zbuilt, (int) (p / C));
                 zha::zha_cache_clear(s.zcache, kKvHeads, max_chunks_, stream);
+                if (s.zcap > zcap0_) {
+                    constexpr int kZhaSumStep = 1024;
+                    const int want_chunks = (int) ((pos0 + rows) / C) + 1;
+                    int cap = ((want_chunks + kZhaSumStep - 1) / kZhaSumStep) * kZhaSumStep;
+                    cap = std::min(max_chunks_, std::max(cap, zcap0_));
+                    if (cap + kZhaSumStep <= s.zcap) {
+                        const int R = cfg_.params.R;
+                        const size_t need_b = 2 * sum_array_bytes(cap, R) +
+                                              (size_t) kKvHeads * (size_t) cap * (size_t) R * sizeof(float);
+                        size_t free_b = 0, total_b = 0;
+                        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+                            (uint64_t) free_b >= need_b + (256ull << 20)) {
+                            std::string shrink_err;
+                            (void) sum_recap(s, cap, shrink_err);
+                        }
+                    }
+                }
                 const int pchunks = (int) (p / C);
                 if (!sum_room(s, pchunks + 1, err)) return false;
                 if (s.zbuilt < pchunks) {
