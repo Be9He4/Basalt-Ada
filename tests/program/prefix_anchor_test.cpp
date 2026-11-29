@@ -8,7 +8,11 @@
 #include <vector>
 
 using basalt::program::serve::HeldMeet;
+using basalt::program::serve::ImgSpan;
+using basalt::program::serve::kRespellMax;
 using basalt::program::serve::meet_held;
+using basalt::program::serve::meet_held_media;
+using basalt::program::serve::pad_run_len;
 using basalt::program::serve::respell_fits;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
@@ -74,13 +78,81 @@ int main() {
     check(meet({10, 11, 3, 4}, {10, 11, 1, 2}, false).held == 0, "without a tokenizer table only a prefix meets");
     check(meet({10, 11, 3, 4}, {10, 11, 1, 12}).held == 0, "an id without bytes (a picture's): the prompt is as it is");
     check(meet({10, 11, 12, 4}, {10, 11, 1, 2}).held == 0, "a prompt id without bytes: the prompt is as it is");
-    {   // a reply of 1<<17 + 1 pieces is another conversation, not a reply sent back
+    {   // a reply past the old 131k cap still respells, while > kRespellMax (1M) does not
+        Ids held_ok = {10, 11}, prompt_ok = {10, 11, 7};
+        held_ok.insert(held_ok.end(), 200000, 5);
+        prompt_ok.insert(prompt_ok.end(), 199998, 5);
+        prompt_ok.push_back(4);
+        check(meet(prompt_ok, held_ok).respelled(), "a 200k-token respelled span (> old 131k cap) still meets");
+
         Ids held = {10, 11}, prompt = {10, 11};
-        for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(5);
-        for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
+        held.insert(held.end(), (size_t) kRespellMax + 1, 5);
+        prompt.insert(prompt.end(), (size_t) kRespellMax + 1, 5);
         prompt[2] = 3;
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        check(meet(prompt, held).held == 0, "more than kRespellMax past the shared start: as it is");
+    }
+    {   // meet_held_media: new screenshot appended after a BPE-split reply (the browser.screenshot case)
+        const Ids held = {10, 11, 1, 2};
+        const Ids prompt = {10, 11, 3, 12, 12, 4};
+        const std::vector<ImgSpan> p_imgs = {{3, pad_run_len(prompt.data(), (int64_t) prompt.size(), 3), 0xAAA1}};
+        const std::vector<ImgSpan> h_imgs = {};
+        const HeldMeet m = meet_held_media(prompt.data(), (int64_t) prompt.size(), p_imgs, held.data(),
+                                           (int64_t) held.size(), h_imgs, true, bytes);
+        check(m.held == 4 && m.resume == 3 && m.respelled(),
+              "media: new image appended after BPE-split reply still respells");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 12, 12, 4}),
+              "media: spliced prompt keeps held reply and shifts new image after it");
+        const int64_t delta = (int64_t) out.size() - (int64_t) prompt.size();
+        check(p_imgs[0].start + delta == 4 && out[4] == 12 && out[5] == 12,
+              "media: shifted image start lands on pad run");
+    }
+    {   // meet_held_media: existing image before BPE split
+        const Ids held = {10, 12, 12, 1, 2};
+        const Ids prompt = {10, 12, 12, 3, 4};
+        const std::vector<ImgSpan> h_imgs = {{1, 2, 0xBBB2}};
+        const std::vector<ImgSpan> p_imgs = {{1, 2, 0xBBB2}};
+        const HeldMeet m = meet_held_media(prompt.data(), (int64_t) prompt.size(), p_imgs, held.data(),
+                                           (int64_t) held.size(), h_imgs, true, bytes);
+        check(m.held == 5 && m.resume == 4 && m.respelled(),
+              "media: existing image before BPE split still respells");
+    }
+    {   // meet_held_media: existing image inside respelled span + new image appended after
+        const Ids held = {10, 11, 1, 2, 12, 12, 6};
+        const Ids prompt = {10, 11, 3, 12, 12, 6, 12, 12, 4};
+        const std::vector<ImgSpan> h_imgs = {{4, 2, 0xCCC3}};
+        const std::vector<ImgSpan> p_imgs = {{3, 2, 0xCCC3}, {6, 2, 0xDDD4}};
+        const HeldMeet m = meet_held_media(prompt.data(), (int64_t) prompt.size(), p_imgs, held.data(),
+                                           (int64_t) held.size(), h_imgs, true, bytes);
+        check(m.held == 7 && m.resume == 6 && m.respelled(),
+              "media: existing image inside respelled span + new image after still respells");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 12, 12, 6, 12, 12, 4}),
+              "media: spliced prompt aligns old image to held start and shifts new image");
+        const int64_t delta = (int64_t) out.size() - (int64_t) prompt.size();
+        check(h_imgs[0].start == 4 && p_imgs[1].start + delta == 7,
+              "media: old image maps to held_imgs[0].start and new image shifts by delta");
+    }
+    {   // meet_held_media: mismatched hash, mismatched len, extra image in held, or held has more images -> {}
+        const Ids held = {10, 11, 1, 2, 12, 12, 6};
+        const Ids prompt = {10, 11, 3, 12, 12, 6, 4};
+        const std::vector<ImgSpan> h_imgs = {{4, 2, 0xCCC3}};
+        check(meet_held_media(prompt.data(), (int64_t) prompt.size(), {{3, 2, 0xDEAD}}, held.data(),
+                              (int64_t) held.size(), h_imgs, true, bytes).held == 0,
+              "media: mismatched image hash is rejected");
+        check(meet_held_media(prompt.data(), (int64_t) prompt.size(), {{3, 1, 0xCCC3}}, held.data(),
+                              (int64_t) held.size(), h_imgs, true, bytes).held == 0,
+              "media: mismatched image run length is rejected");
+        check(meet_held_media(prompt.data(), (int64_t) prompt.size(), {}, held.data(),
+                              (int64_t) held.size(), h_imgs, true, bytes).held == 0,
+              "media: held with more images than prompt is rejected");
+        const Ids prompt_no_pad = {10, 11, 3, 6, 4};
+        check(meet_held_media(prompt_no_pad.data(), (int64_t) prompt_no_pad.size(), {{3, 2, 0xCCC3}}, held.data(),
+                              (int64_t) held.size(), h_imgs, true, bytes).held == 0,
+              "media: mismatched pad tokens at image span is rejected");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};

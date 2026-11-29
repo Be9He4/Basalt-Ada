@@ -879,6 +879,10 @@ public:
 
 private:
     Flow prepare_image() override;
+    void sync_image_starts() override {
+        for (size_t i = 0; i < blocks_.size() && i < runtime_.req_imgs.size(); ++i)
+            blocks_[i].at = runtime_.req_imgs[i].start;
+    }
     Flow admit_room() override;
     Flow decode() override { return decode_loop(*this); }
     Flow make_room() override {
