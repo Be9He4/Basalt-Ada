@@ -36,6 +36,7 @@ struct ZhaConfig {
 class ZhaSession {
 public:
     using DemoteFn = std::function<bool(uint64_t need_bytes, uint64_t& freed)>;
+    using ReleaseFn = std::function<void()>;
 
     ZhaSession() = default;
     ~ZhaSession();
@@ -43,7 +44,10 @@ public:
     ZhaSession& operator=(const ZhaSession&) = delete;
 
     bool init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err,
-              uint64_t keep_free = 0);
+              uint64_t keep_free = 0, ReleaseFn on_release = {});
+
+    void release_prompt_wk(void* stream);
+    bool prompt_wk_mapped() const { return wk_vmm_mapped_; }
 
     /// Append FP16 K/V rows (`[src_cap][kKvHeads * kHeadDim]` indexed by `(pos0 + r) % src_cap`) into ZHA leaves
     /// and compute attention output (`[rows][kHeads * kHeadDim]` FP32) using ZHA.
@@ -86,10 +90,12 @@ private:
     bool leaf_room(Slot& s, int64_t need, std::string& err);
     bool sum_recap(Slot& s, int new_cap, std::string& err);
     bool sum_room(Slot& s, int need_chunks, std::string& err);
+    bool ensure_prompt_wk(std::string& err);
     void* dev_alloc(size_t bytes, std::string& err);
 
     ZhaConfig cfg_;
     DemoteFn demote_;
+    ReleaseFn on_release_;
     uint64_t keep_free_ = 0;
     void* blas_ = nullptr;   // cublasHandle_t
     int64_t max_context_ = 0;
@@ -100,6 +106,11 @@ private:
     std::vector<Slot> slots_;
     zha::ZhaWork wk_;       ///< shared prompt scratch (up to kZhaSubRows, heads = 1)
     zha::ZhaWork wk_dec_;   ///< shared decode scratch (up to 4 rows, heads = 1)
+    uint8_t* wk_vmm_va_ = nullptr;
+    uint64_t wk_vmm_bytes_ = 0;
+    uint64_t wk_vmm_gran_ = 0;
+    std::vector<unsigned long long> wk_vmm_handles_;
+    bool wk_vmm_mapped_ = false;
     std::vector<void*> dev_bufs_;
 };
 

@@ -2,6 +2,7 @@
 #include "models/inkling2/zha_state.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
 #include <cublas_v2.h>
@@ -158,6 +159,14 @@ ZhaSession::~ZhaSession() {
         if (s.zv) cudaFree(s.zv);
         if (s.zb) cudaFree(s.zb);
     }
+    if (wk_vmm_va_) {
+        for (size_t i = 0; i < wk_vmm_handles_.size(); ++i)
+            basalt::core::vmm::unmap(wk_vmm_va_ + i * wk_vmm_gran_, wk_vmm_gran_, wk_vmm_handles_[i]);
+        wk_vmm_handles_.clear();
+        wk_vmm_mapped_ = false;
+        basalt::core::vmm::release_range(wk_vmm_va_, wk_vmm_bytes_);
+        wk_vmm_va_ = nullptr;
+    }
     for (void* p : dev_bufs_) cudaFree(p);
     if (blas_) cublasDestroy(reinterpret_cast<cublasHandle_t>(blas_));
 }
@@ -189,9 +198,10 @@ void* ZhaSession::dev_alloc(size_t bytes, std::string& err) {
 }
 
 bool ZhaSession::init(const ZhaConfig& cfg, const Geometry& g, int64_t max_context, DemoteFn demote, std::string& err,
-                      uint64_t keep_free) {
+                      uint64_t keep_free, ReleaseFn on_release) {
     cfg_ = cfg;
     demote_ = std::move(demote);
+    on_release_ = std::move(on_release);
     keep_free_ = keep_free;
     max_context_ = max_context;
     max_chunks_ = max_chunks_of(max_context, cfg_.params.C);
@@ -211,25 +221,69 @@ bool ZhaSession::init(const ZhaConfig& cfg, const Geometry& g, int64_t max_conte
         const int per = kHeads / kKvHeads;
         const size_t hs = (size_t) kZhaSubRows * (size_t) max_chunks_;
         wk_.s_floats = work_s_floats(kZhaSubRows, max_chunks_);
-        wk_.S = static_cast<float*>(dev_alloc(wk_.s_floats * sizeof(float), err));
-        wk_.score = static_cast<float*>(dev_alloc((size_t) (per + 1) * hs * sizeof(float), err));
-        wk_.rstar = static_cast<uint8_t*>(dev_alloc((size_t) per * hs, err));
-        wk_.sel = static_cast<uint8_t*>(dev_alloc((size_t) per * hs, err));
         wk_.cmap = static_cast<int*>(dev_alloc((size_t) kKvHeads * (size_t) max_chunks_ * sizeof(int), err));
         wk_.count = static_cast<int*>(dev_alloc((size_t) kKvHeads * sizeof(int), err));
         wk_.glist = static_cast<int*>(dev_alloc((size_t) kKvHeads * (size_t) (max_chunks_ + 1) * sizeof(int), err));
+        if (!wk_.cmap || !wk_.count || !wk_.glist) return false;
         wk_.heads = 1;
         const size_t stage_keys = (size_t) max_chunks_ * (size_t) cfg_.params.C;
         wk_.stage.row = kHeadDim;
         wk_.stage.headed = 0;
         wk_.stage.q4 = 1;
-        wk_.stage.kc = static_cast<int8_t*>(dev_alloc(stage_keys * (kHeadDim / 2), err));
-        wk_.stage.vc = static_cast<int8_t*>(dev_alloc(stage_keys * (kHeadDim / 2), err));
-        wk_.stage.ks = static_cast<uint16_t*>(dev_alloc(stage_keys * (kHeadDim / 32) * sizeof(uint16_t), err));
-        wk_.stage.vs = static_cast<uint16_t*>(dev_alloc(stage_keys * (kHeadDim / 32) * sizeof(uint16_t), err));
-        if (!wk_.S || !wk_.score || !wk_.rstar || !wk_.sel || !wk_.cmap || !wk_.count || !wk_.glist ||
-            !wk_.stage.kc || !wk_.stage.vc || !wk_.stage.ks || !wk_.stage.vs)
-            return false;
+
+        const size_t sz_s = wk_.s_floats * sizeof(float);
+        const size_t sz_score = (size_t) (per + 1) * hs * sizeof(float);
+        const size_t sz_rstar = (size_t) per * hs;
+        const size_t sz_sel = (size_t) per * hs;
+        const size_t sz_kc = stage_keys * (kHeadDim / 2);
+        const size_t sz_vc = stage_keys * (kHeadDim / 2);
+        const size_t sz_ks = stage_keys * (kHeadDim / 32) * sizeof(uint16_t);
+        const size_t sz_vs = stage_keys * (kHeadDim / 32) * sizeof(uint16_t);
+
+        const auto align256 = [](size_t b) -> size_t { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
+        size_t off = 0;
+        const size_t o_s = off;      off += align256(sz_s);
+        const size_t o_score = off;  off += align256(sz_score);
+        const size_t o_rstar = off;  off += align256(sz_rstar);
+        const size_t o_sel = off;    off += align256(sz_sel);
+        const size_t o_kc = off;     off += align256(sz_kc);
+        const size_t o_vc = off;     off += align256(sz_vc);
+        const size_t o_ks = off;     off += align256(sz_ks);
+        const size_t o_vs = off;     off += align256(sz_vs);
+
+        const uint64_t gran = (cfg_.pool_chunks > 0 && basalt::core::vmm::supported()) ? basalt::core::vmm::granularity() : 0;
+        if (gran > 0) {
+            const uint64_t total = ((uint64_t) off + gran - 1) / gran * gran;
+            if (uint8_t* va = basalt::core::vmm::reserve(total)) {
+                wk_vmm_va_ = va;
+                wk_vmm_bytes_ = total;
+                wk_vmm_gran_ = gran;
+                wk_vmm_mapped_ = false;
+                wk_.S = reinterpret_cast<float*>(va + o_s);
+                wk_.score = reinterpret_cast<float*>(va + o_score);
+                wk_.rstar = reinterpret_cast<uint8_t*>(va + o_rstar);
+                wk_.sel = reinterpret_cast<uint8_t*>(va + o_sel);
+                wk_.stage.kc = reinterpret_cast<int8_t*>(va + o_kc);
+                wk_.stage.vc = reinterpret_cast<int8_t*>(va + o_vc);
+                wk_.stage.ks = reinterpret_cast<uint16_t*>(va + o_ks);
+                wk_.stage.vs = reinterpret_cast<uint16_t*>(va + o_vs);
+                basalt::log::info("basalt inkling2", "ZHA prompt scratch: %.1f MiB VMM demand-mapped (0 MiB during decode)",
+                                  (double) wk_vmm_bytes_ / (double) (1ull << 20));
+            }
+        }
+        if (!wk_vmm_va_) {
+            wk_.S = static_cast<float*>(dev_alloc(sz_s, err));
+            wk_.score = static_cast<float*>(dev_alloc(sz_score, err));
+            wk_.rstar = static_cast<uint8_t*>(dev_alloc(sz_rstar, err));
+            wk_.sel = static_cast<uint8_t*>(dev_alloc(sz_sel, err));
+            wk_.stage.kc = static_cast<int8_t*>(dev_alloc(sz_kc, err));
+            wk_.stage.vc = static_cast<int8_t*>(dev_alloc(sz_vc, err));
+            wk_.stage.ks = static_cast<uint16_t*>(dev_alloc(sz_ks, err));
+            wk_.stage.vs = static_cast<uint16_t*>(dev_alloc(sz_vs, err));
+            if (!wk_.S || !wk_.score || !wk_.rstar || !wk_.sel ||
+                !wk_.stage.kc || !wk_.stage.vc || !wk_.stage.ks || !wk_.stage.vs)
+                return false;
+        }
     }
 
     // Shared decode work buffer (rows <= 4, heads = 1)
@@ -510,6 +564,9 @@ bool ZhaSession::attend(int visit_slot, const float* q, const float* r, const fl
             }
             s.zpos = p + n;
 
+            const bool use_prompt_wk = !(cfg_.pool_chunks > 0 && n <= 4 &&
+                                         1 + std::min(cfg_.params.max_sel, max_chunks_) <= cfg_.pool_chunks);
+            if (use_prompt_wk && !ensure_prompt_wk(err)) return false;
             const zha::ZhaWork& wk = n <= 4 ? wk_dec_ : wk_;
             zha::zha_attend(blas_, cfg_.params, q + (size_t) off * (size_t) (kHeads * kHeadDim),
                             leaves, ring, zring_, s.zk, s.zv, s.zb, s.zbuilt, max_chunks_, p, n,
@@ -523,6 +580,48 @@ bool ZhaSession::attend(int visit_slot, const float* q, const float* r, const fl
         return false;
     }
     return true;
+}
+
+bool ZhaSession::ensure_prompt_wk(std::string& err) {
+    if (!wk_vmm_va_ || wk_vmm_mapped_) return true;
+    const uint64_t keep_vram = std::max<uint64_t>(keep_free_, 256ull << 20);
+    size_t free_b = 0, total_b = 0;
+    if (demote_ && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+        (uint64_t) free_b < wk_vmm_bytes_ + keep_vram) {
+        uint64_t freed = 0;
+        demote_(wk_vmm_bytes_ + keep_vram - (uint64_t) free_b, freed);
+    }
+    for (uint64_t off = 0; off < wk_vmm_bytes_; off += wk_vmm_gran_) {
+        bool oom = false;
+        unsigned long long h = basalt::core::vmm::map(wk_vmm_va_ + off, wk_vmm_gran_, &oom);
+        if (h == 0 && demote_) {
+            uint64_t freed = 0;
+            demote_(wk_vmm_bytes_ - off + (64ull << 20), freed);
+            oom = false;
+            h = basalt::core::vmm::map(wk_vmm_va_ + off, wk_vmm_gran_, &oom);
+        }
+        if (h == 0) {
+            for (size_t i = 0; i < wk_vmm_handles_.size(); ++i)
+                basalt::core::vmm::unmap(wk_vmm_va_ + i * wk_vmm_gran_, wk_vmm_gran_, wk_vmm_handles_[i]);
+            wk_vmm_handles_.clear();
+            err = "ZHA: out of GPU VRAM mapping prompt scratch (" + std::to_string(wk_vmm_bytes_ >> 20) + " MiB)";
+            return false;
+        }
+        wk_vmm_handles_.push_back(h);
+    }
+    wk_vmm_mapped_ = true;
+    return true;
+}
+
+void ZhaSession::release_prompt_wk(void* stream) {
+    if (!wk_vmm_va_ || !wk_vmm_mapped_) return;
+    if (stream) cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    else cudaDeviceSynchronize();
+    for (size_t i = 0; i < wk_vmm_handles_.size(); ++i)
+        basalt::core::vmm::unmap(wk_vmm_va_ + i * wk_vmm_gran_, wk_vmm_gran_, wk_vmm_handles_[i]);
+    wk_vmm_handles_.clear();
+    wk_vmm_mapped_ = false;
+    if (on_release_) on_release_();
 }
 
 void ZhaSession::commit_decode(int64_t committed) {

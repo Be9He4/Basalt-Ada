@@ -67,6 +67,14 @@ bool guess_prefetch_fits(int device) {
     return cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess && l2 >= kGuessPrefetchMinL2;
 }
 
+bool zha_graphs_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("BASALT_ZHA_GRAPHS");
+        return !v || std::string(v) != "0";
+    }();
+    return on;
+}
+
 constexpr int kWindowRows = kDecodeRows; // rows of one conversation's window (also its ring margin and logits buffer)
 constexpr int kMaxRows = kBatchRows;     // widest batched forward call across conversations
 constexpr int kChunkRead = 16;           // a longer read runs on the prompt path, a shorter one as decode windows
@@ -501,7 +509,17 @@ public:
                                 m_.sync_room();
                                 return ok;
                             },
-                            err, m_.held_free(kElasticKeep)))
+                            err, m_.held_free(kElasticKeep),
+                            [this]() {
+                                if (!m_.wedged() && m_.copies() && !m_.lent() && m_.loaned() == 0 &&
+                                    m_.promoted() < m_.spill().spilled) {
+                                    const int64_t before = m_.card_copies();
+                                    m_.sync_room();
+                                    m_.promote(m_.held_free(1024ull << 20));
+                                    m_.note_shortage("post-zha-prefill promote");
+                                    m_.log_copy_change("post-zha-prefill promote", before);
+                                }
+                            }))
                 return false;
         }
         if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(call_rows, kPromptChunk), sh_->tap, m_.flags().diag_dump,   // DSPARK HOOK
@@ -532,6 +550,7 @@ public:
         if (!admit(err)) return {model::Status::Error, "inkling2: " + err};
         const Admitted held{*this};
         hist_.resize((size_t) r.pos);
+        if (zha_ && r.n_tokens <= 4 && zha_->prompt_wk_mapped()) zha_->release_prompt_wk(stream_);
         for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
             const int n = std::min(kWindowRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
@@ -1426,6 +1445,7 @@ private:
     // output to `out` (not `hid`), and to `tap` too when set.
     void run_layer(const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs, int rows,
                    int64_t full_keys, float* out, float* tap) {
+        if (zha_cap_ && zha_cap_->failed) return;
         const int l = v.layer;
         const int card = m_.card_of(l);   // the layer split: the layer's card, its scratch and streams
         Lane& k = lane_[card];
@@ -1511,7 +1531,7 @@ private:
         // On deep full-attention visits (>= 16K keys = 32..535 MB KV), prefetching before attention_window both contends
         // with attn_mma_kernel on SMs/DRAM and gets evicted from L2 by the KV sweep; deferring past attention_window lands
         // the guessed experts into L2 during o_proj + post_attn + router right before MoE reads them.
-        const bool defer_guess = full && full_keys >= 16384;
+        const bool defer_guess = full && zha_ == nullptr && full_keys >= 16384;
         const auto launch_guess_prefetch = [&]() {
             const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             cudaEventRecord(k.pf_ev, k.stream);
@@ -1573,13 +1593,17 @@ private:
         }
         if (use_zha) {
             decode_prepare(ap, rows, k.stream);
-            if (zha_err_.empty()) {
+            if (zha_cap_) {
+                join_sides(k);
+                if (!zha_cap_->split(v.slot, w.rel_table_t, k.stream)) return;
+            } else if (zha_err_.empty()) {
                 if (!zha_->attend(v.slot, x.q_, x.r_, x.sink_, x.zha_k_f16_, x.zha_v_f16_, kDecodeRows, cur_pos0_, rows,
                                   w.rel_table_t, x.zha_att_out_, k.stream, zha_err_)) {
                     return;
                 }
-                attn_gate_q8_1(x.zha_att_out_, ap.yq, rows, x.xo_, k.stream, ap.ldq);
             }
+            if (zha_cap_ || zha_err_.empty())
+                attn_gate_q8_1(x.zha_att_out_, ap.yq, rows, x.xo_, k.stream, ap.ldq);
         } else {
             attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
         }
@@ -1755,7 +1779,7 @@ private:
         cpu_ = cpu_layers();
         if (cpu_) sh_->cpu->wake();
         cur_pos0_ = pos0;
-        if (zha_) graphed = false;
+        if (zha_ && (!zha_graphs_enabled() || rows > 4 || m_.cards() != 1)) graphed = false;
         if (!layers(rows, head, stage(tokens, emb, rows, pos0, nullptr), err, graphed) || !check(err)) return false;
         dspark_.note(pos0, rows);   // DSPARK HOOK: the host's record of the rows the drafter took
         return true;
@@ -1827,6 +1851,60 @@ private:
                 return false;
             }
             return true;
+        }
+        if (zha_ != nullptr) {
+            const Shape key{cpu_, ((uint64_t) head << 8) | (uint64_t) rows};
+            if (auto it = zgraphs_.find(key); it != zgraphs_.end()) {
+                window_cold_ = false;
+                return launch_zha_plan(it->second, rows, err);
+            }
+            window_cold_ = true;
+            if (direct_.insert(key).second || graphless_.count(key)) {
+                body(rows, head, full_keys);
+                if (!zha_err_.empty()) {
+                    err = std::move(zha_err_);
+                    return false;
+                }
+                return true;
+            }
+            ZhaCapture cap;
+            struct CapGuard {
+                ZhaCapture*& p;
+                ~CapGuard() { p = nullptr; }
+            } cap_guard{zha_cap_};
+            zha_cap_ = &cap;
+            if (cap.begin(stream_)) {
+                try {
+                    body(rows, head, full_keys);
+                } catch (...) {
+                    if (cap.capturing) {
+                        cudaGraph_t dropped = nullptr;
+                        cudaStreamEndCapture(stream_, &dropped);
+                        if (dropped) cudaGraphDestroy(dropped);
+                        cudaGetLastError();
+                    }
+                    throw;
+                }
+                if (!cap.failed) (void) cap.finish(stream_);
+            }
+            zha_cap_ = nullptr;
+            if (cap.failed) {
+                if (cap.status != cudaErrorMemoryAllocation) {
+                    err = cap.err;
+                    return false;
+                }
+                (void) cudaGetLastError();
+                if (graphless_.empty())
+                    basalt::log::warn("basalt inkling2", "a window's graph found no device memory: windows of its shape run without one");
+                graphless_.insert(key);
+                body(rows, head, full_keys);
+                if (!zha_err_.empty()) {
+                    err = std::move(zha_err_);
+                    return false;
+                }
+                return true;
+            }
+            return launch_zha_plan(zgraphs_.emplace(key, std::move(cap.plan)).first->second, rows, err);
         }
         const Shape key{cpu_, ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows};
         auto it = graphs_.find(key);
@@ -1962,8 +2040,10 @@ private:
                 }
                 tapped_in = tap != nullptr;
                 run_layer(v, kb(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, kb(s.out), tap);
+                if (zha_cap_ && zha_cap_->failed) return;
             }
         }
+        if (zha_cap_ && zha_cap_->failed) return;
         const bool tapped = dspark_.on();   // DSPARK HOOK: the drafter reads every row's final normed state
         if (head <= 0 && !tapped) return;
         // the final normed state over the last `head` rows (every row for the drafter), then the head over the last `head`
@@ -2141,7 +2221,70 @@ private:
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;
+    struct ZhaCall {
+        int visit_slot = -1;
+        const float* rel_table_t = nullptr;
+    };
+    struct ZhaPlan {
+        std::vector<core::CapturedGraph> segs;
+        std::vector<ZhaCall> calls;
+    };
+    struct ZhaCapture {
+        ZhaPlan plan;
+        core::CapturedGraph cur;
+        bool capturing = false;
+        bool failed = false;
+        cudaError_t status = cudaSuccess;
+        std::string err;
+        bool begin(cudaStream_t st) {
+            cur = core::CapturedGraph{};
+            if (!cur.begin(st, err)) {
+                status = cur.status();
+                failed = true;
+                return false;
+            }
+            capturing = true;
+            return true;
+        }
+        bool split(int slot, const float* rel_t, cudaStream_t st) {
+            if (!cur.end(st, err)) {
+                status = cur.status();
+                capturing = false;
+                failed = true;
+                return false;
+            }
+            capturing = false;
+            plan.segs.push_back(std::move(cur));
+            plan.calls.push_back({slot, rel_t});
+            return begin(st);
+        }
+        bool finish(cudaStream_t st) {
+            if (!capturing) return !failed;
+            if (!cur.end(st, err)) {
+                status = cur.status();
+                capturing = false;
+                failed = true;
+                return false;
+            }
+            capturing = false;
+            plan.segs.push_back(std::move(cur));
+            return true;
+        }
+    };
+    bool launch_zha_plan(const ZhaPlan& plan, int rows, std::string& err) {
+        const Scratch& x = *lane_[0].x;
+        for (size_t i = 0; i < plan.calls.size(); ++i) {
+            if (!plan.segs[i].launch(stream_, err)) return false;
+            const ZhaCall& z = plan.calls[i];
+            if (!zha_->attend(z.visit_slot, x.q_, x.r_, x.sink_, x.zha_k_f16_, x.zha_v_f16_,
+                              kDecodeRows, cur_pos0_, rows, z.rel_table_t, x.zha_att_out_, stream_, err))
+                return false;
+        }
+        return plan.segs.back().launch(stream_, err);
+    }
     std::map<Shape, core::CapturedGraph> graphs_;      // by window shape
+    std::map<Shape, ZhaPlan> zgraphs_;                 // segmented graphs around ZHA calls
+    ZhaCapture* zha_cap_ = nullptr;
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
