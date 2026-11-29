@@ -30,14 +30,14 @@ from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter, Stream, TENSOR_ALIGN  # noqa: E402
 
 TYPE_ID = {
-    "F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8,
+    "F32": 0, "F16": 1, "Q4_0": 2, "Q5_0": 6, "Q8_0": 8,
     "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
     "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19,
     "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
     "IQ1_M": 29, "BF16": 30, "MXFP4": 39, "NVFP4": 40, "Q2_0": 42,
 }
 SUPPORTED_EXPERT_TYPES = {
-    "Q8_0", "Q4_K", "Q5_K", "Q6_K",
+    "Q5_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K",
     "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S",
     "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS",
     "IQ1_M", "MXFP4", "NVFP4", "Q2_0",
@@ -53,6 +53,25 @@ def _scale_min_k4(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     sc[:, 4:] = (q[:, 8:12] & 0xF) | ((q[:, :4] >> 6) << 4)
     mn[:, 4:] = (q[:, 8:12] >> 4) | ((q[:, 4:8] >> 6) << 4)
     return sc.astype(np.float32), mn.astype(np.float32)
+
+
+def _q4_k_values(raw: np.ndarray) -> np.ndarray:
+    """Dequantize ggml Q4_K blocks (144 B per 256 values) to float32."""
+    b = np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1, 144)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32)
+    dmin = b[:, 2:4].copy().view("<f2").astype(np.float32)
+    sc, mn = _scale_min_k4(b[:, 4:16])
+    ql = b[:, 16:144].astype(np.int32)
+    out = np.empty((b.shape[0], 256), dtype=np.float32)
+    for gi in range(8):
+        j64 = gi // 2
+        hi = gi % 2
+        qls = ql[:, 32 * j64:32 * (j64 + 1)]
+        nib = (qls >> 4) if hi else (qls & 0xF)
+        d1 = d * sc[:, gi:gi + 1]
+        m1 = dmin * mn[:, gi:gi + 1]
+        out[:, gi * 32:(gi + 1) * 32] = d1 * nib.astype(np.float32) - m1
+    return out
 
 
 def _q5_k_values(raw: np.ndarray) -> np.ndarray:
@@ -355,6 +374,9 @@ def build(a) -> None:
                     if t.type_name == "Q8_0":
                         parts.append(Stream(out_bytes, _stream_quant_to_bf16(
                             gguf_path, abs_off, n_vocab, ne0, (ne0 // 32) * 34, S.q8_0_values)))
+                    elif t.type_name == "Q4_K":
+                        parts.append(Stream(out_bytes, _stream_quant_to_bf16(
+                            gguf_path, abs_off, n_vocab, ne0, (ne0 // 256) * 144, _q4_k_values)))
                     elif t.type_name == "Q5_K":
                         parts.append(Stream(out_bytes, _stream_quant_to_bf16(
                             gguf_path, abs_off, n_vocab, ne0, (ne0 // 256) * 176, _q5_k_values)))
@@ -378,6 +400,8 @@ def build(a) -> None:
                             f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
                         elif t.type_name == "BF16":
                             f32 = S._bf16_to_f32(np.frombuffer(raw, dtype="<u2"))
+                        elif t.type_name == "Q4_K":
+                            f32 = _q4_k_values(np.frombuffer(raw, dtype=np.uint8))
                         else:
                             raise S.ConvertError(f"{t.name}: unsupported type {t.type_name}")
                         q8 = S.q8_0(f32)
@@ -394,6 +418,8 @@ def build(a) -> None:
                             f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
                         elif t.type_name == "BF16":
                             f32 = S._bf16_to_f32(np.frombuffer(raw, dtype="<u2"))
+                        elif t.type_name == "Q4_K":
+                            f32 = _q4_k_values(np.frombuffer(raw, dtype=np.uint8))
                         else:
                             raise S.ConvertError(f"{t.name}: unsupported type {t.type_name}")
                         q8 = S.q8_0(f32)
@@ -419,6 +445,11 @@ def build(a) -> None:
                 elif t.type_name == "Q5_K":
                     raw = np.frombuffer(_read_gguf_raw(gguf_path, main_g.data_start, t.offset, nbytes), dtype=np.uint8)
                     q8 = S.q8_0(_q5_k_values(raw))
+                    parts.append(q8)
+                    spec_list.append((t.name, "Q8_0", [int(d) for d in t.shape], len(q8)))
+                elif t.type_name == "Q4_K":
+                    raw = np.frombuffer(_read_gguf_raw(gguf_path, main_g.data_start, t.offset, nbytes), dtype=np.uint8)
+                    q8 = S.q8_0(_q4_k_values(raw))
                     parts.append(q8)
                     spec_list.append((t.name, "Q8_0", [int(d) for d in t.shape], len(q8)))
                 else:
