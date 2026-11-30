@@ -1285,7 +1285,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
         }
     }
-<<<<<<< HEAD
     if (spill_mapped_) {
         std::string map_err;
         experts_map_ = platform::MappedFile::open_ro(pack_path_, &map_err);
@@ -1308,10 +1307,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
         platform::ram_guard_reclaim_view(experts_map_->data(), experts_map_->size());
     }
-    if (copies()) {   // the sessions' buffers are in place (an elastic spill's caches back only their base): the RAM experts
-=======
     if (copies()) {   // the sessions' buffers are in place (their caches back only what the pool gave them): the RAM experts
->>>>>>> 351f8052 (inkling2: expert copies follow the conversation at every context)
                       // come back while the card has room beyond its spare
         size_t was_b = 0, free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&was_b, &total_b);
