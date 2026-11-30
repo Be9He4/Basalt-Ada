@@ -41,6 +41,14 @@ void kda_recurrent_f32(const float* q, const float* k, const float* v, const flo
 void kda_norm_gate_f32(const float* o, const float* out_gate, const float* norm_w, float* out, int rows, int n_heads,
                        int head_dim, float eps, void* stream);
 
+void kda_decode_fused_f32(float* conv_q, float* conv_k, float* conv_v,
+                          const float* q_raw, const float* k_raw, const float* v_raw,
+                          const float* w_q, const float* w_k, const float* w_v,
+                          const float* f_raw, const float* dt_bias, const float* ssm_a,
+                          const float* beta_raw, const float* out_gate, const float* norm_w,
+                          float* state, float* out,
+                          int n_heads, int head_dim, float lower_bound, float eps, void* stream);
+
 // ---- Gated MLA ---------------------------------------------------------------------------------------------------------
 
 void mla_split_rope_cache_f32(const float* q_all, const float* kv_all, const float* kv_norm_w, int pos0, int rows,

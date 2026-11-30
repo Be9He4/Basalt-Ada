@@ -653,16 +653,24 @@ private:
                         return false;
                     }
 
-                    kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, aw, DI, g_.kda_conv, stream_);
-                    kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, aw, DI, g_.kda_conv, stream_);
-                    kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, aw, DI, g_.kda_conv, stream_);
+                    if (aw == 1) {
+                        kda_decode_fused_f32(s.conv_q, s.conv_k, s.conv_v, d_q_, d_k_, d_v_,
+                                             (const float*) cq->ptr, (const float*) ck_t->ptr, (const float*) cv->ptr,
+                                             d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
+                                             d_g_, (const float*) ssm_norm->ptr, s.state, d_q_,
+                                             NH, g_.kda_head_dim, g_.kda_lower_bound, g_.rms_eps, stream_);
+                    } else {
+                        kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, aw, DI, g_.kda_conv, stream_);
+                        kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, aw, DI, g_.kda_conv, stream_);
+                        kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, aw, DI, g_.kda_conv, stream_);
 
-                    kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
-                                 d_f_, d_beta_, aw, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
-                    kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
-                                      aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
-                    kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
-                                      aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                        kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
+                                     d_f_, d_beta_, aw, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
+                        kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
+                                          aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                        kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
+                                          aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                    }
 
                     if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, res_sub, aw, DI, H, err)) return false;
                 } else {

@@ -300,6 +300,210 @@ int main() {
         }
     }
 
+    // 4. KDA conv1d (rows = 1, 4, 128)
+    for (int rows : {1, 4, 128}) {
+        const int n_heads = 4, head_dim = 128, d_inner = n_heads * head_dim, k_conv = 4;
+        std::vector<float> h_hist((size_t) (k_conv - 1) * d_inner), h_x((size_t) rows * d_inner), h_w((size_t) d_inner * k_conv);
+        std::vector<float> h_y((size_t) rows * d_inner), h_hist_out((size_t) (k_conv - 1) * d_inner);
+        for (size_t i = 0; i < h_hist.size(); ++i) h_hist[i] = det_val((int64_t) i + 101);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = det_val((int64_t) i + 501);
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = det_val((int64_t) i + 901) * 0.5f;
+
+        std::vector<double> ref_hist(h_hist.begin(), h_hist.end()), ref_y((size_t) rows * d_inner);
+        for (int c = 0; c < d_inner; ++c) {
+            double h0 = ref_hist[0 * d_inner + c], h1 = ref_hist[1 * d_inner + c], h2 = ref_hist[2 * d_inner + c];
+            double w0 = h_w[c * 4 + 0], w1 = h_w[c * 4 + 1], w2 = h_w[c * 4 + 2], w3 = h_w[c * 4 + 3];
+            for (int t = 0; t < rows; ++t) {
+                double xt = h_x[(size_t) t * d_inner + c];
+                double s = h0 * w0 + h1 * w1 + h2 * w2 + xt * w3;
+                ref_y[(size_t) t * d_inner + c] = s / (1.0 + std::exp(-s));
+                h0 = h1; h1 = h2; h2 = xt;
+            }
+            ref_hist[0 * d_inner + c] = h0;
+            ref_hist[1 * d_inner + c] = h1;
+            ref_hist[2 * d_inner + c] = h2;
+        }
+
+        float *d_hist = nullptr, *d_x = nullptr, *d_w = nullptr, *d_y = nullptr;
+        cudaMalloc(&d_hist, h_hist.size() * sizeof(float));
+        cudaMalloc(&d_x, h_x.size() * sizeof(float));
+        cudaMalloc(&d_w, h_w.size() * sizeof(float));
+        cudaMalloc(&d_y, h_y.size() * sizeof(float));
+        cudaMemcpy(d_hist, h_hist.data(), h_hist.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        kda_conv1d_silu_w_f32(d_hist, d_x, d_w, d_y, rows, d_inner, k_conv, nullptr);
+        cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_hist_out.data(), d_hist, h_hist_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d_hist); cudaFree(d_x); cudaFree(d_w); cudaFree(d_y);
+
+        float max_err = 0.0f;
+        for (size_t i = 0; i < h_y.size(); ++i) max_err = std::max(max_err, (float) std::fabs(h_y[i] - ref_y[i]));
+        for (size_t i = 0; i < h_hist_out.size(); ++i) max_err = std::max(max_err, (float) std::fabs(h_hist_out[i] - ref_hist[i]));
+        if (max_err > 1e-5f || std::isnan(max_err)) {
+            std::fprintf(stderr, "FAIL kda_conv1d(rows=%d): max_err=%g\n", rows, max_err);
+            return 1;
+        }
+        std::printf("  kda_conv1d(rows=%d): max_err=%g PASS\n", rows, max_err);
+    }
+
+    // 5. KDA split-row recurrent parity (rows = 1, 8, 128)
+    for (int rows : {1, 8, 128}) {
+        const int n_heads = 4, D = 128, d_inner = n_heads * D;
+        const float eps = 1e-6f;
+        std::vector<float> h_q((size_t) rows * d_inner), h_k((size_t) rows * d_inner), h_v((size_t) rows * d_inner);
+        std::vector<float> h_g((size_t) rows * d_inner), h_b((size_t) rows * n_heads);
+        std::vector<float> h_s0((size_t) n_heads * D * D), h_s_out((size_t) n_heads * D * D), h_out((size_t) rows * d_inner);
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = det_val((int64_t) i + 11);
+            h_k[i] = det_val((int64_t) i + 301);
+            h_v[i] = det_val((int64_t) i + 701);
+            h_g[i] = -0.05f - 0.1f * std::fabs(det_val((int64_t) i + 1101));
+        }
+        for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = 0.2f + 0.1f * std::fabs(det_val((int64_t) i + 1501));
+        for (size_t i = 0; i < h_s0.size(); ++i) h_s0[i] = det_val((int64_t) i + 1901) * 0.1f;
+
+        std::vector<double> ref_s(h_s0.begin(), h_s0.end()), ref_out((size_t) rows * d_inner, 0.0);
+        const double inv_sqrt_d = 1.0 / std::sqrt((double) D);
+        for (int h = 0; h < n_heads; ++h) {
+            for (int t = 0; t < rows; ++t) {
+                const size_t base = (size_t) t * d_inner + h * D;
+                double qn = 0.0, kn = 0.0;
+                for (int i = 0; i < D; ++i) { qn += (double) h_q[base + i] * h_q[base + i]; kn += (double) h_k[base + i] * h_k[base + i]; }
+                std::vector<double> qv(D), kv(D), gv(D);
+                for (int i = 0; i < D; ++i) {
+                    qv[i] = h_q[base + i] / std::sqrt(qn + eps) * inv_sqrt_d;
+                    kv[i] = h_k[base + i] / std::sqrt(kn + eps);
+                    gv[i] = std::exp((double) h_g[base + i]);
+                }
+                const double bt = h_b[(size_t) t * n_heads + h];
+                for (int j = 0; j < D; ++j) {
+                    double vp = 0.0;
+                    for (int i = 0; i < D; ++i) {
+                        ref_s[((size_t) h * D + i) * D + j] *= gv[i];
+                        vp += ref_s[((size_t) h * D + i) * D + j] * kv[i];
+                    }
+                    const double delta = bt * ((double) h_v[base + j] - vp);
+                    double oj = 0.0;
+                    for (int i = 0; i < D; ++i) {
+                        ref_s[((size_t) h * D + i) * D + j] += kv[i] * delta;
+                        oj += ref_s[((size_t) h * D + i) * D + j] * qv[i];
+                    }
+                    ref_out[base + j] = oj;
+                }
+            }
+        }
+
+        float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr, *d_b = nullptr, *d_s = nullptr, *d_o = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(float)); cudaMalloc(&d_k, h_k.size() * sizeof(float));
+        cudaMalloc(&d_v, h_v.size() * sizeof(float)); cudaMalloc(&d_g, h_g.size() * sizeof(float));
+        cudaMalloc(&d_b, h_b.size() * sizeof(float)); cudaMalloc(&d_s, h_s0.size() * sizeof(float));
+        cudaMalloc(&d_o, h_out.size() * sizeof(float));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_g, h_g.data(), h_g.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        kda_recurrent_f32(d_q, d_k, d_v, d_g, d_b, d_s, d_o, rows, n_heads, D, eps, nullptr);
+        cudaMemcpy(h_out.data(), d_o, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_s_out.data(), d_s, h_s_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g); cudaFree(d_b); cudaFree(d_s); cudaFree(d_o);
+
+        float max_err = 0.0f;
+        for (size_t i = 0; i < h_out.size(); ++i) max_err = std::max(max_err, (float) std::fabs(h_out[i] - ref_out[i]));
+        for (size_t i = 0; i < h_s_out.size(); ++i) max_err = std::max(max_err, (float) std::fabs(h_s_out[i] - ref_s[i]));
+        if (max_err > 1e-4f || std::isnan(max_err)) {
+            std::fprintf(stderr, "FAIL kda_recurrent(rows=%d): max_err=%g\n", rows, max_err);
+            return 1;
+        }
+        std::printf("  kda_recurrent(rows=%d): max_err=%g PASS\n", rows, max_err);
+    }
+
+    // 6. KDA fused decode (5 steps) vs unfused GPU calls
+    {
+        const int steps = 5, n_heads = 4, D = 128, d_inner = n_heads * D;
+        const float lower_bound = -5.0f, eps = 1e-6f;
+        std::vector<float> h_cq((size_t) 3 * d_inner), h_ck((size_t) 3 * d_inner), h_cv((size_t) 3 * d_inner);
+        std::vector<float> h_wq((size_t) d_inner * 4), h_wk((size_t) d_inner * 4), h_wv((size_t) d_inner * 4);
+        std::vector<float> h_dtb(d_inner), h_sa(n_heads), h_nw(D), h_s0((size_t) n_heads * D * D);
+        for (size_t i = 0; i < h_cq.size(); ++i) { h_cq[i] = det_val(i + 1); h_ck[i] = det_val(i + 2); h_cv[i] = det_val(i + 3); }
+        for (size_t i = 0; i < h_wq.size(); ++i) { h_wq[i] = det_val(i + 4) * 0.5f; h_wk[i] = det_val(i + 5) * 0.5f; h_wv[i] = det_val(i + 6) * 0.5f; }
+        for (size_t i = 0; i < h_dtb.size(); ++i) h_dtb[i] = det_val(i + 7);
+        for (size_t i = 0; i < h_sa.size(); ++i) h_sa[i] = -0.5f - 0.1f * (float) i;
+        for (size_t i = 0; i < h_nw.size(); ++i) h_nw[i] = 0.8f + 0.2f * det_val(i + 8);
+        for (size_t i = 0; i < h_s0.size(); ++i) h_s0[i] = det_val(i + 9) * 0.1f;
+
+        auto alloc_copy = [](const std::vector<float>& v) {
+            float* p = nullptr;
+            cudaMalloc(&p, v.size() * sizeof(float));
+            cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice);
+            return p;
+        };
+        float *dcq_f = alloc_copy(h_cq), *dck_f = alloc_copy(h_ck), *dcv_f = alloc_copy(h_cv), *ds_f = alloc_copy(h_s0);
+        float *dcq_u = alloc_copy(h_cq), *dck_u = alloc_copy(h_ck), *dcv_u = alloc_copy(h_cv), *ds_u = alloc_copy(h_s0);
+        float *dwq = alloc_copy(h_wq), *dwk = alloc_copy(h_wk), *dwv = alloc_copy(h_wv);
+        float *ddtb = alloc_copy(h_dtb), *dsa = alloc_copy(h_sa), *dnw = alloc_copy(h_nw);
+        float *dq = nullptr, *dk = nullptr, *dv = nullptr, *df = nullptr, *db = nullptr, *dg = nullptr;
+        float *dq2 = nullptr, *dk2 = nullptr, *dv2 = nullptr, *df2 = nullptr, *db2 = nullptr, *dko = nullptr;
+        float *do_f = nullptr, *do_u = nullptr;
+        cudaMalloc(&dq, d_inner * 4); cudaMalloc(&dk, d_inner * 4); cudaMalloc(&dv, d_inner * 4);
+        cudaMalloc(&df, d_inner * 4); cudaMalloc(&db, n_heads * 4); cudaMalloc(&dg, d_inner * 4);
+        cudaMalloc(&dq2, d_inner * 4); cudaMalloc(&dk2, d_inner * 4); cudaMalloc(&dv2, d_inner * 4);
+        cudaMalloc(&df2, d_inner * 4); cudaMalloc(&db2, n_heads * 4); cudaMalloc(&dko, d_inner * 4);
+        cudaMalloc(&do_f, d_inner * 4); cudaMalloc(&do_u, d_inner * 4);
+
+        float max_err = 0.0f;
+        for (int st = 0; st < steps; ++st) {
+            std::vector<float> hq(d_inner), hk(d_inner), hv(d_inner), hf(d_inner), hb(n_heads), hg(d_inner);
+            for (int i = 0; i < d_inner; ++i) {
+                hq[i] = det_val(st * 1000 + i + 1); hk[i] = det_val(st * 1000 + i + 2);
+                hv[i] = det_val(st * 1000 + i + 3); hf[i] = det_val(st * 1000 + i + 4);
+                hg[i] = det_val(st * 1000 + i + 5);
+            }
+            for (int i = 0; i < n_heads; ++i) hb[i] = det_val(st * 100 + i + 6);
+            cudaMemcpy(dq, hq.data(), d_inner * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dk, hk.data(), d_inner * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dv, hv.data(), d_inner * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(df, hf.data(), d_inner * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(db, hb.data(), n_heads * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dg, hg.data(), d_inner * 4, cudaMemcpyHostToDevice);
+
+            kda_decode_fused_f32(dcq_f, dck_f, dcv_f, dq, dk, dv, dwq, dwk, dwv, df, ddtb, dsa, db, dg, dnw, ds_f, do_f,
+                                 n_heads, D, lower_bound, eps, nullptr);
+
+            kda_conv1d_silu_w_f32(dcq_u, dq, dwq, dq2, 1, d_inner, 4, nullptr);
+            kda_conv1d_silu_w_f32(dck_u, dk, dwk, dk2, 1, d_inner, 4, nullptr);
+            kda_conv1d_silu_w_f32(dcv_u, dv, dwv, dv2, 1, d_inner, 4, nullptr);
+            kda_gate_f32(df, ddtb, dsa, db, df2, db2, 1, n_heads, D, lower_bound, nullptr);
+            kda_recurrent_f32(dq2, dk2, dv2, df2, db2, ds_u, dko, 1, n_heads, D, eps, nullptr);
+            kda_norm_gate_f32(dko, dg, dnw, do_u, 1, n_heads, D, eps, nullptr);
+
+            std::vector<float> of(d_inner), ou(d_inner);
+            cudaMemcpy(of.data(), do_f, d_inner * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ou.data(), do_u, d_inner * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < d_inner; ++i) max_err = std::max(max_err, std::fabs(of[i] - ou[i]));
+        }
+        std::vector<float> sf(h_s0.size()), su(h_s0.size()), cf(h_cq.size()), cu(h_cq.size());
+        cudaMemcpy(sf.data(), ds_f, sf.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(su.data(), ds_u, su.size() * 4, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < sf.size(); ++i) max_err = std::max(max_err, std::fabs(sf[i] - su[i]));
+        cudaMemcpy(cf.data(), dcq_f, cf.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(cu.data(), dcq_u, cu.size() * 4, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < cf.size(); ++i) max_err = std::max(max_err, std::fabs(cf[i] - cu[i]));
+
+        for (float* p : {dcq_f, dck_f, dcv_f, ds_f, dcq_u, dck_u, dcv_u, ds_u, dwq, dwk, dwv, ddtb, dsa, dnw,
+                         dq, dk, dv, df, db, dg, dq2, dk2, dv2, df2, db2, dko, do_f, do_u})
+            cudaFree(p);
+        if (max_err > 1e-4f || std::isnan(max_err)) {
+            std::fprintf(stderr, "FAIL kda_decode_fused_f32: max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("  kda_decode_fused_f32(steps=%d): max_err=%g PASS\n", steps, max_err);
+    }
+
     std::printf("bailingmoe3_kernels_parity: PASS\n");
     return 0;
 }

@@ -95,3 +95,21 @@ Phase 2 adds:
 
 - **Watchdog Telemetry:** `min_avail_ram=4.55 GiB`, `min_avail_commit=15.36 GiB`, `peak_vram=11615 MiB`, `peak_gpu_temp=56.2°C`, `peak_power=128.6 W`.
 - **Speedup vs Baseline (`5b3f76de`):** 32k prefill jumped **7.30×** (`58.4 → 426.6 tok/s`), 16k prefill **4.14×** (`92.3 → 381.8 tok/s`), 8k prefill **3.05×** (`120.2 → 366.1 tok/s`), 4k prefill **2.90×** (`114.5 → 332.4 tok/s`).
+
+## Phase 4 Results: KDA `sm_89` Split-Row Recurrence, Tiled Conv1d & Decode Fusion (`Ling-3.2-air-IQ1_M.basalt`)
+
+Phase 4 adds:
+- Single-launch fused decode KDA (`kda_decode_fused_f32`: `32 × 512` threads, `RG=4`, `s[32]` in registers — replacing 6 kernel launches per layer with 1 across all 35 KDA layers).
+- 128-block split-row + column-tiled KDA recurrence (`kda_recurrent_split_kernel`: `grid = (n_heads, 4)`, `col[32]` in registers, eliminating `col[128]` register spilling across all 56 `sm_89` SMs).
+- Race-free 2-step tiled `conv1d` (`kda_conv1d_silu_tiled_kernel` + `kda_conv1d_shift_hist_kernel`) for `rows > 8`.
+- *(Note: Phase 3 `DecodeMoe` + CUDA graphs was A/B profiled and rolled back because ~24% SSD-backed experts on 32 GiB Windows RAM made it net negative: `51.5 ms/tok` vs `42.8 ms/tok`.)*
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 7656.7 | 535.0 | 128 | 5012.4 | 25.5 | 51.2% |
+| 8192 | 4223 | 3969 | 6776.2 | 585.7 | 128 | 4910.3 | 26.1 | 49.8% |
+| 16384 | 8319 | 8065 | 12536.0 | 643.3 | 128 | 4467.0 | 28.7 | 58.3% |
+| 32768 | 16511 | 16257 | 26764.6 | 607.4 | 128 | 4463.3 | 28.7 | 61.2% |
+
+- **Watchdog Telemetry:** `min_avail_ram=4.03 GiB`, `min_avail_commit=13.64 GiB`, `peak_vram=11577 MiB`, `peak_gpu_temp=59.2°C`, `peak_power=137.4 W`.
+- **Speedup vs Phase 2 / Baseline:** Prefill jumped **+42% to +68%** over Phase 2 (`332–427 → 535–643 tok/s`, **10.4×** baseline at 32k). Decode at matched VRAM hit improved ~8% (`28.7 tok/s` at 58.3% hit vs `26.6 tok/s` at 55.8% hit, **7.4×** baseline at 32k).
