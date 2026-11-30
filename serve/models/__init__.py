@@ -81,6 +81,9 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "bailingmoe3":
+        from serve.models.bailingmoe3 import BailingMoe3
+        return BailingMoe3()
     if arch in ("qwen4exp", "qwen35", None):
         from serve.models.qwen import Qwen
         return Qwen()
