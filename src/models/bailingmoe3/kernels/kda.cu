@@ -41,7 +41,7 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
 // Each thread processes channel c across t = 0..rows-1 sequentially, updating conv_hist in-place.
 __global__ void __launch_bounds__(256)
 kda_conv1d_silu_kernel(float* __restrict__ conv_hist, const float* __restrict__ x, const float* __restrict__ w,
-                       float* __restrict__ y, int rows, int d_inner, int k_conv) {
+                       float* __restrict__ y, int rows, int d_inner, int k_conv, bool commit) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= d_inner) return;
     // conv_hist layout: [k_conv - 1][d_inner], oldest at 0, newest at k_conv - 2
@@ -60,9 +60,29 @@ kda_conv1d_silu_kernel(float* __restrict__ conv_hist, const float* __restrict__ 
         h1 = h2;
         h2 = xt;
     }
-    conv_hist[0 * d_inner + c] = h0;
-    conv_hist[1 * d_inner + c] = h1;
-    conv_hist[2 * d_inner + c] = h2;
+    if (commit) {
+        conv_hist[0 * d_inner + c] = h0;
+        conv_hist[1 * d_inner + c] = h1;
+        conv_hist[2 * d_inner + c] = h2;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+kda_conv_shift_n_kernel(float* __restrict__ conv_q, float* __restrict__ conv_k, float* __restrict__ conv_v,
+                        const float* __restrict__ q_raw, const float* __restrict__ k_raw,
+                        const float* __restrict__ v_raw, int n_keep, int d_inner) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_inner) return;
+    auto shift_one = [&](float* hist, const float* x) {
+        const float old[3] = {hist[0 * d_inner + c], hist[1 * d_inner + c], hist[2 * d_inner + c]};
+        for (int k = 0; k < 3; ++k) {
+            const int idx = n_keep - 3 + k;
+            hist[(size_t) k * d_inner + c] = (idx >= 0) ? x[(size_t) idx * d_inner + c] : old[3 + idx];
+        }
+    };
+    shift_one(conv_q, q_raw);
+    shift_one(conv_k, k_raw);
+    shift_one(conv_v, v_raw);
 }
 
 __global__ void __launch_bounds__(256)
@@ -124,7 +144,7 @@ __global__ void __launch_bounds__(128)
 kda_recurrent_split_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                            const float* __restrict__ gate, const float* __restrict__ beta,
                            float* __restrict__ state, float* __restrict__ out,
-                           int rows, int n_heads, float eps) {
+                           int rows, int n_heads, float eps, bool commit) {
     constexpr int D = 128;
     constexpr int COL_TILE = 32;
     constexpr int ROWS_PER_WARP = 32;
@@ -153,13 +173,15 @@ kda_recurrent_split_kernel(const float* __restrict__ q, const float* __restrict_
 
     for (int t = 0; t < rows; ++t) {
         const size_t base = (size_t) t * d_inner + h * D;
-        const float qj = q[base + tid];
         const float kj = k[base + tid];
         const float gj = gate[base + tid];
 
-        const float qn = block_sum(qj * qj, s_red);
         const float kn = block_sum(kj * kj, s_red);
-        s_q[tid] = qj * rsqrtf(qn + eps) * inv_sqrt_d;
+        if (out) {
+            const float qj = q[base + tid];
+            const float qn = block_sum(qj * qj, s_red);
+            s_q[tid] = qj * rsqrtf(qn + eps) * inv_sqrt_d;
+        }
         s_k[tid] = kj * rsqrtf(kn + eps);
         s_g[tid] = expf(gj);
         if (warp == 0) s_v[lane] = v[base + j];
@@ -181,20 +203,24 @@ kda_recurrent_split_kernel(const float* __restrict__ q, const float* __restrict_
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
             col[r] = fmaf(s_k[i0 + r], delta, col[r]);
-            op = fmaf(col[r], s_q[i0 + r], op);
+            if (out) op = fmaf(col[r], s_q[i0 + r], op);
         }
-        __syncthreads();
-        s_part[warp][lane] = op;
-        __syncthreads();
+        if (out) {
+            __syncthreads();
+            s_part[warp][lane] = op;
+            __syncthreads();
 
-        if (warp == 0) {
-            out[base + j] = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+            if (warp == 0) {
+                out[base + j] = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+            }
         }
         __syncthreads();
     }
 
+    if (commit) {
 #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; ++r) sh[(i0 + r) * D + j] = col[r];
+        for (int r = 0; r < ROWS_PER_WARP; ++r) sh[(i0 + r) * D + j] = col[r];
+    }
 }
 
 // Single-launch fused decode KDA (rows == 1, k_conv == 4, head_dim == 128):
@@ -336,12 +362,13 @@ void kda_conv1d_silu_f32(float* conv_hist, const float* x, float* y, int rows, i
 }
 
 void kda_conv1d_silu_w_f32(float* conv_hist, const float* x, const float* w, float* y, int rows, int d_inner, int k_conv,
-                           void* stream) {
+                           void* stream, bool commit) {
     if (rows <= 0) return;
     if (k_conv != 4) throw std::runtime_error("bailingmoe3: kda conv_kernel must be 4");
     const int ch_blocks = (d_inner + 255) / 256;
-    if (rows <= 8) {
-        kda_conv1d_silu_kernel<<<ch_blocks, 256, 0, (cudaStream_t) stream>>>(conv_hist, x, w, y, rows, d_inner, k_conv);
+    if (rows <= 8 || !commit) {
+        kda_conv1d_silu_kernel<<<ch_blocks, 256, 0, (cudaStream_t) stream>>>(conv_hist, x, w, y, rows, d_inner, k_conv,
+                                                                            commit);
     } else {
         const dim3 grid((unsigned) ch_blocks, (unsigned) ((rows + 15) / 16));
         kda_conv1d_silu_tiled_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(conv_hist, x, w, y, rows, d_inner, k_conv);
@@ -361,13 +388,29 @@ void kda_gate_f32(const float* f_raw, const float* dt_bias, const float* ssm_a, 
 }
 
 void kda_recurrent_f32(const float* q, const float* k, const float* v, const float* gate, const float* beta,
-                       float* state, float* out, int rows, int n_heads, int head_dim, float eps, void* stream) {
+                       float* state, float* out, int rows, int n_heads, int head_dim, float eps, void* stream,
+                       bool commit) {
     if (rows <= 0) return;
     if (head_dim != 128) throw std::runtime_error("bailingmoe3: kda head_dim must be 128");
     const dim3 grid((unsigned) n_heads, 4);
     kda_recurrent_split_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, k, v, gate, beta, state, out, rows,
-                                                                        n_heads, eps);
+                                                                        n_heads, eps, commit);
     check("kda_recurrent_f32");
+}
+
+void kda_commit_window_f32(float* conv_q, float* conv_k, float* conv_v,
+                           const float* q_raw, const float* k_raw, const float* v_raw,
+                           const float* k2, const float* v2, const float* gate, const float* beta,
+                           float* state, int n_keep, int n_heads, int head_dim, int k_conv, float eps, void* stream) {
+    if (n_keep <= 0) return;
+    if (k_conv != 4 || head_dim != 128) throw std::runtime_error("bailingmoe3: kda commit geometry mismatch");
+    const int d_inner = n_heads * head_dim;
+    const int ch_blocks = (d_inner + 255) / 256;
+    kda_conv_shift_n_kernel<<<ch_blocks, 256, 0, (cudaStream_t) stream>>>(conv_q, conv_k, conv_v, q_raw, k_raw, v_raw,
+                                                                         n_keep, d_inner);
+    kda_recurrent_split_kernel<<<dim3((unsigned) n_heads, 4), 128, 0, (cudaStream_t) stream>>>(
+        k2, k2, v2, gate, beta, state, nullptr, n_keep, n_heads, eps, true);
+    check("kda_commit_window_f32");
 }
 
 void kda_norm_gate_f32(const float* o, const float* out_gate, const float* norm_w, float* out, int rows, int n_heads,

@@ -189,5 +189,22 @@ Wired `ExpertTier::publish_held()` + `held_tabs()` into `group_router_select_f32
 
 - **Watchdog Telemetry:** `min_avail_ram=4.06 GiB`, `min_avail_commit=13.60 GiB`, `peak_vram=11616 MiB`, `peak_gpu_temp=51.8°C`, `peak_power=105.7 W`.
 
+### Phase 8 — Native 1-Layer MTP Speculative Decoding (`--spec`)
+
+`Ling-3.2-Air` ships a 1-layer native Multi-Token Prediction (`blk.42`, MLA + 512 Q4_0 experts) block:
+- **Converter (`tools/convert/convert.py`):** preserves quantized non-expert `blk.42.*` tensors in `mtp/gguf` + `meta["mtp"]["tensors"]` alongside `mtp/dense` (F32 norms/biases/router) and `mtp/experts` (`1.58 GiB` Q4_0 routed experts); supports in-place patching via `--into PACK.basalt --mtp-gguf SOURCE.gguf --undo-dir DIR`.
+- **Engine (`src/models/bailingmoe3/`):**
+  - Non-mutating KDA verification (`kda_conv1d_silu_w_f32(..., commit=false)` / `kda_recurrent_f32(..., commit=false)`) + `kda_commit_window_f32()` rollback/commit in `settle()` and `decode_kept()`.
+  - GPU-resident dense `blk.42` weights (`32.4 MiB`) + `1.58 GiB` RAM `mtp/experts` with LRU GPU expert cache (`--draft-experts`, default `32`, tested at `64`), pinned `26.5 MiB` host bounce buffer with hit-first pipelining and direct-to-victim promotion, KV-only fast path for prefill/settle, and post-`output_norm` / post-`layer_output_norm` hidden-state chaining.
+
+**4k–32k Multi-Turn (`BASALT_BM3_ZHA` + `--route-prior 0.08 --draft-experts 64 --decode-tokens 128 --kv fp8`):**
+
+| Mode | 4k PP / TG | 8k PP / TG | 16k PP / TG | 32k PP / TG | Peak VRAM / Min RAM |
+|---|---:|---:|---:|---:|---|
+| `--spec 3` | 375.0 / **53.3** | 368.2 / **46.2** | 350.3 / **53.6** | 330.6 / **46.0** | `11858 MiB` / `5.09 GiB` |
+| `--spec 4` | **417.9** / **83.7** | **422.8** / **45.3** | **469.9** / **47.6** | **418.2** / **44.5** | `11821 MiB` / `5.03 GiB` |
+
+- **Speedup vs Phase 7 (`--spec 0`, `32.4–36.7 tok/s`):** **+26% to +154% TG** (`peak_gpu_temp=54.1°C`).
+
 
 

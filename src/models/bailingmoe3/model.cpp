@@ -61,11 +61,19 @@ BailingMoe3Model::~BailingMoe3Model() {
     cudaSetDevice(device_);
     for (auto& [_, t] : dev_)
         if (t.ptr) cudaFree(t.ptr);
+    for (auto& [_, t] : mtp_dev_)
+        if (t.ptr) cudaFree(t.ptr);
 }
 
 const DevTensor* BailingMoe3Model::tensor(const std::string& name) const {
     auto it = dev_.find(name);
     return it == dev_.end() ? nullptr : &it->second;
+}
+
+const DevTensor* BailingMoe3Model::mtp_tensor(const char* suffix) const {
+    if (!mtp_enabled_ || pack_.mtp.layer < 0) return nullptr;
+    auto it = mtp_dev_.find("blk." + std::to_string(pack_.mtp.layer) + "." + suffix);
+    return it == mtp_dev_.end() ? nullptr : &it->second;
 }
 
 bool BailingMoe3Model::embedding_row(int32_t token, float* out) const {
@@ -164,6 +172,7 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
     fp8_ = req.kv.empty() || req.kv == "fp8";
     ctx_ = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (g.context_length > 0 && ctx_ > g.context_length) ctx_ = g.context_length;
+    spec_ = (req.spec >= 2) ? std::min(req.spec, 8) : 1;
     if (!zha_cfg_.load_from_env(g, err)) return {model::Status::Error, err};
 
     desc_.arch = "bailingmoe3";
@@ -208,6 +217,46 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
         item.device = device_;
         reads.add(item);
         gpu_bytes += tr.bytes;
+    }
+
+    // Optional native 1-layer MTP drafter: dense weights on GPU 0, 512 routed experts in host RAM.
+    if (req.draft && spec_ >= 2 && pack_.mtp.present) {
+        for (const auto& [name, tr] : pack_.mtp.tensors) {
+            void* p = nullptr;
+            const size_t alloc_b = std::max<size_t>((size_t) tr.bytes, 16);
+            if (cudaMalloc(&p, alloc_b) != cudaSuccess)
+                return {model::Status::Error, "bailingmoe3: OOM allocating MTP " + name};
+            mtp_dev_[name] = DevTensor{p, tr.type, tr.bytes, tr.shape};
+            core::LoadItem item;
+            item.file = file_idx;
+            item.off = tr.offset;
+            item.bytes = tr.bytes;
+            item.dev = p;
+            item.device = device_;
+            reads.add(item);
+            gpu_bytes += tr.bytes;
+        }
+        const uint64_t exp_bytes = pack_.mtp.experts.blob_bytes * (uint64_t) g.n_expert;
+        mtp_experts_ram_.resize((size_t) exp_bytes);
+        constexpr uint64_t kChunk = 64ull << 20;
+        uint64_t done = 0;
+        while (done < exp_bytes) {
+            const uint64_t take = std::min(kChunk, exp_bytes - done);
+            core::LoadItem item;
+            item.file = file_idx;
+            item.off = pack_.mtp.experts.offset + done;
+            item.bytes = take;
+            item.host = mtp_experts_ram_.data() + done;
+            reads.add(item);
+            done += take;
+        }
+        mtp_gpu_lay_ = kernels::native_expert_layout(pack_.mtp.experts.gu_type, pack_.mtp.experts.d_type,
+                                                     g.n_embd, g.n_ff_exp, 0.0f);
+        mtp_enabled_ = true;
+        basalt::log::info("basalt bailingmoe3",
+                          "MTP drafter (layer %d): %.1f MiB VRAM dense + %.2f GiB RAM experts (%d GPU cache slots)",
+                          pack_.mtp.layer, (double) 33969152 / (double) (1ull << 20),
+                          (double) exp_bytes / (double) (1ull << 30), draft_experts());
     }
 
     // Create session up front so its KDA states + MLA KV caches are allocated before ExpertTier sizes VRAM!

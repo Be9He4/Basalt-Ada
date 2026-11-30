@@ -2,6 +2,7 @@
 #include "models/bailingmoe3/adapter.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
@@ -9,6 +10,9 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "models/bailingmoe3/meta.hpp"
 #include "models/bailingmoe3/model.hpp"
+
+#include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::bailingmoe3 {
 namespace {
@@ -44,6 +48,9 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; }
     int max_slots() const override { return 1; }
+    int planned_spec(const program::CommonOptions& o) const override {
+        return (o.spec >= 2) ? std::min(o.spec, 8) : 1;
+    }
     const char* model_name(const core::Json&) const override { return "Ling-3.2-Air"; }
     const char* community_kv() const override { return "fp8"; }
 
@@ -51,6 +58,19 @@ public:
         if (model::parse_route_flag(a, args, o.route, code)) return true;
         if (a == "--kv") {
             o.kv = args.next("--kv");
+            return true;
+        }
+        if (a == "--spec") {
+            o.spec = std::atoi(args.next("--spec"));
+            o.spec_given = true;
+            return true;
+        }
+        if (a == "--spec-oracle") {
+            o.spec_oracle = args.next("--spec-oracle");
+            return true;
+        }
+        if (a == "--draft-experts") {
+            o.draft_experts = std::atoi(args.next("--draft-experts"));
             return true;
         }
         return false;
@@ -61,6 +81,22 @@ public:
         if (o.kv != "fp8" && o.kv != "fp16") {
             basalt::log::error("basalt bailingmoe3", "--kv %s: bailingmoe3 supports fp8 (default) or fp16", o.kv.c_str());
             return 2;
+        }
+        if (o.spec >= 2) {
+            if (o.spec > 8) {
+                basalt::log::warn("basalt bailingmoe3", "--spec %d clamped to 8", o.spec);
+                o.spec = 8;
+            }
+            if (o.spec_oracle.empty()) {
+                core::ModelFile mf;
+                std::string err;
+                const bool ok = !o.model.empty() && mf.open(o.model, err) &&
+                                mf.find("mtp/gguf") != nullptr && mf.find("mtp/experts") != nullptr;
+                if (!ok) {
+                    basalt::log::warn("basalt bailingmoe3", "--spec %d off: pack has no mtp/gguf + mtp/experts sections", o.spec);
+                    o.spec = 0;
+                }
+            }
         }
         return model::finish_route_flags(o, 8, kRoutePriorBare, "basalt bailingmoe3");
     }

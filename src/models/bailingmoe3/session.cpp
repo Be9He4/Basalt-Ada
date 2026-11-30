@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <set>
@@ -67,6 +68,57 @@ struct KdaLayerState {
 struct MlaLayerState {
     void* kv_cache = nullptr;
     size_t kv_bytes = 0;
+};
+
+struct MtpGpuCache {
+    uint8_t* dev_pool = nullptr;
+    int capacity = 0;
+    size_t blob_bytes = 0;
+    std::vector<int32_t> slot_of;
+    std::vector<int32_t> owner;
+    std::vector<uint64_t> last_use;
+    std::vector<uint32_t> miss_cnt;
+    uint64_t tick = 0;
+
+    void init(int cap, int n_exp, size_t blob) {
+        capacity = cap;
+        blob_bytes = blob;
+        slot_of.assign((size_t) n_exp, -1);
+        owner.assign((size_t) cap, -1);
+        last_use.assign((size_t) cap, 0);
+        miss_cnt.assign((size_t) n_exp, 0);
+        tick = 0;
+    }
+
+    int lookup_slot(int e) {
+        if (capacity <= 0) return -1;
+        const int sl = slot_of[(size_t) e];
+        if (sl < 0) return -1;
+        last_use[(size_t) sl] = ++tick;
+        return sl;
+    }
+
+    int alloc_victim(int e, const int* avoid_slots = nullptr, int n_avoid = 0) {
+        if (capacity <= 0) return -1;
+        if (slot_of[(size_t) e] >= 0) return slot_of[(size_t) e];
+        int victim = -1;
+        uint64_t best_t = UINT64_MAX;
+        for (int i = 0; i < capacity; ++i) {
+            bool skip = false;
+            for (int a = 0; a < n_avoid; ++a) {
+                if (avoid_slots[a] == i) { skip = true; break; }
+            }
+            if (skip) continue;
+            if (owner[(size_t) i] < 0) { victim = i; break; }
+            if (last_use[(size_t) i] < best_t) { best_t = last_use[(size_t) i]; victim = i; }
+        }
+        if (victim < 0) return -1;
+        if (owner[(size_t) victim] >= 0) slot_of[(size_t) owner[(size_t) victim]] = -1;
+        owner[(size_t) victim] = e;
+        slot_of[(size_t) e] = victim;
+        last_use[(size_t) victim] = ++tick;
+        return victim;
+    }
 };
 
 struct ActBufs {
@@ -292,10 +344,13 @@ public:
         const bool fp8 = m_.cache_fp8();
 
         kda_.resize((size_t) g_.n_layers);
+        kda_layer_idx_.assign((size_t) g_.n_layers, -1);
+        n_kda_ = 0;
         mla_.resize((size_t) g_.n_layers);
         kv_bytes_ = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.is_kda(l)) {
+                kda_layer_idx_[(size_t) l] = n_kda_++;
                 auto& s = kda_[(size_t) l];
                 s.conv_bytes = (size_t) std::max(1, g_.kda_conv - 1) * (size_t) DI * sizeof(float);
                 s.state_bytes = (size_t) NH * (size_t) g_.kda_head_dim * (size_t) g_.kda_head_dim * sizeof(float);
@@ -382,6 +437,52 @@ public:
                         prefill_moe_.device_bytes() + zha_.prompt_wk_bytes();
         growth_bytes_ = zha_.max_sum_growth_bytes();
 
+        if (m_.spec() >= 2) {
+            const int W = m_.spec();
+            const size_t rec_elems = (size_t) n_kda_ * (size_t) W * (size_t) DI;
+            const size_t beta_elems = (size_t) n_kda_ * (size_t) W * (size_t) NH;
+            if (!dalloc(rec_q_raw_, rec_elems, "rec_q_raw", err) ||
+                !dalloc(rec_k_raw_, rec_elems, "rec_k_raw", err) ||
+                !dalloc(rec_v_raw_, rec_elems, "rec_v_raw", err) ||
+                !dalloc(rec_k2_, rec_elems, "rec_k2", err) ||
+                !dalloc(rec_v2_, rec_elems, "rec_v2", err) ||
+                !dalloc(rec_gate_, rec_elems, "rec_gate", err) ||
+                !dalloc(rec_beta_, beta_elems, "rec_beta", err) ||
+                !dalloc(d_mtp_hid_, (size_t) W * (size_t) H, "d_mtp_hid", err) ||
+                !dalloc(d_mtp_tail_, (size_t) H, "d_mtp_tail", err))
+                return false;
+        }
+        if (m_.has_mtp()) {
+            const size_t mtp_kv_b = (size_t) ctx * (size_t) KV_FULL;
+            if (!ck(cudaMalloc(&d_mtp_kv_, mtp_kv_b), "d_mtp_kv", err)) return false;
+            cudaMemsetAsync(d_mtp_kv_, 0, mtp_kv_b, stream_);
+            kv_bytes_ += (int64_t) mtp_kv_b;
+
+            if (!dalloc(d_mtp_x_, (size_t) kMaxDecodeWindow * (size_t) H, "d_mtp_x", err) ||
+                !dalloc(d_mtp_norm_, (size_t) kMaxDecodeWindow * (size_t) H, "d_mtp_norm", err) ||
+                !dalloc(d_mtp_res_, (size_t) kMaxDecodeWindow * (size_t) H, "d_mtp_res", err) ||
+                !dalloc(d_mtp_emb_, (size_t) kMaxDecodeWindow * (size_t) H, "d_mtp_emb", err) ||
+                !dalloc(d_mtp_cat_, (size_t) kMaxDecodeWindow * 2 * (size_t) H, "d_mtp_cat", err) ||
+                !dalloc(d_mtp_pick_id_, 1, "d_mtp_pick_id", err) ||
+                !dalloc(d_mtp_pick_prob_, 1, "d_mtp_pick_prob", err))
+                return false;
+
+            const size_t mtp_xq2_b = kernels::native_q8_1_bytes(g_.n_ff_exp, 1);
+            if (!ck(cudaMalloc(&d_mtp_xq2_, mtp_xq2_b), "d_mtp_xq2", err)) return false;
+
+            const int cap = m_.draft_experts();
+            const size_t blob = (size_t) m_.pack().mtp.experts.blob_bytes;
+            mtp_cache_.init(cap, g_.n_expert, blob);
+            if (!ck(cudaMalloc(&mtp_cache_.dev_pool, (size_t) (cap + g_.n_used) * blob), "mtp_cache", err))
+                return false;
+            if (cudaHostAlloc((void**) &h_mtp_bounce_, (size_t) g_.n_used * blob, cudaHostAllocWriteCombined) !=
+                cudaSuccess) {
+                err = "bailingmoe3: cannot allocate pinned MTP bounce buffer";
+                return false;
+            }
+            h_mtp_ids_.resize((size_t) g_.n_used);
+        }
+
         const int dec_entries = kMaxDecodeWindow * g_.n_used;
         const size_t exp_scratch = kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp);
         if (!ck(cudaMalloc(&d_exp_scratch_, exp_scratch), "d_exp_scratch", err) ||
@@ -407,7 +508,7 @@ public:
         return ck(cudaStreamSynchronize(stream_), "init sync", err);
     }
 
-    int max_window() const override { return kMaxDecodeWindow; }
+    int max_window() const override { return m_.spec(); }
     int64_t kv_bytes() const override { return kv_bytes_; }
     uint64_t prompt_bytes() const { return prompt_bytes_; }
     uint64_t growth_bytes() const { return growth_bytes_; }
@@ -422,7 +523,11 @@ public:
         return tot;
     }
 
-    model::Result running_state(int64_t, bool, core::RunningState& rs) override {
+    model::Result running_state(int64_t pos, bool save, core::RunningState& rs) override {
+        if (save) {
+            std::string err;
+            if (!settle(pos, err)) return {model::Status::Error, err};
+        }
         rs.stream = stream_;
         rs.regions.clear();
         rs.head.clear();
@@ -516,16 +621,37 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
-        if (r.n_tokens <= 0 || r.n_tokens > kMaxDecodeWindow)
+        if (r.n_tokens <= 0 || r.n_tokens > m_.spec())
             return {model::Status::Error, "bailingmoe3: decode_window n_tokens out of range"};
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "bailingmoe3: context limit reached"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (!settle(r.pos, err)) return {model::Status::Error, err};
         release_prompt(/*regrow=*/true);
 
-        if (!forward_rows(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, err))
+        const bool kda_verify = (r.n_tokens > 1);
+        if (!forward_rows(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, err, kda_verify))
             return {model::Status::Error, err};
+
+        if (m_.spec() >= 2) {
+            if (kda_verify) {
+                pend_pos_ = r.pos;
+                pend_T_ = r.n_tokens;
+                pend_toks_.assign(r.tokens, r.tokens + r.n_tokens);
+            } else if (m_.has_mtp()) {
+                if (mtp_tail_pos_ == r.pos - 1) {
+                    if (!mtp_step(1, d_mtp_tail_, r.tokens, r.pos - 1, /*full=*/false, nullptr, nullptr, nullptr, err))
+                        return {model::Status::Error, err};
+                    mtp_kv_committed_ = r.pos - 1;
+                }
+                if (!ck(cudaMemcpyAsync(d_mtp_tail_, d_mtp_hid_, (size_t) g_.n_embd * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_),
+                        "mtp_tail", err))
+                    return {model::Status::Error, err};
+                mtp_tail_pos_ = r.pos;
+            }
+        }
 
         last_window_n_ = r.n_tokens;
         sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
@@ -559,12 +685,58 @@ public:
         return {};
     }
 
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
+        std::string err;
+        for (int i = 0; i < n; ++i) {
+            auto* s = dynamic_cast<BailingMoe3Session*>(sessions[i]);
+            if (s && s->pend_T_ > 0) {
+                if (!s->settle(s->pend_pos_ + kept[i], err)) return {model::Status::Error, err};
+            }
+        }
+        return {};
+    }
+
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        if (!m_.has_mtp()) return {};
+        std::string err;
+        if (!settle(pos, err)) return {model::Status::Error, err};
+        draft_anchor_ = anchor;
+        draft_pos_ = pos;
+        draft_req_ = std::clamp(n, 0, std::max(0, m_.spec() - 1));
+        return {};
+    }
+
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n_out, const DraftNeed& need) override {
+        n_out = 0;
+        if (!m_.has_mtp() || draft_req_ <= 0 || max_n <= 0 || mtp_tail_pos_ != draft_pos_ - 1) return {};
+        const int want = std::min(draft_req_, max_n);
+        int32_t cur_tok = draft_anchor_;
+        const float* cur_hid = d_mtp_tail_;
+        std::string err;
+        for (int j = 0; j < want; ++j) {
+            int32_t pick_id = 0;
+            float pick_prob = 0.0f;
+            float* next_hid = d_mtp_hid_ + (size_t) (j % 2) * (size_t) g_.n_embd;
+            if (!mtp_step(1, cur_hid, &cur_tok, draft_pos_ - 1 + j, /*full=*/true, next_hid, &pick_id, &pick_prob, err))
+                return {model::Status::Error, err};
+            if (j == 0) mtp_kv_committed_ = draft_pos_ - 1;
+            ids[j] = pick_id;
+            conf[j] = pick_prob;
+            n_out = j + 1;
+            cur_tok = pick_id;
+            cur_hid = next_hid;
+            if (need && !need(conf, j, max_n)) break;
+        }
+        return {};
+    }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens <= 0) return {};
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "bailingmoe3: prefill exceeds context"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (!settle(r.pos, err)) return {model::Status::Error, err};
         if (r.n_tokens > kMaxDecodeWindow && !acquire_prompt(err)) return {model::Status::Error, err};
         if (auto& st = m_.shared_tier(); st.tier) {
             st.tier->settle();
@@ -577,6 +749,30 @@ public:
             const int take = std::min(kPrefillChunk, r.n_tokens - done);
             if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, err))
                 return {model::Status::Error, err};
+            if (m_.has_mtp()) {
+                const DevTensor* out_norm = m_.tensor("output_norm.weight");
+                if (!out_norm) {
+                    err = "bailingmoe3: missing output_norm.weight";
+                    return {model::Status::Error, err};
+                }
+                rms_norm_f32(d_x_, (const float*) out_norm->ptr, d_norm_, take, g_.n_embd, g_.rms_eps, stream_);
+                if (mtp_tail_pos_ == r.pos + done - 1) {
+                    if (!mtp_step(1, d_mtp_tail_, r.tokens + done, r.pos + done - 1, /*full=*/false, nullptr, nullptr,
+                                  nullptr, err))
+                        return {model::Status::Error, err};
+                    mtp_kv_committed_ = r.pos + done - 1;
+                }
+                if (take >= 2) {
+                    if (!mtp_prefill_attn_only(d_norm_, r.tokens + done + 1, r.pos + done, take - 1, err))
+                        return {model::Status::Error, err};
+                    mtp_kv_committed_ = r.pos + done + take - 2;
+                }
+                if (!ck(cudaMemcpyAsync(d_mtp_tail_, d_norm_ + (size_t) (take - 1) * (size_t) g_.n_embd,
+                                        (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                        "mtp_tail prefill", err))
+                    return {model::Status::Error, err};
+                mtp_tail_pos_ = r.pos + done + take - 1;
+            }
             done += take;
             if (r.progress) r.progress(r.pos + done);
         }
@@ -596,6 +792,274 @@ private:
         }
         if (zha_.enabled()) zha_.reset_state(stream_);
         if (prompt_acquired_) release_prompt(/*regrow=*/true);
+        pend_T_ = 0;
+        pend_pos_ = 0;
+        pend_toks_.clear();
+        mtp_tail_pos_ = -1;
+        mtp_kv_committed_ = -1;
+        return true;
+    }
+
+    bool settle(int64_t pos, std::string& err) {
+        if (pend_T_ <= 0) return true;
+        const int n_keep = std::clamp((int) (pos - pend_pos_), 0, pend_T_);
+        if (n_keep > 0) {
+            const int NH = g_.n_heads;
+            const int DI = NH * g_.kda_head_dim;
+            const int W = m_.spec();
+            for (int l = 0; l < g_.n_layers; ++l) {
+                const int ki = kda_layer_idx_[(size_t) l];
+                if (ki < 0) continue;
+                auto& s = kda_[(size_t) l];
+                const size_t off = (size_t) ki * (size_t) W * (size_t) DI;
+                const size_t boff = (size_t) ki * (size_t) W * (size_t) NH;
+                kda_commit_window_f32(s.conv_q, s.conv_k, s.conv_v, rec_q_raw_ + off, rec_k_raw_ + off,
+                                      rec_v_raw_ + off, rec_k2_ + off, rec_v2_ + off, rec_gate_ + off,
+                                      rec_beta_ + boff, s.state, n_keep, NH, g_.kda_head_dim, g_.kda_conv,
+                                      g_.rms_eps, stream_);
+            }
+            if (m_.has_mtp()) {
+                if (mtp_kv_committed_ < pend_pos_ - 1 && mtp_tail_pos_ == pend_pos_ - 1) {
+                    if (!mtp_step(1, d_mtp_tail_, pend_toks_.data(), pend_pos_ - 1, /*full=*/false, nullptr, nullptr,
+                                  nullptr, err))
+                        return false;
+                    mtp_kv_committed_ = pend_pos_ - 1;
+                }
+                if (n_keep >= 2) {
+                    if (!mtp_step(n_keep - 1, d_mtp_hid_, pend_toks_.data() + 1, pend_pos_, /*full=*/false, nullptr,
+                                  nullptr, nullptr, err))
+                        return false;
+                    mtp_kv_committed_ = pend_pos_ + n_keep - 2;
+                }
+                if (!ck(cudaMemcpyAsync(d_mtp_tail_, d_mtp_hid_ + (size_t) (n_keep - 1) * (size_t) g_.n_embd,
+                                        (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                        "mtp_tail settle", err))
+                    return false;
+                mtp_tail_pos_ = pend_pos_ + n_keep - 1;
+            }
+        }
+        pend_T_ = 0;
+        return true;
+    }
+
+    bool mtp_prefill_attn_only(const float* hid_all, const int32_t* toks, int64_t pos0, int n, std::string& err) {
+        const int H = g_.n_embd;
+        const bool batched = (prompt_acquired_ && n <= kPrefillChunk);
+        if (batched) {
+            for (int r = 0; r < n; ++r) {
+                if (!m_.embedding_row(toks[r], h_emb_.data() + (size_t) r * H)) {
+                    err = "bailingmoe3: MTP embedding lookup failed";
+                    return false;
+                }
+            }
+            if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_),
+                    "mtp prefill emb", err))
+                return false;
+        }
+        for (int i = 0; i < n; i += kMaxDecodeWindow) {
+            const int take = std::min(kMaxDecodeWindow, n - i);
+            const float* pre_emb = batched ? (d_x_ + (size_t) i * H) : nullptr;
+            if (!mtp_step(take, hid_all + (size_t) i * H, toks + i, pos0 + i, /*full=*/false, nullptr, nullptr,
+                          nullptr, err, pre_emb))
+                return false;
+        }
+        return true;
+    }
+
+    bool mtp_step(int n, const float* hid, const int32_t* toks, int64_t pos0, bool full_step, float* out_hid,
+                  int32_t* out_id, float* out_prob, std::string& err, const float* pre_emb = nullptr) {
+        const int H = g_.n_embd;
+        const int NH = g_.n_heads;
+        const int K = g_.n_used;
+        const int QK_HEAD = g_.qk_head_dim;
+
+        const DevTensor* enorm = m_.mtp_tensor("nextn.enorm.weight");
+        const DevTensor* hnorm = m_.mtp_tensor("nextn.hnorm.weight");
+        const DevTensor* eh_proj = m_.mtp_tensor("nextn.eh_proj.weight");
+        const DevTensor* attn_norm = m_.mtp_tensor("attn_norm.weight");
+        const DevTensor* wq = m_.mtp_tensor("attn_q.weight");
+        const DevTensor* wkv = m_.mtp_tensor("attn_kv_a_mqa.weight");
+        const DevTensor* kv_norm = m_.mtp_tensor("attn_kv_a_norm.weight");
+        const DevTensor* wk_b = m_.mtp_tensor("attn_k_b.weight");
+        const DevTensor* wv_b = m_.mtp_tensor("attn_v_b.weight");
+        const DevTensor* w_gate = m_.mtp_tensor("attn_gate.weight");
+        const DevTensor* wo = m_.mtp_tensor("attn_output.weight");
+        if (!enorm || !hnorm || !eh_proj || !attn_norm || !wq || !wkv || !kv_norm || !wk_b || !wv_b || !w_gate || !wo) {
+            err = "bailingmoe3: missing MTP attention tensor";
+            return false;
+        }
+
+        const float* emb_src = pre_emb;
+        if (!emb_src) {
+            for (int r = 0; r < n; ++r) {
+                if (!m_.embedding_row(toks[r], h_emb_.data() + (size_t) r * H)) {
+                    err = "bailingmoe3: MTP embedding lookup failed";
+                    return false;
+                }
+            }
+            if (!ck(cudaMemcpyAsync(d_mtp_emb_, h_emb_.data(), (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_),
+                    "mtp emb", err))
+                return false;
+            emb_src = d_mtp_emb_;
+        }
+        mtp_concat_norm_f32(emb_src, hid, (const float*) enorm->ptr, (const float*) hnorm->ptr, d_mtp_cat_, n, H,
+                            g_.rms_eps, stream_);
+        if (!linear_mm(eh_proj, d_mtp_cat_, d_mtp_x_, n, 2 * H, H, err)) return false;
+
+        rms_norm_f32(d_mtp_x_, (const float*) attn_norm->ptr, d_mtp_norm_, n, H, g_.rms_eps, stream_);
+        if (n <= kMaxDecodeWindow) kernels::native_quantize_q8_1(d_mtp_norm_, d_xq_, H, n, stream_);
+        if (!linear_mm_q8(wkv, d_mtp_norm_, dec_bufs_.mla_kv_all, n, H, g_.kv_lora_rank + g_.qk_rope_dim, err))
+            return false;
+        if (!full_step) {
+            mla_split_rope_cache_f32(nullptr, dec_bufs_.mla_kv_all, (const float*) kv_norm->ptr, (int) pos0, n, NH,
+                                     g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
+                                     nullptr, nullptr, d_mtp_kv_, (int) m_.context(), /*fp8=*/true, stream_);
+            return true;
+        }
+        if (!linear_mm_q8(wq, d_mtp_norm_, dec_bufs_.mla_q_all, n, H, NH * QK_HEAD, err)) return false;
+
+        const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
+        mla_split_rope_cache_f32(dec_bufs_.mla_q_all, dec_bufs_.mla_kv_all, (const float*) kv_norm->ptr, (int) pos0,
+                                 n, NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
+                                 dec_bufs_.mla_q_nope, dec_bufs_.mla_q_pe, d_mtp_kv_, (int) m_.context(),
+                                 /*fp8=*/true, stream_);
+        auto heads_dec = [&](const DevTensor* w, const float* x, float* y, int n_in, int n_out) -> bool {
+            const int64_t total_rows = (int64_t) NH * n_out;
+            if (kernels::dequant_bf16_supported(w->type))
+                kernels::dequant_f16(w->type, w->ptr, 0, total_rows, n_in, d_w16_, stream_);
+            else if (kernels::iq_supported(w->type))
+                kernels::iq_dequant_f16(w->type, w->ptr, total_rows * n_in, d_w16_, stream_);
+            else {
+                err = "bailingmoe3: unsupported MTP head weight type";
+                return false;
+            }
+            f32_to_f16(x, dec_bufs_.x16, (int64_t) NH * n * n_in, stream_);
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, n, n_in, &one, d_w16_,
+                                           CUDA_R_16F, n_in, (long long) n_out * n_in, dec_bufs_.x16, CUDA_R_16F,
+                                           n_in, (long long) n * n_in, &zero, y, CUDA_R_32F, n_out,
+                                           (long long) n * n_out, NH, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                CUBLAS_STATUS_SUCCESS) {
+                err = "bailingmoe3: MTP heads_mm failed";
+                return false;
+            }
+            return true;
+        };
+        if (!heads_dec(wk_b, dec_bufs_.mla_q_nope, dec_bufs_.mla_q_nope_abs, g_.qk_nope_dim, g_.kv_lora_rank))
+            return false;
+        mla_assemble_q_f32(dec_bufs_.mla_q_nope_abs, dec_bufs_.mla_q_pe, dec_bufs_.mla_q_full, n, NH,
+                           g_.kv_lora_rank, g_.qk_rope_dim, stream_);
+        mla_attend_f32(dec_bufs_.mla_q_full, d_mtp_kv_, (int) pos0, n, NH, g_.kv_lora_rank, g_.qk_rope_dim,
+                       m_.context(), /*fp8=*/true, attn_scale, dec_bufs_.mla_ctx, d_mla_scratch_, stream_);
+        if (!heads_dec(wv_b, dec_bufs_.mla_ctx, dec_bufs_.mla_v_head, g_.kv_lora_rank, g_.v_head_dim)) return false;
+        mla_transpose_out_f32(dec_bufs_.mla_v_head, dec_bufs_.q, n, NH, g_.v_head_dim, stream_);
+        if (!linear_mm_q8(w_gate, d_mtp_norm_, dec_bufs_.mla_gate, n, H, NH, err)) return false;
+        mla_gate_mul_f32(dec_bufs_.q, dec_bufs_.mla_gate, n, NH, g_.v_head_dim, stream_);
+        if (!linear_mm(wo, dec_bufs_.q, d_mtp_res_, n, NH * g_.v_head_dim, H, err)) return false;
+        add_residual_f32(d_mtp_x_, d_mtp_res_, d_mtp_x_, (int64_t) n * H, stream_);
+
+        // Full MoE + LM head on row 0 (n == 1)
+        const DevTensor* ffn_norm = m_.mtp_tensor("ffn_norm.weight");
+        const DevTensor* gate_inp = m_.mtp_tensor("ffn_gate_inp.weight");
+        const DevTensor* exp_bias = m_.mtp_tensor("exp_probs_b.bias");
+        const DevTensor* sh_g = m_.mtp_tensor("ffn_gate_shexp.weight");
+        const DevTensor* sh_u = m_.mtp_tensor("ffn_up_shexp.weight");
+        const DevTensor* sh_d = m_.mtp_tensor("ffn_down_shexp.weight");
+        const DevTensor* l_out_norm = m_.mtp_tensor("layer_output_norm.weight");
+        const DevTensor* out_w = m_.tensor("output.weight");
+        if (!ffn_norm || !gate_inp || !sh_g || !sh_u || !sh_d || !l_out_norm || !out_w) {
+            err = "bailingmoe3: missing MTP MoE/output tensor";
+            return false;
+        }
+        rms_norm_f32(d_mtp_x_, (const float*) ffn_norm->ptr, d_mtp_norm_, 1, H, g_.rms_eps, stream_);
+        kernels::native_quantize_q8_1(d_mtp_norm_, d_xq_, H, 1, stream_);
+        if (!linear_mm_q8(gate_inp, d_mtp_norm_, dec_bufs_.router_logits, 1, H, g_.n_expert, err)) return false;
+        group_router_select_f32(dec_bufs_.router_logits, exp_bias ? (const float*) exp_bias->ptr : nullptr, {}, 1,
+                                g_.n_expert, K, g_.n_group, g_.topk_group, g_.routed_scale, dec_bufs_.ids,
+                                dec_bufs_.weights, 0.0f, stream_);
+        if (!linear_mm_q8(sh_g, d_mtp_norm_, dec_bufs_.ff_gate, 1, H, g_.n_ff_shexp, err) ||
+            !linear_mm_q8(sh_u, d_mtp_norm_, dec_bufs_.ff_up, 1, H, g_.n_ff_shexp, err))
+            return false;
+        swiglu_clamped_f32(dec_bufs_.ff_gate, dec_bufs_.ff_up, dec_bufs_.ff_act, 1, g_.n_ff_shexp, 0.0f, stream_);
+        if (!linear_mm(sh_d, dec_bufs_.ff_act, dec_bufs_.shared, 1, g_.n_ff_shexp, H, err)) return false;
+        kernels::native_quantize_q8_1(d_mtp_norm_, d_xq_, H, 1, stream_);
+
+        if (!ck(cudaMemcpyAsync(h_mtp_ids_.data(), dec_bufs_.ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                stream_),
+                "mtp ids", err) ||
+            !ck(cudaStreamSynchronize(stream_), "mtp route sync", err))
+            return false;
+
+        const uint8_t* exp_base = m_.mtp_experts_ram();
+        const size_t blob_b = (size_t) m_.pack().mtp.experts.blob_bytes;
+        const int F = g_.n_ff_exp;
+        const int gu_type = m_.pack().mtp.experts.gu_type;
+        const int d_type = m_.pack().mtp.experts.d_type;
+        const size_t down_off = m_.mtp_gpu_lay().down_off;
+
+        int hit_slots[8]{};
+        int n_hits = 0;
+        std::array<uint8_t*, 8> exp_ptrs{};
+        std::array<int, 8> miss_ks{};
+        int n_miss_total = 0;
+        for (int k = 0; k < K; ++k) {
+            const int sl = mtp_cache_.lookup_slot(h_mtp_ids_[(size_t) k]);
+            if (sl >= 0) {
+                hit_slots[n_hits++] = sl;
+                exp_ptrs[(size_t) k] = mtp_cache_.dev_pool + (size_t) sl * blob_b;
+            } else {
+                miss_ks[(size_t) n_miss_total++] = k;
+            }
+        }
+
+        auto run_expert = [&](int k, const uint8_t* dev_blob) {
+            kernels::native_mmvq(gu_type, dev_blob, d_xq_, dec_bufs_.ff_gate, H, 2 * F, 1, stream_);
+            swiglu_clamped_f32(dec_bufs_.ff_gate, dec_bufs_.ff_gate + F, dec_bufs_.ff_act, 1, F, 0.0f, stream_);
+            kernels::native_quantize_q8_1(dec_bufs_.ff_act, d_mtp_xq2_, F, 1, stream_);
+            kernels::native_mmvq(d_type, dev_blob + down_off, d_mtp_xq2_, d_routed_ + (size_t) k * H, F, H, 1, stream_);
+        };
+
+        for (int k = 0; k < K; ++k) {
+            if (exp_ptrs[(size_t) k]) run_expert(k, exp_ptrs[(size_t) k]);
+        }
+
+        int n_miss_buf = 0;
+        int n_promote = 0;
+        for (int m = 0; m < n_miss_total; ++m) {
+            const int k = miss_ks[(size_t) m];
+            const int eid = h_mtp_ids_[(size_t) k];
+            uint8_t* dev_blob = nullptr;
+            if (mtp_cache_.capacity > 0 && ++mtp_cache_.miss_cnt[(size_t) eid] >= 2 && n_promote < 2) {
+                const int sl = mtp_cache_.alloc_victim(eid, hit_slots, n_hits);
+                if (sl >= 0) {
+                    hit_slots[n_hits++] = sl;
+                    ++n_promote;
+                    dev_blob = mtp_cache_.dev_pool + (size_t) sl * blob_b;
+                }
+            }
+            if (!dev_blob) dev_blob = mtp_cache_.dev_pool + (size_t) (mtp_cache_.capacity + n_miss_buf++) * blob_b;
+            uint8_t* bounce = h_mtp_bounce_ + (size_t) m * blob_b;
+            std::memcpy(bounce, exp_base + (size_t) eid * blob_b, blob_b);
+            if (!ck(cudaMemcpyAsync(dev_blob, bounce, blob_b, cudaMemcpyHostToDevice, stream_), "mtp miss h2d", err))
+                return false;
+            run_expert(k, dev_blob);
+        }
+        moe_combine_f32(d_routed_, dec_bufs_.weights, dec_bufs_.shared, d_mtp_x_, d_mtp_x_, 1, K, H, stream_);
+        rms_norm_f32(d_mtp_x_, (const float*) l_out_norm->ptr, d_mtp_norm_, 1, H, g_.rms_eps, stream_);
+        if (out_hid && !ck(cudaMemcpyAsync(out_hid, d_mtp_norm_, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice,
+                                           stream_),
+                           "mtp out_hid", err))
+            return false;
+        if (!linear_mm(out_w, d_mtp_norm_, d_logits_, 1, H, g_.n_vocab, err)) return false;
+        argmax_prob_f32(d_logits_, g_.n_vocab, d_mtp_pick_id_, d_mtp_pick_prob_, stream_);
+        if (!ck(cudaMemcpyAsync(out_id, d_mtp_pick_id_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "mtp id",
+                err) ||
+            !ck(cudaMemcpyAsync(out_prob, d_mtp_pick_prob_, sizeof(float), cudaMemcpyDeviceToHost, stream_), "mtp prob",
+                err) ||
+            !ck(cudaStreamSynchronize(stream_), "mtp pick sync", err))
+            return false;
         return true;
     }
 
@@ -867,7 +1331,8 @@ private:
         return true;
     }
 
-    bool forward_rows(const int32_t* tokens, int64_t pos0, int rows, bool want_logits, std::string& err) {
+    bool forward_rows(const int32_t* tokens, int64_t pos0, int rows, bool want_logits, std::string& err,
+                      bool kda_verify = false) {
         if (rows > kMaxDecodeWindow && !acquire_prompt(err)) return false;
         bind_bufs(rows > kMaxDecodeWindow ? prompt_bufs_ : dec_bufs_);
         const int H = g_.n_embd;
@@ -926,21 +1391,47 @@ private:
                         return false;
                     }
 
-                    if (aw == 1) {
+                    if (aw == 1 && !kda_verify) {
                         kda_decode_fused_f32(s.conv_q, s.conv_k, s.conv_v, d_q_, d_k_, d_v_,
                                              (const float*) cq->ptr, (const float*) ck_t->ptr, (const float*) cv->ptr,
                                              d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
                                              d_g_, (const float*) ssm_norm->ptr, s.state, d_q_,
                                              NH, g_.kda_head_dim, g_.kda_lower_bound, g_.rms_eps, stream_);
                     } else {
-                        kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, aw, DI, g_.kda_conv, stream_);
-                        kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, aw, DI, g_.kda_conv, stream_);
-                        kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, aw, DI, g_.kda_conv, stream_);
+                        const int ki = kda_layer_idx_[(size_t) l];
+                        const bool rec = kda_verify && ki >= 0;
+                        if (rec) {
+                            const size_t off = (size_t) ki * (size_t) m_.spec() * (size_t) DI;
+                            cudaMemcpyAsync(rec_q_raw_ + off, d_q_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                            cudaMemcpyAsync(rec_k_raw_ + off, d_k_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                            cudaMemcpyAsync(rec_v_raw_ + off, d_v_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                        }
+                        kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, aw, DI, g_.kda_conv,
+                                              stream_, /*commit=*/!rec);
+                        kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, aw, DI, g_.kda_conv,
+                                              stream_, /*commit=*/!rec);
+                        kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, aw, DI, g_.kda_conv,
+                                              stream_, /*commit=*/!rec);
 
                         kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
                                      d_f_, d_beta_, aw, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
+                        if (rec) {
+                            const size_t off = (size_t) ki * (size_t) m_.spec() * (size_t) DI;
+                            const size_t boff = (size_t) ki * (size_t) m_.spec() * (size_t) NH;
+                            cudaMemcpyAsync(rec_k2_ + off, d_k2_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                            cudaMemcpyAsync(rec_v2_ + off, d_v2_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                            cudaMemcpyAsync(rec_gate_ + off, d_f_, (size_t) aw * DI * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                            cudaMemcpyAsync(rec_beta_ + boff, d_beta_, (size_t) aw * NH * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_);
+                        }
                         kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
-                                          aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                                          aw, NH, g_.kda_head_dim, g_.rms_eps, stream_, /*commit=*/!rec);
                         kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
                                           aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
                     }
@@ -1045,11 +1536,21 @@ private:
             }
         }
 
-        if (want_logits) {
+        const bool copy_mtp = (m_.has_mtp() && m_.spec() >= 2 && rows <= m_.spec() && d_mtp_hid_);
+        if (want_logits || copy_mtp) {
             const DevTensor* out_norm = m_.tensor("output_norm.weight");
-            const DevTensor* out_w = m_.tensor("output.weight");
-            if (!out_norm || !out_w) { err = "bailingmoe3: missing output weights"; return false; }
+            if (!out_norm) { err = "bailingmoe3: missing output_norm.weight"; return false; }
             rms_norm_f32(d_x_, (const float*) out_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+        }
+        if (copy_mtp) {
+            if (!ck(cudaMemcpyAsync(d_mtp_hid_, d_norm_, (size_t) rows * (size_t) H * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_),
+                    "mtp_hid", err))
+                return false;
+        }
+        if (want_logits) {
+            const DevTensor* out_w = m_.tensor("output.weight");
+            if (!out_w) { err = "bailingmoe3: missing output.weight"; return false; }
             mmq_xq_ptr_ = nullptr;
             if (!linear_mm(out_w, d_norm_, d_logits_, rows, H, g_.n_vocab, err)) return false;
         }
@@ -1257,6 +1758,26 @@ private:
         dfree(d_lp_scratch_);
         dfree(d_lp_out_);
         dfree(d_mla_scratch_);
+        dfree(rec_q_raw_);
+        dfree(rec_k_raw_);
+        dfree(rec_v_raw_);
+        dfree(rec_k2_);
+        dfree(rec_v2_);
+        dfree(rec_gate_);
+        dfree(rec_beta_);
+        dfree(d_mtp_hid_);
+        dfree(d_mtp_tail_);
+        dfree(d_mtp_kv_);
+        dfree(d_mtp_x_);
+        dfree(d_mtp_norm_);
+        dfree(d_mtp_res_);
+        dfree(d_mtp_emb_);
+        dfree(d_mtp_cat_);
+        dfree(d_mtp_pick_id_);
+        dfree(d_mtp_pick_prob_);
+        dfree(d_mtp_xq2_);
+        dfree(mtp_cache_.dev_pool);
+        if (h_mtp_bounce_) { cudaFreeHost(h_mtp_bounce_); h_mtp_bounce_ = nullptr; }
         prefill_moe_.release();
         dfree(cublas_ws_);
         if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
@@ -1276,7 +1797,40 @@ private:
     bool lent_ = false;
 
     std::vector<KdaLayerState> kda_;
+    std::vector<int> kda_layer_idx_;
+    int n_kda_ = 0;
     std::vector<MlaLayerState> mla_;
+
+    // KDA non-mutating verify + MTP drafter state
+    float* rec_q_raw_ = nullptr;
+    float* rec_k_raw_ = nullptr;
+    float* rec_v_raw_ = nullptr;
+    float* rec_k2_ = nullptr;
+    float* rec_v2_ = nullptr;
+    float* rec_gate_ = nullptr;
+    float* rec_beta_ = nullptr;
+    float* d_mtp_hid_ = nullptr;
+    float* d_mtp_tail_ = nullptr;
+    void* d_mtp_kv_ = nullptr;
+    float* d_mtp_x_ = nullptr;
+    float* d_mtp_norm_ = nullptr;
+    float* d_mtp_res_ = nullptr;
+    float* d_mtp_emb_ = nullptr;
+    float* d_mtp_cat_ = nullptr;
+    int32_t* d_mtp_pick_id_ = nullptr;
+    float* d_mtp_pick_prob_ = nullptr;
+    void* d_mtp_xq2_ = nullptr;
+    MtpGpuCache mtp_cache_;
+    std::vector<int32_t> h_mtp_ids_;
+    int64_t pend_pos_ = 0;
+    int pend_T_ = 0;
+    std::vector<int32_t> pend_toks_;
+    int64_t mtp_tail_pos_ = -1;
+    int64_t mtp_kv_committed_ = -1;
+    uint8_t* h_mtp_bounce_ = nullptr;
+    int32_t draft_anchor_ = 0;
+    int64_t draft_pos_ = 0;
+    int draft_req_ = 0;
     ActBufs dec_bufs_;
     ActBufs prompt_bufs_;
 

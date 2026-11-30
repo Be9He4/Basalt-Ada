@@ -188,7 +188,94 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     std::vector<uint8_t> layout_bytes;
     if (!p.file.read("experts.layout", layout_bytes, err)) return false;
     std::string layout_raw(layout_bytes.begin(), layout_bytes.end());
-    return parse_experts_layout(layout_raw, g.n_layers, g.n_dense, g.n_expert, ex_bytes, p.experts, err);
+    if (!parse_experts_layout(layout_raw, g.n_layers, g.n_dense, g.n_expert, ex_bytes, p.experts, err)) return false;
+
+    // Optional native 1-layer MTP drafter (mtp/dense + mtp/dense.index + mtp/gguf + mtp/experts + mtp/experts.layout)
+    const core::Json* mtp_j = m.get("mtp");
+    const core::ModelFile::Section* md_sec = p.file.find("mtp/dense");
+    const core::ModelFile::Section* mg_sec = p.file.find("mtp/gguf");
+    const core::ModelFile::Section* me_sec = p.file.find("mtp/experts");
+    if (mtp_j && mtp_j->is_object() && md_sec && mg_sec && me_sec &&
+        p.file.find("mtp/dense.index") && p.file.find("mtp/experts.layout")) {
+        const core::Json* layers_j = mtp_j->get("layers");
+        if (layers_j && layers_j->is_array() && !layers_j->items.empty() && layers_j->items[0].is_number()) {
+            p.mtp.layer = (int) layers_j->items[0].num();
+        }
+        std::vector<uint8_t> idx_bytes;
+        std::string tmp_err;
+        if (p.mtp.layer >= 0 && p.file.read("mtp/dense.index", idx_bytes, tmp_err)) {
+            std::istringstream iss(std::string(idx_bytes.begin(), idx_bytes.end()));
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                std::istringstream ls(line);
+                std::string name;
+                int layer = 0, kind = 0;
+                uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0, ne0 = 0, ne1 = 0;
+                if (!(ls >> name >> layer >> kind >> src_off >> src_bytes >> dst_off >> dst_bytes >> ne0 >> ne1))
+                    continue;
+                if (kind == 0 || src_off + src_bytes > md_sec->bytes) continue;
+                TensorRef tr;
+                tr.name = name;
+                tr.type = 0;   // F32
+                tr.offset = md_sec->offset + src_off;
+                tr.bytes = src_bytes;
+                tr.shape.push_back(ne0);
+                if (ne1 > 0) tr.shape.push_back(ne1);
+                p.mtp.tensors.emplace(name, std::move(tr));
+            }
+        }
+        if (const core::Json* mtp_ts = mtp_j->get("tensors"); mtp_ts && mtp_ts->is_object()) {
+            for (const auto& [name, val] : mtp_ts->members) {
+                if (!val.is_object()) continue;
+                const uint64_t off = (uint64_t) json_i64(&val, "offset");
+                const uint64_t bytes = (uint64_t) json_i64(&val, "bytes");
+                if (off + bytes > mg_sec->bytes) continue;
+                TensorRef tr;
+                tr.name = name;
+                tr.type = json_int(&val, "type_id");
+                tr.offset = mg_sec->offset + off;
+                tr.bytes = bytes;
+                if (const core::Json* sh = val.get("shape"); sh && sh->is_array()) {
+                    for (const auto& d : sh->items)
+                        if (d.is_number()) tr.shape.push_back((uint64_t) d.num());
+                }
+                p.mtp.tensors.emplace(name, std::move(tr));
+            }
+        }
+        std::vector<uint8_t> mel_bytes;
+        if (p.file.read("mtp/experts.layout", mel_bytes, tmp_err)) {
+            std::istringstream iss(std::string(mel_bytes.begin(), mel_bytes.end()));
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                std::istringstream ls(line);
+                int layer = -1, gu = 0, d = 0;
+                uint64_t off = 0, blob = 0;
+                if (ls >> layer >> gu >> d >> off >> blob && layer == p.mtp.layer &&
+                    off + blob * (uint64_t) g.n_expert <= me_sec->bytes) {
+                    p.mtp.experts.present = true;
+                    p.mtp.experts.gu_type = gu;
+                    p.mtp.experts.d_type = d;
+                    p.mtp.experts.offset = me_sec->offset + off;
+                    p.mtp.experts.blob_bytes = blob;
+                }
+            }
+        }
+        p.mtp.present = p.mtp.experts.present &&
+                        p.mtp.find("nextn.eh_proj.weight") &&
+                        p.mtp.find("nextn.enorm.weight") &&
+                        p.mtp.find("nextn.hnorm.weight") &&
+                        p.mtp.find("layer_output_norm.weight") &&
+                        p.mtp.find("attn_q.weight") &&
+                        p.mtp.find("attn_kv_a_mqa.weight") &&
+                        p.mtp.find("attn_k_b.weight") &&
+                        p.mtp.find("attn_v_b.weight") &&
+                        p.mtp.find("attn_output.weight") &&
+                        p.mtp.find("attn_gate.weight") &&
+                        p.mtp.find("ffn_gate_inp.weight");
+    }
+    return true;
 }
 
 }  // namespace basalt::models::bailingmoe3

@@ -32,13 +32,19 @@ void moe_combine_mapped_f32(const float* pair_rows, const int32_t* pair_map, con
 // ---- KDA (Kimi Delta Attention) ----------------------------------------------------------------------------------------
 
 void kda_conv1d_silu_w_f32(float* conv_hist, const float* x, const float* w, float* y, int rows, int d_inner, int k_conv,
-                           void* stream);
+                           void* stream, bool commit = true);
 
 void kda_gate_f32(const float* f_raw, const float* dt_bias, const float* ssm_a, const float* beta_raw, float* gate_out,
                   float* beta_out, int rows, int n_heads, int head_dim, float lower_bound, void* stream);
 
 void kda_recurrent_f32(const float* q, const float* k, const float* v, const float* gate, const float* beta,
-                       float* state, float* out, int rows, int n_heads, int head_dim, float eps, void* stream);
+                       float* state, float* out, int rows, int n_heads, int head_dim, float eps, void* stream,
+                       bool commit = true);
+
+void kda_commit_window_f32(float* conv_q, float* conv_k, float* conv_v,
+                           const float* q_raw, const float* k_raw, const float* v_raw,
+                           const float* k2, const float* v2, const float* gate, const float* beta,
+                           float* state, int n_keep, int n_heads, int head_dim, int k_conv, float eps, void* stream);
 
 void kda_norm_gate_f32(const float* o, const float* out_gate, const float* norm_w, float* out, int rows, int n_heads,
                        int head_dim, float eps, void* stream);
@@ -74,5 +80,12 @@ void mla_head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void
 
 void f32_to_f16(const float* src, void* dst, int64_t count, void* stream);
 void f16_to_f32(const void* src, float* dst, int64_t count, void* stream);
+
+// ---- MTP helpers -------------------------------------------------------------------------------------------------------
+
+void mtp_concat_norm_f32(const float* emb, const float* hid, const float* enorm_w, const float* hnorm_w, float* cat_out,
+                         int rows, int dim, float eps, void* stream);
+
+void argmax_prob_f32(const float* logits, int n_vocab, int32_t* out_id, float* out_prob, void* stream);
 
 }  // namespace basalt::models::bailingmoe3

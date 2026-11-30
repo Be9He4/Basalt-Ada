@@ -308,4 +308,115 @@ void f16_to_f32(const void* src, float* dst, int64_t count, void* stream) {
     check("f16_to_f32");
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256)
+mtp_concat_norm_kernel(const float* __restrict__ emb, const float* __restrict__ hid,
+                       const float* __restrict__ enorm_w, const float* __restrict__ hnorm_w,
+                       float* __restrict__ cat_out, int dim, float eps) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* er = emb + (size_t) r * dim;
+    const float* hr = hid + (size_t) r * dim;
+    float* out = cat_out + (size_t) r * 2 * dim;
+
+    float es = 0.0f, hs = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float ev = er[i];
+        const float hv = hr[i];
+        es += ev * ev;
+        hs += hv * hv;
+    }
+    __shared__ float s_e[8], s_h[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        es += __shfl_xor_sync(0xffffffffu, es, off);
+        hs += __shfl_xor_sync(0xffffffffu, hs, off);
+    }
+    if (lane == 0) {
+        s_e[warp] = es;
+        s_h[warp] = hs;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float ve = (lane < 8) ? s_e[lane] : 0.0f;
+        float vh = (lane < 8) ? s_h[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            ve += __shfl_xor_sync(0xffffffffu, ve, off);
+            vh += __shfl_xor_sync(0xffffffffu, vh, off);
+        }
+        if (lane == 0) {
+            s_e[0] = rsqrtf(ve / (float) dim + eps);
+            s_h[0] = rsqrtf(vh / (float) dim + eps);
+        }
+    }
+    __syncthreads();
+    const float ei = s_e[0], hi = s_h[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        out[i] = er[i] * ei * enorm_w[i];
+        out[dim + i] = hr[i] * hi * hnorm_w[i];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+argmax_prob_kernel(const float* __restrict__ logits, int n_vocab, int32_t* __restrict__ out_id,
+                   float* __restrict__ out_prob) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    float mx = -1e38f;
+    int id = 0;
+    for (int i = tid; i < n_vocab; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > mx) { mx = v; id = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mx, off);
+        const int oi = __shfl_xor_sync(0xffffffffu, id, off);
+        if (ov > mx || (ov == mx && oi < id)) { mx = ov; id = oi; }
+    }
+    __shared__ float s_mx[8], s_sum[8];
+    __shared__ int32_t s_id[8];
+    if (lane == 0) { s_mx[warp] = mx; s_id[warp] = id; }
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < 8) ? s_mx[lane] : -1e38f;
+        int bi = (lane < 8) ? s_id[lane] : 0;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bm, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bm || (ov == bm && oi < bi)) { bm = ov; bi = oi; }
+        }
+        if (lane == 0) { s_mx[0] = bm; s_id[0] = bi; }
+    }
+    __syncthreads();
+    const float gmax = s_mx[0];
+    float sum = 0.0f;
+    for (int i = tid; i < n_vocab; i += blockDim.x) sum += expf(logits[i] - gmax);
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    if (lane == 0) s_sum[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float vs = (lane < 8) ? s_sum[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) vs += __shfl_xor_sync(0xffffffffu, vs, off);
+        if (lane == 0) {
+            *out_id = s_id[0];
+            *out_prob = 1.0f / fmaxf(vs, 1.0f);
+        }
+    }
+}
+
+}  // namespace
+
+void mtp_concat_norm_f32(const float* emb, const float* hid, const float* enorm_w, const float* hnorm_w, float* cat_out,
+                         int rows, int dim, float eps, void* stream) {
+    if (rows <= 0) return;
+    mtp_concat_norm_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(emb, hid, enorm_w, hnorm_w, cat_out, dim, eps);
+    check("mtp_concat_norm_f32");
+}
+
+void argmax_prob_f32(const float* logits, int n_vocab, int32_t* out_id, float* out_prob, void* stream) {
+    argmax_prob_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, out_id, out_prob);
+    check("argmax_prob_f32");
+}
+
 }  // namespace basalt::models::bailingmoe3

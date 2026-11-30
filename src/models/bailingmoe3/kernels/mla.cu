@@ -545,8 +545,10 @@ void mla_split_rope_cache_f32(const float* q_all, const float* kv_all, const flo
                               float* q_nope, float* q_pe, void* kv_cache, int64_t cap, bool fp8, void* stream) {
     if (rows <= 0) return;
     if ((int64_t) pos0 + rows > cap) throw std::runtime_error("bailingmoe3: MLA cache overflow");
-    mla_q_split_rope_kernel<<<dim3((unsigned) rows, (unsigned) n_heads), 256, 0, (cudaStream_t) stream>>>(
-        q_all, pos0, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
+    if (q_all && q_nope && q_pe) {
+        mla_q_split_rope_kernel<<<dim3((unsigned) rows, (unsigned) n_heads), 256, 0, (cudaStream_t) stream>>>(
+            q_all, pos0, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
+    }
     if (fp8) {
         mla_kv_norm_rope_cache_kernel<true><<<rows, 256, 0, (cudaStream_t) stream>>>(
             kv_all, kv_norm_w, pos0, kv_lora, qk_rope, rope_theta, eps, kv_cache);

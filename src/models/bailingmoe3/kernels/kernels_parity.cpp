@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 namespace {
@@ -733,6 +734,128 @@ int main() {
         }
         std::printf("  group_router_route_prior: PASS\n");
         cudaFree(d_logits); cudaFree(d_tab); cudaFree(d_ids); cudaFree(d_w);
+    }
+
+    // KDA non-mutating verify + replay commit parity (n_keep = 1, 2, 4)
+    {
+        const int nh = 4, hd = 128, di = nh * hd, k_conv = 4, rows = 4;
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        auto rand_vec = [&](size_t n) {
+            std::vector<float> v(n);
+            for (float& x : v) x = dist(rng);
+            return v;
+        };
+        const auto h0_q = rand_vec((size_t) (k_conv - 1) * di);
+        const auto h0_k = rand_vec((size_t) (k_conv - 1) * di);
+        const auto h0_v = rand_vec((size_t) (k_conv - 1) * di);
+        const auto s0 = rand_vec((size_t) nh * hd * hd);
+        const auto q_raw = rand_vec((size_t) rows * di);
+        const auto k_raw = rand_vec((size_t) rows * di);
+        const auto v_raw = rand_vec((size_t) rows * di);
+        const auto w_q = rand_vec((size_t) di * k_conv);
+        const auto w_k = rand_vec((size_t) di * k_conv);
+        const auto w_v = rand_vec((size_t) di * k_conv);
+        const auto f_raw = rand_vec((size_t) rows * di);
+        const auto dt_b = rand_vec((size_t) di);
+        std::vector<float> ssm_a(nh, -1.0f);
+        const auto beta_raw = rand_vec((size_t) rows * nh);
+
+        float *cq = nullptr, *ck = nullptr, *cv = nullptr, *st = nullptr;
+        float *dq_raw = nullptr, *dk_raw = nullptr, *dv_raw = nullptr;
+        float *dwq = nullptr, *dwk = nullptr, *dwv = nullptr;
+        float *dq2 = nullptr, *dk2 = nullptr, *dv2 = nullptr;
+        float *df_raw = nullptr, *ddt = nullptr, *da = nullptr, *db_raw = nullptr, *dg = nullptr, *db = nullptr, *dout = nullptr;
+        float *cq_ref = nullptr, *ck_ref = nullptr, *cv_ref = nullptr, *st_ref = nullptr;
+        auto alloc_copy = [&](float*& p, const std::vector<float>& src) {
+            cudaMalloc(&p, src.size() * 4);
+            cudaMemcpy(p, src.data(), src.size() * 4, cudaMemcpyHostToDevice);
+        };
+        alloc_copy(dq_raw, q_raw); alloc_copy(dk_raw, k_raw); alloc_copy(dv_raw, v_raw);
+        alloc_copy(dwq, w_q); alloc_copy(dwk, w_k); alloc_copy(dwv, w_v);
+        alloc_copy(df_raw, f_raw); alloc_copy(ddt, dt_b); alloc_copy(da, ssm_a); alloc_copy(db_raw, beta_raw);
+        cudaMalloc(&dq2, rows * di * 4); cudaMalloc(&dk2, rows * di * 4); cudaMalloc(&dv2, rows * di * 4);
+        cudaMalloc(&dg, rows * di * 4); cudaMalloc(&db, rows * nh * 4); cudaMalloc(&dout, rows * di * 4);
+        cudaMalloc(&cq, (k_conv - 1) * di * 4); cudaMalloc(&ck, (k_conv - 1) * di * 4); cudaMalloc(&cv, (k_conv - 1) * di * 4);
+        cudaMalloc(&st, nh * hd * hd * 4);
+        cudaMalloc(&cq_ref, (k_conv - 1) * di * 4); cudaMalloc(&ck_ref, (k_conv - 1) * di * 4); cudaMalloc(&cv_ref, (k_conv - 1) * di * 4);
+        cudaMalloc(&st_ref, nh * hd * hd * 4);
+
+        for (int n_keep : {1, 2, 4}) {
+            cudaMemcpy(cq, h0_q.data(), h0_q.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ck, h0_k.data(), h0_k.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(cv, h0_v.data(), h0_v.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(st, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(cq_ref, h0_q.data(), h0_q.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ck_ref, h0_k.data(), h0_k.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(cv_ref, h0_v.data(), h0_v.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(st_ref, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice);
+
+            // Non-mutating verify on `rows = 4`, then commit `n_keep`
+            kda_conv1d_silu_w_f32(cq, dq_raw, dwq, dq2, rows, di, k_conv, nullptr, /*commit=*/false);
+            kda_conv1d_silu_w_f32(ck, dk_raw, dwk, dk2, rows, di, k_conv, nullptr, /*commit=*/false);
+            kda_conv1d_silu_w_f32(cv, dv_raw, dwv, dv2, rows, di, k_conv, nullptr, /*commit=*/false);
+            kda_gate_f32(df_raw, ddt, da, db_raw, dg, db, rows, nh, hd, -5.0f, nullptr);
+            kda_recurrent_f32(dq2, dk2, dv2, dg, db, st, dout, rows, nh, hd, 1e-6f, nullptr, /*commit=*/false);
+            kda_commit_window_f32(cq, ck, cv, dq_raw, dk_raw, dv_raw, dk2, dv2, dg, db, st, n_keep, nh, hd, k_conv, 1e-6f, nullptr);
+
+            // Reference: mutating run on `n_keep`
+            kda_conv1d_silu_w_f32(cq_ref, dq_raw, dwq, dq2, n_keep, di, k_conv, nullptr, /*commit=*/true);
+            kda_conv1d_silu_w_f32(ck_ref, dk_raw, dwk, dk2, n_keep, di, k_conv, nullptr, /*commit=*/true);
+            kda_conv1d_silu_w_f32(cv_ref, dv_raw, dwv, dv2, n_keep, di, k_conv, nullptr, /*commit=*/true);
+            kda_gate_f32(df_raw, ddt, da, db_raw, dg, db, n_keep, nh, hd, -5.0f, nullptr);
+            kda_recurrent_f32(dq2, dk2, dv2, dg, db, st_ref, dout, n_keep, nh, hd, 1e-6f, nullptr, /*commit=*/true);
+
+            auto check_eq = [&](float* a, float* b, size_t n, const char* tag) {
+                std::vector<float> ha(n), hb(n);
+                cudaMemcpy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost);
+                float mx = 0.0f;
+                for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(ha[i] - hb[i]));
+                if (mx > 1e-6f || std::isnan(mx)) {
+                    std::fprintf(stderr, "FAIL kda_verify_and_commit(n_keep=%d, %s): max_err=%g\n", n_keep, tag, mx);
+                    return false;
+                }
+                return true;
+            };
+            if (!check_eq(cq, cq_ref, h0_q.size(), "conv_q") ||
+                !check_eq(ck, ck_ref, h0_k.size(), "conv_k") ||
+                !check_eq(cv, cv_ref, h0_v.size(), "conv_v") ||
+                !check_eq(st, st_ref, s0.size(), "state"))
+                return 1;
+        }
+        std::printf("  kda_verify_and_commit(n_keep=1,2,4): PASS\n");
+        cudaFree(cq); cudaFree(ck); cudaFree(cv); cudaFree(st);
+        cudaFree(cq_ref); cudaFree(ck_ref); cudaFree(cv_ref); cudaFree(st_ref);
+        cudaFree(dq_raw); cudaFree(dk_raw); cudaFree(dv_raw);
+        cudaFree(dwq); cudaFree(dwk); cudaFree(dwv);
+        cudaFree(dq2); cudaFree(dk2); cudaFree(dv2);
+        cudaFree(df_raw); cudaFree(ddt); cudaFree(da); cudaFree(db_raw); cudaFree(dg); cudaFree(db); cudaFree(dout);
+    }
+
+    // MTP argmax_prob_f32 parity
+    {
+        const int nv = 1024;
+        std::vector<float> lg(nv, -4.0f);
+        lg[333] = 2.0f;
+        lg[777] = 5.0f;
+        float *d_lg = nullptr, *d_pr = nullptr;
+        int32_t* d_id = nullptr;
+        cudaMalloc(&d_lg, nv * 4); cudaMalloc(&d_pr, 4); cudaMalloc(&d_id, 4);
+        cudaMemcpy(d_lg, lg.data(), nv * 4, cudaMemcpyHostToDevice);
+        argmax_prob_f32(d_lg, nv, d_id, d_pr, nullptr);
+        int32_t id = -1; float pr = 0.0f;
+        cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&pr, d_pr, 4, cudaMemcpyDeviceToHost);
+        double sum = 0.0;
+        for (float x : lg) sum += std::exp((double) x - 5.0);
+        const float exp_pr = (float) (1.0 / sum);
+        if (id != 777 || std::fabs(pr - exp_pr) > 1e-5f) {
+            std::fprintf(stderr, "FAIL argmax_prob_f32: id=%d prob=%g expected=%g\n", id, pr, exp_pr);
+            return 1;
+        }
+        std::printf("  argmax_prob_f32: PASS\n");
+        cudaFree(d_lg); cudaFree(d_pr); cudaFree(d_id);
     }
 
     std::printf("bailingmoe3_kernels_parity: PASS\n");

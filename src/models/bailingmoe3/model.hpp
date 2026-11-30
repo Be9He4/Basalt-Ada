@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/bailingmoe3/pack.hpp"
@@ -62,6 +63,12 @@ public:
     int device() const { return device_; }
     bool cache_fp8() const { return fp8_; }
     const ZhaMlaConfig& zha_config() const { return zha_cfg_; }
+    int spec() const { return spec_; }
+    bool has_mtp() const { return mtp_enabled_; }
+    const DevTensor* mtp_tensor(const char* suffix) const;
+    const uint8_t* mtp_experts_ram() const { return mtp_experts_ram_.empty() ? nullptr : mtp_experts_ram_.data(); }
+    const kernels::NativeExpertLayout& mtp_gpu_lay() const { return mtp_gpu_lay_; }
+    int draft_experts() const { return std::clamp(flags_.draft_experts, 0, 64); }
 
 private:
     Pack pack_;
@@ -78,6 +85,11 @@ private:
     int device_ = 0, fd_ = -1;
     bool fp8_ = true;
     int64_t ctx_ = kDefaultContext;
+    int spec_ = 1;
+    bool mtp_enabled_ = false;
+    std::map<std::string, DevTensor> mtp_dev_;
+    std::vector<uint8_t> mtp_experts_ram_;
+    kernels::NativeExpertLayout mtp_gpu_lay_{};
 };
 
 std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, std::string& err);
