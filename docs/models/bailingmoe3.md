@@ -174,4 +174,20 @@ Phase 6 moves `~277.5 MiB` of prefill-only VRAM (`PrefillMoe` device buffers + `
 
 - **Watchdog Telemetry (MLA-ZHA):** `min_avail_ram=3.39 GiB`, `min_avail_commit=13.22 GiB`, `peak_vram=11614 MiB`, `peak_gpu_temp=54.7°C`, `peak_power=133.9 W`.
 
+### Phase 7 — Lossy Routing (`--route-prior` / `--route-tail-skip` with `ResidentTabs`)
+
+Wired `ExpertTier::publish_held()` + `held_tabs()` into `group_router_select_f32()` and `kernels::route_tail_skip()` for decode windows (`rows <= 8`), replacing the unwired `nullptr` placeholder.
+
+**4k–32k Multi-Turn (`BASALT_BM3_ZHA` + `--route-prior 0.08 --decode-tokens 128 --kv fp8`):**
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 10968.3 | 373.4 | 128 | 3887.9 | 32.9 | **97.4%** |
+| 8192 | 4223 | 3969 | 12515.9 | 317.1 | 128 | 3484.0 | **36.7** | **98.6%** |
+| 16384 | 8319 | 8065 | 24491.0 | 329.3 | 128 | 3839.4 | 33.3 | **95.9%** |
+| 32768 | 16511 | 16257 | 51294.2 | 316.9 | 128 | 3955.4 | 32.4 | **97.4%** |
+
+- **Watchdog Telemetry:** `min_avail_ram=4.06 GiB`, `min_avail_commit=13.60 GiB`, `peak_vram=11616 MiB`, `peak_gpu_temp=51.8°C`, `peak_power=105.7 W`.
+
+
 

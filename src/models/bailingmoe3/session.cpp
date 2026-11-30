@@ -884,7 +884,10 @@ private:
                 "embed h2d", err))
             return false;
         if (rows <= kMaxDecodeWindow) {
-            if (auto* tier = m_.shared_tier().tier.get()) tier->begin_token(rows);
+            if (auto* tier = m_.shared_tier().tier.get()) {
+                tier->begin_token(rows);
+                if (tier->route_lossy()) tier->publish_held(stream_);
+            }
         }
 
         for (int l = 0; l < g_.n_layers; ++l) {
@@ -1065,9 +1068,20 @@ private:
 
         auto& st = m_.shared_tier();
         auto* tier = st.tier.get();
-        group_router_select_f32(d_router_logits_, exp_bias ? (const float*) exp_bias->ptr : nullptr, nullptr,
+        const bool lossy = (rows <= kMaxDecodeWindow) && tier && tier->route_lossy();
+        kernels::ResidentTabs held{};
+        float prior = 0.0f;
+        if (lossy) {
+            held = tier->held_tabs(moe_l);
+            prior = tier->route_prior();
+        }
+        group_router_select_f32(d_router_logits_, exp_bias ? (const float*) exp_bias->ptr : nullptr, held,
                                 rows, g_.n_expert, K, g_.n_group, g_.topk_group, g_.routed_scale,
-                                d_ids_, d_weights_, 0, 0.0f, stream_);
+                                d_ids_, d_weights_, prior, stream_);
+        if (lossy && tier->route_tail_skip() > 0) {
+            kernels::route_tail_skip(d_ids_, d_weights_, held, rows * K, K,
+                                     tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_);
+        }
 
         // Shared expert
         const float sh_clamp = (l < (int) g_.swiglu_clamp_shexp.size()) ? g_.swiglu_clamp_shexp[(size_t) l] : 0.0f;
@@ -1103,7 +1117,6 @@ private:
                 err = "bailingmoe3: ExpertTier not initialized";
                 return false;
             }
-            if (tier->route_lossy()) tier->publish_held(stream_);
 
             // Deduplicate active expert IDs across this micro-window
             int32_t uniq_ids[core::ExpertTier::kMaxK];
@@ -1112,6 +1125,7 @@ private:
             for (int t = 0; t < w; ++t) {
                 for (int k = 0; k < K; ++k) {
                     const int32_t eid = h_ids_[(size_t) (r0 + t) * K + k];
+                    if (eid < 0) continue;
                     int idx = -1;
                     for (int u = 0; u < n_uniq; ++u) {
                         if (uniq_ids[u] == eid) { idx = u; break; }

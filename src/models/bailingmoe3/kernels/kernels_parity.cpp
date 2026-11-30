@@ -680,6 +680,61 @@ int main() {
         cudaFree(d_sel_count); cudaFree(d_ref_sc); cudaFree(d_zha_sc);
     }
 
+    // Group router + ResidentTabs route-prior parity
+    {
+        const int ne = 64, top_k = 4, n_grp = 4, topk_grp = 2;
+        const float scale = 2.0f;
+        std::vector<float> logits(ne, 0.0f);
+        logits[1] = 0.0f;   // sig = 0.50
+        logits[2] = 0.2f;   // sig ~ 0.5498
+        logits[3] = 0.4f;   // sig ~ 0.5987
+        logits[4] = 0.6f;   // sig ~ 0.6457
+        logits[5] = 0.1f;   // sig ~ 0.5250 -> boosted by +0.08 -> 0.6050 > 0.5987
+        std::vector<int32_t> tab(ne, -1);
+        tab[5] = 0;
+
+        float* d_logits = nullptr;
+        int32_t *d_tab = nullptr, *d_ids = nullptr;
+        float* d_w = nullptr;
+        cudaMalloc(&d_logits, ne * sizeof(float));
+        cudaMalloc(&d_tab, ne * sizeof(int32_t));
+        cudaMalloc(&d_ids, top_k * sizeof(int32_t));
+        cudaMalloc(&d_w, top_k * sizeof(float));
+        cudaMemcpy(d_logits, logits.data(), ne * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tab, tab.data(), ne * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        basalt::kernels::ResidentTabs held{};
+        held.add(d_tab);
+
+        std::vector<int32_t> ids(top_k);
+        std::vector<float> w(top_k);
+        group_router_select_f32(d_logits, nullptr, held, 1, ne, top_k, n_grp, topk_grp, scale, d_ids, d_w, 0.0f, nullptr);
+        cudaMemcpy(ids.data(), d_ids, top_k * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (ids[0] != 4 || ids[1] != 3 || ids[2] != 2 || ids[3] != 5) {
+            std::fprintf(stderr, "FAIL group_router_route_prior(0): got %d,%d,%d,%d\n", ids[0], ids[1], ids[2], ids[3]);
+            return 1;
+        }
+
+        group_router_select_f32(d_logits, nullptr, held, 1, ne, top_k, n_grp, topk_grp, scale, d_ids, d_w, 0.08f, nullptr);
+        cudaMemcpy(ids.data(), d_ids, top_k * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(w.data(), d_w, top_k * sizeof(float), cudaMemcpyDeviceToHost);
+        if (ids[0] != 4 || ids[1] != 5 || ids[2] != 3 || ids[3] != 2) {
+            std::fprintf(stderr, "FAIL group_router_route_prior(0.08): got %d,%d,%d,%d\n", ids[0], ids[1], ids[2], ids[3]);
+            return 1;
+        }
+        const float sig5 = 1.0f / (1.0f + std::exp(-0.1f));
+        const float sig2 = 1.0f / (1.0f + std::exp(-0.2f));
+        const float sig3 = 1.0f / (1.0f + std::exp(-0.4f));
+        const float sig4 = 1.0f / (1.0f + std::exp(-0.6f));
+        const float exp_w1 = scale * sig5 / (sig4 + sig5 + sig3 + sig2);
+        if (std::fabs(w[1] - exp_w1) > 1e-5f) {
+            std::fprintf(stderr, "FAIL group_router_route_prior weight: got %g expected %g\n", w[1], exp_w1);
+            return 1;
+        }
+        std::printf("  group_router_route_prior: PASS\n");
+        cudaFree(d_logits); cudaFree(d_tab); cudaFree(d_ids); cudaFree(d_w);
+    }
+
     std::printf("bailingmoe3_kernels_parity: PASS\n");
     return 0;
 }

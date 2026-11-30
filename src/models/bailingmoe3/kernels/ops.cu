@@ -105,9 +105,9 @@ __global__ void __launch_bounds__(256) mla_gate_mul_kernel(float* __restrict__ a
 // One block per token row (max 1024 experts). Exact group-limited sigmoid routing.
 __global__ void __launch_bounds__(512)
 group_router_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                    const unsigned long long* __restrict__ blobs, int n_expert, int top_k, int n_group,
+                    kernels::ResidentTabs held, int n_expert, int top_k, int n_group,
                     int topk_group, float scale, int32_t* __restrict__ ids, float* __restrict__ weights,
-                    int tail_skip, float prior_lambda) {
+                    float prior_lambda) {
     __shared__ float s_score[1024];
     __shared__ float s_route[1024];
     __shared__ float s_grp[64];
@@ -121,7 +121,7 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
         const float sc_raw = 1.0f / (1.0f + expf(-lv));
         const float sc = isnan(sc_raw) ? 0.0f : sc_raw;
         const float b = bias ? bias[e] : 0.0f;
-        const float pr = (blobs && prior_lambda != 0.0f && blobs[e] != 0ull) ? prior_lambda : 0.0f;
+        const float pr = (prior_lambda != 0.0f && held.held(e)) ? prior_lambda : 0.0f;
         const float sr = sc + b + pr;
         s_score[e] = sc;
         s_route[e] = isnan(sr) ? -1e30f : sr;
@@ -152,7 +152,6 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
         int32_t* row_ids = ids + (size_t) r * top_k;
         float* row_w = weights + (size_t) r * top_k;
         float sum = 0.0f;
-        float best0 = -1e35f;
         for (int k = 0; k < top_k; ++k) {
             int best_e = -1;
             float best_v = -1e35f;
@@ -171,9 +170,6 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
             if (best_e < 0) best_e = k;
             row_ids[k] = best_e;
             row_w[k] = s_score[best_e];
-            if (k == 0) best0 = s_score[best_e];
-            if (tail_skip > 0 && k >= top_k - tail_skip && blobs && blobs[best_e] == 0ull && s_score[best_e] < 0.5f * best0)
-                row_w[k] = 0.0f;
             sum += row_w[k];
         }
         const float inv = scale / (sum + 1e-20f);
@@ -267,15 +263,14 @@ void mla_gate_mul_f32(float* attn_out, const float* gate_logits, int rows, int n
     check("mla_gate_mul_f32");
 }
 
-void group_router_select_f32(const float* logits, const float* bias, const unsigned long long* blobs, int rows,
+void group_router_select_f32(const float* logits, const float* bias, const kernels::ResidentTabs& held, int rows,
                              int n_expert, int top_k, int n_group, int topk_group, float scale, int32_t* ids,
-                             float* weights, int tail_skip, float prior_lambda, void* stream) {
+                             float* weights, float prior_lambda, void* stream) {
     if (rows <= 0) return;
     if (n_expert > 1024 || n_group > 64 || n_expert % n_group != 0)
         throw std::runtime_error("bailingmoe3: router geometry out of range");
-    group_router_kernel<<<rows, 512, 0, (cudaStream_t) stream>>>(logits, bias, blobs, n_expert, top_k, n_group,
-                                                                 topk_group, scale, ids, weights, tail_skip,
-                                                                 prior_lambda);
+    group_router_kernel<<<rows, 512, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, top_k, n_group,
+                                                                 topk_group, scale, ids, weights, prior_lambda);
     check("group_router_select_f32");
 }
 

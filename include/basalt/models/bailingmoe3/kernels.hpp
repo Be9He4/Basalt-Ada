@@ -2,6 +2,8 @@
 // Gated MLA full attention, group-limited sigmoid router, clamped SwiGLU, and elementwise helpers.
 #pragma once
 
+#include "basalt/kernels/route_lossy.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -17,9 +19,9 @@ void mla_gate_mul_f32(float* attn_out, const float* gate_logits, int rows, int n
 
 // ---- MoE routing & combine ---------------------------------------------------------------------------------------------
 
-void group_router_select_f32(const float* logits, const float* bias, const unsigned long long* blobs, int rows,
+void group_router_select_f32(const float* logits, const float* bias, const kernels::ResidentTabs& held, int rows,
                              int n_expert, int top_k, int n_group, int topk_group, float scale, int32_t* ids,
-                             float* weights, int tail_skip, float prior_lambda, void* stream);
+                             float* weights, float prior_lambda, void* stream);
 
 void moe_combine_f32(const float* routed_rows, const float* weights, const float* shared, const float* residual,
                      float* out, int rows, int top_k, int n_embd, void* stream);
