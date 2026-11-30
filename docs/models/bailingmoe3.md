@@ -1,0 +1,63 @@
+# Ling-3.2-Air (`bailingmoe3`)
+
+`bailingmoe3` implements inclusionAI's Ling-3.2-Air (124B total / 5.1B active parameters) in Basalt-Ada.
+
+## Architecture Summary
+
+- **Trunk:** 42 layers (`blk.0`..`blk.41`; `blk.42` is the MTP layer, separated into `mtp/*` sections by `tools/convert/convert.py`).
+- **Attention:** 35 Kimi Delta Attention (KDA) linear layers (`head_count_kv == 0`) + 7 Gated Multi-Head Latent Attention (MLA) layers (`5, 11, 17, 23, 29, 35, 41`, `head_count_kv == 1`).
+- **Feed-Forward / MoE:** 2 leading dense SwiGLU layers (`0, 1`, `n_ff = 6144`) + 40 MoE layers (`2..41`, `512` routed experts, `top_k = 8`, `n_group = 8`, `topk_group = 4`, `n_ff_exp = 768`, 1 shared expert `n_ff_shexp = 768`).
+- **Mixed Expert Quantizations:** Per-layer gate/up/down quantizations (e.g. `IQ1_M` gate with `IQ2_XS` up/down, or `IQ2_S` with `IQ3_XXS`) are preserved in `experts.layout` and handled natively by `ExpertTier` and `native_expert_grouped`.
+- **KV / State:** `--kv fp8` (default, FP8 MLA latent+rope cache) or `--kv fp16`. KDA layers keep fixed-size per-head recurrent state (`32 × 128 × 128` F32) and causal `conv1d` history (`~75 MiB` total across 35 layers) and support multi-turn checkpointing (`running_bytes` / `running_state`).
+
+## Converting & Running
+
+```powershell
+# Convert a GGUF (e.g., bartowski/Ling-3.2-air-GGUF) to a .basalt pack
+python tools/convert/convert.py --gguf models/gguf/Ling-3.2-air-IQ1_M.gguf --out models/Ling-3.2-air-IQ1_M.basalt
+
+# Serve with OpenAI/Anthropic-compatible API
+.\bin\basalt.exe serve models\Ling-3.2-air-IQ1_M.basalt --max-context 32768 --kv fp8
+```
+
+## Reusable Multi-Turn Benchmark (`tools/bench_multiturn.py`)
+
+[tools/bench_multiturn.py](../../tools/bench_multiturn.py) benchmarks sequential multi-turn `GEN` requests inside a single persistent `basalt --serve` process, appending each turn's reply tokens and fresh prose tokens so Turn 2+ exercise exact live prefix reuse and KDA state checkpointing.
+
+A background watchdog samples host RAM (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux), commit/swap headroom, and `nvidia-smi` (VRAM, GPU temperature, power) every 2 seconds and terminates the engine immediately if thresholds are breached.
+
+```powershell
+python tools/bench_multiturn.py `
+  --model d:\Basalt-Ada\models\Ling-3.2-air-IQ1_M.basalt `
+  --depths 4096,8192,16384,32768 `
+  --decode-tokens 128 `
+  --kv fp8 `
+  --min-ram-gib 2.0 `
+  --min-commit-gib 2.0 `
+  --max-gpu-temp 85.0
+```
+
+Useful flags:
+- `--depths`: comma-separated target context lengths (`4k,8k,16k,32k` or integer token counts).
+- `--decode-tokens`: tokens generated per turn (default `128`).
+- `--max-context`: override engine `--max-context` (defaults to `max(depths) + len(depths) * decode_tokens + 2048`).
+- `--extra-arg`: forward additional flags to `basalt --serve` (repeatable, e.g. `--extra-arg=--vram-reserve-mib --extra-arg=700`).
+- `--json-out`: write structured per-turn timings and health metrics to JSON.
+
+## Baseline Multi-Turn Results (`Ling-3.2-air-IQ1_M.basalt`)
+
+- **Commit:** `5b3f76de`
+- **Hardware:** NVIDIA RTX 4070 SUPER (12 GiB VRAM, `sm_89`), AMD Ryzen 9 7900X (11 CPU pool workers), 32 GiB DDR5-6000
+- **Model Split:** Dense GPU `2.35 GiB`, VRAM expert tier `7.22 GiB` (140 / 512 experts per layer, 27%), pinned RAM expert tier `12.49 GiB` (241 / 512 experts per layer), SSD `131 / 512` (1.3% of final lookups), `--kv fp8`, `--max-context 36864`
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 35785.6 | 114.5 | 128 | 7954.5 | 16.1 | 79.4% |
+| 8192 | 4223 | 3969 | 33011.7 | 120.2 | 128 | 11129.7 | 11.5 | 76.1% |
+| 16384 | 8319 | 8065 | 87344.6 | 92.3 | 128 | 17963.1 | 7.1 | 74.7% |
+| 32768 | 16511 | 16257 | 278163.0 | 58.4 | 128 | 32524.5 | 3.9 | 77.3% |
+
+### System Health & Bottleneck Notes
+
+- **Watchdog Telemetry:** `min_avail_ram=3.14 GiB`, `min_avail_commit=15.38 GiB`, `peak_vram=11904 MiB`, `peak_gpu_temp=68.4°C`, `peak_power=196.4 W`.
+- **Context Scaling:** Decode latency scales linearly at `~6.7 ms/tok` per 1k context (`62.1 ms` at 4k → `86.9 ms` at 8k → `140.3 ms` at 16k → `254.1 ms` at 32k) because `mla_attend_kernel` in [src/models/bailingmoe3/kernels/mla.cu](../../src/models/bailingmoe3/kernels/mla.cu) currently launches 1 block per `(row, head)` (32 blocks total) and loops serially over the KV cache without FlashDecoding split-K.
