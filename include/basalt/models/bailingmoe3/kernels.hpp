@@ -52,7 +52,9 @@ void mla_attend_f32(const float* q_full, const void* kv_cache, int pos0, int row
 void mla_transpose_out_f32(const float* src_head_major, float* dst_row_major, int rows, int n_heads, int v_dim,
                            void* stream);
 
-size_t mla_attend_scratch_bytes(int rows, int n_heads, int kv_lora);
+size_t mla_attend_scratch_bytes(int max_rows, int n_heads, int kv_lora);
+void mla_attend_init_scratch(void* scratch, int max_rows, int n_heads, void* stream);
+void mla_head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream);
 
 // ---- Type conversions --------------------------------------------------------------------------------------------------
 

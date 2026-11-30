@@ -60,4 +60,22 @@ Useful flags:
 ### System Health & Bottleneck Notes
 
 - **Watchdog Telemetry:** `min_avail_ram=3.14 GiB`, `min_avail_commit=15.38 GiB`, `peak_vram=11904 MiB`, `peak_gpu_temp=68.4°C`, `peak_power=196.4 W`.
-- **Context Scaling:** Decode latency scales linearly at `~6.7 ms/tok` per 1k context (`62.1 ms` at 4k → `86.9 ms` at 8k → `140.3 ms` at 16k → `254.1 ms` at 32k) because `mla_attend_kernel` in [src/models/bailingmoe3/kernels/mla.cu](../../src/models/bailingmoe3/kernels/mla.cu) currently launches 1 block per `(row, head)` (32 blocks total) and loops serially over the KV cache without FlashDecoding split-K.
+- **Context Scaling:** Decode latency scaled linearly at `~6.7 ms/tok` per 1k context (`62.1 ms` at 4k → `86.9 ms` at 8k → `140.3 ms` at 16k → `254.1 ms` at 32k) because the initial `mla_attend_kernel` launched 1 block per `(row, head)` (32 blocks total) and looped serially over the KV cache without FlashDecoding split-K.
+
+## Phase 1 Results: Lossless Absorbed MLA Fast Paths (`Ling-3.2-air-IQ1_M.basalt`)
+
+Phase 1 adds:
+- Single-launch self-merging split-K MLA decode (`mla_attend_split_kernel` on `mqa_chunk.cuh`, `kMaxTotalSplits = 64`, 8 heads/block).
+- `sm_89` FP16 Tensor-Core MLA prefill (`mla_attend_mma_kernel`, `mma.m16n8k16`).
+- Batched per-head `wk_b`/`wv_b` projections (`heads_mm`, `prefill::mmq` for `wv_b` when `rows > 8`, `cublasGemmStridedBatchedEx` otherwise).
+- Hoisted `native_quantize_q8_1` across shared-input decode projections (`linear_mm_q8`) and `reading=true` SSD-expert completion in `run_moe_layer`.
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 27293.1 | 150.1 | 128 | 3970.7 | 32.2 | 75.3% |
+| 8192 | 4223 | 3969 | 18210.6 | 217.9 | 128 | 3984.9 | 32.1 | 70.8% |
+| 16384 | 8319 | 8065 | 38983.1 | 206.9 | 128 | 4296.9 | 29.8 | 72.5% |
+| 32768 | 16511 | 16257 | 92577.3 | 175.6 | 128 | 4474.4 | 28.6 | 70.6% |
+
+- **Watchdog Telemetry:** `min_avail_ram=2.08 GiB`, `min_avail_commit=13.36 GiB`, `peak_vram=11895 MiB`, `peak_gpu_temp=57.2°C`, `peak_power=123.3 W`.
+- **Speedup vs Baseline (`5b3f76de`):** 32k decode jumped **7.33×** (`3.9 → 28.6 tok/s`, only `~0.12 ms/tok` per 1k context) and 32k prefill jumped **3.01×** (`58.4 → 175.6 tok/s`).
