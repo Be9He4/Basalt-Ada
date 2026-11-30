@@ -17,7 +17,7 @@ add_library(model_bailingmoe3 STATIC
 target_include_directories(model_bailingmoe3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_bailingmoe3 PUBLIC
-  model tokenizer engine_session bailingmoe3_kernels tiers kernels kernels_cpu core ${_gpu_runtime_target} ${_gpu_blas_target})
+  model tokenizer engine_session bailingmoe3_kernels expert_tier tiers kernels kernels_cpu core ${_gpu_runtime_target} ${_gpu_blas_target})
 
 if(BUILD_TESTING)
   add_executable(bailingmoe3_meta_test src/models/bailingmoe3/meta_test.cpp src/models/bailingmoe3/pack.cpp)

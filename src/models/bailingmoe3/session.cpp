@@ -5,6 +5,7 @@
 //   - Prefill via chunked FP16 cuBLAS GEMMs + ExpertTier micro-windows
 #include "models/bailingmoe3/session.hpp"
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -187,6 +188,33 @@ public:
 
     int max_window() const override { return kMaxDecodeWindow; }
     int64_t kv_bytes() const override { return kv_bytes_; }
+
+    size_t running_bytes() const override {
+        size_t tot = 0;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_kda(l)) continue;
+            const auto& s = kda_[(size_t) l];
+            tot += 3 * s.conv_bytes + s.state_bytes;
+        }
+        return tot;
+    }
+
+    model::Result running_state(int64_t, bool, core::RunningState& rs) override {
+        rs.stream = stream_;
+        rs.regions.clear();
+        rs.head.clear();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_kda(l)) continue;
+            const auto& s = kda_[(size_t) l];
+            rs.regions.push_back({s.conv_q, s.conv_bytes});
+            rs.regions.push_back({s.conv_k, s.conv_bytes});
+            rs.regions.push_back({s.conv_v, s.conv_bytes});
+            rs.regions.push_back({s.state, s.state_bytes});
+        }
+        return {};
+    }
+
+    model::Result running_restored(int64_t, const uint8_t*) override { return {}; }
 
     model::Result set_logit_bias(const float* bias) override {
         bias_on_ = (bias != nullptr);
@@ -422,6 +450,7 @@ private:
         if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice, stream_),
                 "embed h2d", err))
             return false;
+        if (auto* tier = m_.shared_tier().tier.get()) tier->begin_token(rows);
 
         for (int l = 0; l < g_.n_layers; ++l) {
             const DevTensor* attn_norm = m_.tensor(l, "attn_norm.weight");
@@ -600,7 +629,6 @@ private:
                 err = "bailingmoe3: ExpertTier not initialized";
                 return false;
             }
-            tier->begin_token(w);
             if (tier->route_lossy()) tier->publish_held(stream_);
 
             // Deduplicate active expert IDs across this micro-window

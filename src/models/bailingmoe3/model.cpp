@@ -225,7 +225,7 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
     core::ExpertTierSpec ts = tier_spec();
     auto tier = std::make_shared<core::ExpertTier>(ts);
     core::ExpertTier::Reserve res;
-    res.copies = kCardSpare;
+    res.copies = res.homes = res.beside_homes = kCardSpare;
     if (!tier->open(res, shared_tier_.h_rows, reads, err)) return {model::Status::Error, err};
     shared_tier_.tier = std::move(tier);
 
