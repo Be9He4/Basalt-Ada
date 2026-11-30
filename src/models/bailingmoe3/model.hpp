@@ -6,6 +6,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/bailingmoe3/pack.hpp"
+#include "models/bailingmoe3/zha_mla_state.hpp"
 
 #include <cstdint>
 #include <map>
@@ -60,9 +61,11 @@ public:
     int fd() const { return fd_; }
     int device() const { return device_; }
     bool cache_fp8() const { return fp8_; }
+    const ZhaMlaConfig& zha_config() const { return zha_cfg_; }
 
 private:
     Pack pack_;
+    ZhaMlaConfig zha_cfg_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     mutable SharedTier shared_tier_;

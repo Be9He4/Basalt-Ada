@@ -138,6 +138,7 @@ core::ExpertTierSpec BailingMoe3Model::tier_spec() const {
     s.expert_profile = flags_.expert_profile;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
+    if (zha_cfg_.enabled) s.lend_segment = 64ull << 20;
     return s;
 }
 
@@ -163,6 +164,7 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
     fp8_ = req.kv.empty() || req.kv == "fp8";
     ctx_ = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (g.context_length > 0 && ctx_ > g.context_length) ctx_ = g.context_length;
+    if (!zha_cfg_.load_from_env(g, err)) return {model::Status::Error, err};
 
     desc_.arch = "bailingmoe3";
     desc_.n_layers = g.n_layers;

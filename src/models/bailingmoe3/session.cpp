@@ -5,6 +5,7 @@
 //   - Prefill via prefill::mmq (dense + batched MoE up to 1024 rows) and sm_89 Tensor-Core MLA
 #include "models/bailingmoe3/session.hpp"
 #include "models/bailingmoe3/prefill_moe.hpp"
+#include "models/bailingmoe3/zha_mla_state.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -110,13 +111,27 @@ public:
                 cudaMemsetAsync(s.conv_v, 0, s.conv_bytes, stream_);
                 cudaMemsetAsync(s.state, 0, s.state_bytes, stream_);
                 kv_bytes_ += (int64_t) (3 * s.conv_bytes + s.state_bytes);
-            } else {
+            } else if (!m_.zha_config().enabled) {
                 auto& s = mla_[(size_t) l];
                 s.kv_bytes = (size_t) ctx * (size_t) KV_FULL * (fp8 ? 1 : 2);
                 if (!ck(cudaMalloc(&s.kv_cache, s.kv_bytes), "mla kv_cache", err)) return false;
                 cudaMemsetAsync(s.kv_cache, 0, s.kv_bytes, stream_);
                 kv_bytes_ += (int64_t) s.kv_bytes;
             }
+        }
+        if (m_.zha_config().enabled) {
+            auto demote = [this](uint64_t need, uint64_t& freed) -> bool {
+                freed = 0;
+                if (auto* t = m_.shared_tier().tier.get(); t && t->partial_lend()) {
+                    if (t->lend(need)) {
+                        freed = need;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!zha_.init(m_.zha_config(), g_, ctx, demote, err, 256ull << 20)) return false;
+            kv_bytes_ += (int64_t) zha_.device_bytes();
         }
 
         const size_t x_sz = (size_t) kPrefillChunk * (size_t) H;
@@ -354,6 +369,7 @@ public:
             return {model::Status::Refused, "bailingmoe3: context limit reached"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (zha_.enabled()) zha_.release_prompt_wk(stream_);
 
         if (!forward_rows(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, err))
             return {model::Status::Error, err};
@@ -424,6 +440,7 @@ private:
                 !ck(cudaMemsetAsync(s.state, 0, s.state_bytes, stream_), "reset state", err))
                 return false;
         }
+        if (zha_.enabled()) zha_.reset_state(stream_);
         return true;
     }
 
@@ -701,20 +718,33 @@ private:
                         return false;
                     }
 
-                    mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
-                                             (int) (pos0 + a0), aw, NH, g_.qk_nope_dim, g_.qk_rope_dim,
-                                             g_.kv_lora_rank, g_.rope_theta, g_.rms_eps, d_mla_q_nope_, d_mla_q_pe_,
-                                             s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
+                    const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
+                    if (zha_.enabled()) {
+                        if (!zha_.prepare_kv(l, d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
+                                             pos0 + a0, aw, NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank,
+                                             g_.rope_theta, g_.rms_eps, attn_scale, d_mla_q_nope_, d_mla_q_pe_,
+                                             stream_, err))
+                            return false;
+                    } else {
+                        mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
+                                                 (int) (pos0 + a0), aw, NH, g_.qk_nope_dim, g_.qk_rope_dim,
+                                                 g_.kv_lora_rank, g_.rope_theta, g_.rms_eps, d_mla_q_nope_, d_mla_q_pe_,
+                                                 s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
+                    }
 
                     if (!heads_mm(wk_b, d_mla_q_nope_, d_mla_q_nope_abs_, NH, aw, g_.qk_nope_dim, g_.kv_lora_rank, err))
                         return false;
 
                     mla_assemble_q_f32(d_mla_q_nope_abs_, d_mla_q_pe_, d_mla_q_full_, aw, NH,
                                        g_.kv_lora_rank, g_.qk_rope_dim, stream_);
-                    const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
-                    mla_attend_f32(d_mla_q_full_, s.kv_cache, (int) (pos0 + a0), aw, NH,
-                                   g_.kv_lora_rank, g_.qk_rope_dim, m_.context(), m_.cache_fp8(), attn_scale,
-                                   d_mla_ctx_, d_mla_scratch_, stream_);
+                    if (zha_.enabled()) {
+                        if (!zha_.attend(l, d_mla_q_full_, pos0 + a0, aw, NH, attn_scale, d_mla_ctx_, stream_, err))
+                            return false;
+                    } else {
+                        mla_attend_f32(d_mla_q_full_, s.kv_cache, (int) (pos0 + a0), aw, NH,
+                                       g_.kv_lora_rank, g_.qk_rope_dim, m_.context(), m_.cache_fp8(), attn_scale,
+                                       d_mla_ctx_, d_mla_scratch_, stream_);
+                    }
 
                     if (!heads_mm(wv_b, d_mla_ctx_, d_mla_v_head_, NH, aw, g_.kv_lora_rank, g_.v_head_dim, err))
                         return false;
@@ -1077,6 +1107,7 @@ private:
     prefill::mmq::Context mmq_ctx_;
     std::set<std::pair<int, int>> mmq_loaded_;
     PrefillMoe prefill_moe_;
+    ZhaMlaSession zha_;
 
     int last_window_n_ = 0;
     int history_len_ = 0;

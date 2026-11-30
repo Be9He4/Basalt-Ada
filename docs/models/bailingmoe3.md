@@ -113,3 +113,36 @@ Phase 4 adds:
 
 - **Watchdog Telemetry:** `min_avail_ram=4.03 GiB`, `min_avail_commit=13.64 GiB`, `peak_vram=11577 MiB`, `peak_gpu_temp=59.2°C`, `peak_power=137.4 W`.
 - **Speedup vs Phase 2 / Baseline:** Prefill jumped **+42% to +68%** over Phase 2 (`332–427 → 535–643 tok/s`, **10.4×** baseline at 32k). Decode at matched VRAM hit improved ~8% (`28.7 tok/s` at 58.3% hit vs `26.6 tok/s` at 55.8% hit, **7.4×** baseline at 32k).
+
+### Phase 5 — Opt-in Dynamic MLA-ZHA Leaves (`BASALT_BM3_ZHA`)
+
+For 128k–262k context on 12 GiB VRAM, exact `--kv fp8` across all 7 MLA layers takes `1,008 MiB` VRAM at 262k. Phase 5 adds opt-in **Dynamic MLA-ZHA Leaves**:
+- **Calibration (`tools/calibrate_zha_mla.py`):** extracts `blk.{l}.attn_k_b.weight` for the 7 MLA layers (`5,11,17,23,29,35,41`), computes SVD reference vectors in `c_KV` space, and writes a `.zhar` profile (pre-calibrated: [ling-3.2-air-mla.zhar](file:///d:/Basalt-Ada/data/profiles/ling-3.2-air-mla.zhar)).
+- **Dynamic Host Leaves + VRAM Pool (`zha_mla.cu`, `zha_mla_state.cpp`):** stores compressed FP8 leaves (`576` B/tok/layer) in dynamically growing 64k pinned host steps (`252 MiB` at ≤64k → `504 MiB` at 128k → `1,008 MiB` at 262k), keeps a `1,728`-row VRAM ring + `384`-chunk clock-cache pool + dynamic `1,024`-chunk VRAM summaries (`~192 MiB` VRAM at 262k, saving `~816 MiB` vs exact FP8) with VMM demand-mapped prompt scoring scratch (`0 MiB` during decode).
+- **Opt-in Environment Variables:**
+  - `BASALT_BM3_ZHA=d:\Basalt-Ada\data\profiles\ling-3.2-air-mla.zhar`
+  - Tunables: `BASALT_BM3_ZHA_BUDGET` (default `0.16`), `BASALT_BM3_ZHA_MAX` (`256`), `BASALT_BM3_ZHA_POOL` (`384`), `BASALT_BM3_ZHA_RECENT` (`1024`), `BASALT_BM3_ZHA_STICK` (`1.0`).
+
+**32k Needle-in-a-Haystack Parity:**
+- Prompt: 32,768 tokens with secret passkey `849271` at token ~2,000 (far-chunk region, outside the 1,024-token recent window).
+- Both **Exact FP8** and **MLA-ZHA** produced token-for-token identical output: `' 849271.\n\nThe secret vault code is 849271.<|role_end|>'`.
+
+**4k–32k Multi-Turn (`BASALT_BM3_ZHA`, `--decode-tokens 128 --kv fp8`):**
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 7391.0 | 554.2 | 128 | 5197.2 | 24.6 | 44.0% |
+| 8192 | 4223 | 3969 | 6883.5 | 576.6 | 128 | 4431.2 | 28.9 | 53.5% |
+| 16384 | 8319 | 8065 | 12983.9 | 621.2 | 128 | 4236.7 | 30.2 | 61.1% |
+| 32768 | 16511 | 16257 | 27093.3 | 600.0 | 128 | 4287.7 | 29.9 | 62.3% |
+
+- **Watchdog Telemetry:** `min_avail_ram=4.15 GiB`, `min_avail_commit=14.37 GiB`, `peak_vram=11566 MiB`, `peak_gpu_temp=54.9°C`, `peak_power=138.4 W`.
+
+**32k–128k Long-Context Multi-Turn (`BASALT_BM3_ZHA`, `--max-context 262144 --decode-tokens 64 --kv fp8`, 260k skipped for wall-clock time):**
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % | Free RAM | VRAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32768 | 0 | 32768 | 64379.9 | 509.0 | 64 | 2777.6 | 23.0 | 35.2% | 4.25 GiB | 11470 MiB |
+| 65536 | 32831 | 32705 | 72826.3 | 449.1 | 64 | 2794.0 | 22.9 | 43.9% | 3.99 GiB | 11449 MiB |
+| 131072 | 65599 | 65473 | 171851.2 | 381.0 | 64 | 2778.9 | 23.0 | 63.7% | 3.99 GiB | 11479 MiB |
+

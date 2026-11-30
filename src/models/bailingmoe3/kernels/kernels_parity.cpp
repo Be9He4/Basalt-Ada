@@ -1,6 +1,7 @@
 // src/models/bailingmoe3/kernels/kernels_parity.cpp - GPU parity test for bailingmoe3 KDA/MLA/router kernels.
 #include "basalt/models/bailingmoe3/kernels.hpp"
 #include "basalt/models/bailingmoe3/math_ref.hpp"
+#include "basalt/models/bailingmoe3/zha_mla.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -502,6 +503,181 @@ int main() {
             return 1;
         }
         std::printf("  kda_decode_fused_f32(steps=%d): max_err=%g PASS\n", steps, max_err);
+    }
+
+    // 7. MLA-ZHA parity tests (split_rope, build, exact attend budget=1.0, sparse attend + clock eviction)
+    {
+        const int n_heads = 32, qk_nope = 128, qk_rope = 64, kv_lora = 512, full = 576;
+        const int cap = 2304, zring = 1728, C = 64, R = 4, max_chunks = 64;
+        const int total_tokens = 2048;
+        const float rope_theta = 6000000.0f, eps = 1e-6f, scale = 1.0f / std::sqrt(192.0f);
+
+        // 7a. split_rope_zha vs mla_split_rope_cache_f32
+        {
+            const int rows = 16, pos0 = 100;
+            std::vector<float> h_qa((size_t) rows * n_heads * (qk_nope + qk_rope));
+            std::vector<float> h_kva((size_t) rows * full), h_kvn(kv_lora);
+            for (size_t i = 0; i < h_qa.size(); ++i) h_qa[i] = det_val((int64_t) i + 10);
+            for (size_t i = 0; i < h_kva.size(); ++i) h_kva[i] = det_val((int64_t) i + 500);
+            for (size_t i = 0; i < h_kvn.size(); ++i) h_kvn[i] = 0.9f + 0.1f * det_val((int64_t) i + 900);
+
+            float *d_qa = nullptr, *d_kva = nullptr, *d_kvn = nullptr;
+            float *d_qn0 = nullptr, *d_qp0 = nullptr, *d_qn1 = nullptr, *d_qp1 = nullptr;
+            uint8_t *d_ref_kv = nullptr, *d_leaves = nullptr, *d_ring = nullptr;
+            cudaMalloc(&d_qa, h_qa.size() * 4); cudaMalloc(&d_kva, h_kva.size() * 4); cudaMalloc(&d_kvn, h_kvn.size() * 4);
+            cudaMalloc(&d_qn0, (size_t) n_heads * rows * qk_nope * 4); cudaMalloc(&d_qp0, (size_t) rows * n_heads * qk_rope * 4);
+            cudaMalloc(&d_qn1, (size_t) n_heads * rows * qk_nope * 4); cudaMalloc(&d_qp1, (size_t) rows * n_heads * qk_rope * 4);
+            cudaMalloc(&d_ref_kv, (size_t) cap * full); cudaMallocHost(&d_leaves, (size_t) cap * full); cudaMalloc(&d_ring, (size_t) zring * full);
+            cudaMemcpy(d_qa, h_qa.data(), h_qa.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_kva, h_kva.data(), h_kva.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_kvn, h_kvn.data(), h_kvn.size() * 4, cudaMemcpyHostToDevice);
+
+            mla_split_rope_cache_f32(d_qa, d_kva, d_kvn, pos0, rows, n_heads, qk_nope, qk_rope, kv_lora, rope_theta, eps,
+                                     d_qn0, d_qp0, d_ref_kv, cap, true, nullptr);
+            mla_split_rope_zha_f32(d_qa, d_kva, d_kvn, pos0, rows, n_heads, qk_nope, qk_rope, kv_lora, rope_theta, eps,
+                                   d_qn1, d_qp1, d_leaves, d_ring, zring, nullptr);
+            cudaDeviceSynchronize();
+
+            std::vector<uint8_t> ref_b((size_t) rows * full), ring_b((size_t) rows * full);
+            cudaMemcpy(ref_b.data(), d_ref_kv + (size_t) pos0 * full, ref_b.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(ring_b.data(), d_ring + (size_t) (pos0 % zring) * full, ring_b.size(), cudaMemcpyDeviceToHost);
+            bool ok = true;
+            for (size_t i = 0; i < ref_b.size(); ++i)
+                if (ref_b[i] != d_leaves[(size_t) pos0 * full + i] || ref_b[i] != ring_b[i]) ok = false;
+
+            cudaFree(d_qa); cudaFree(d_kva); cudaFree(d_kvn);
+            cudaFree(d_qn0); cudaFree(d_qp0); cudaFree(d_qn1); cudaFree(d_qp1);
+            cudaFree(d_ref_kv); cudaFreeHost(d_leaves); cudaFree(d_ring);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL zha_mla_split_rope_parity\n");
+                return 1;
+            }
+            std::printf("  zha_mla_split_rope_parity: PASS\n");
+        }
+
+        // 7b. Exact & sparse attend parity against mla_attend_f32 (decode rows=1,4 and prefill rows=32 at pos0=2048)
+        std::vector<uint8_t> h_kv((size_t) cap * full);
+        for (int t = 0; t < total_tokens + 64; ++t) {
+            for (int d = 0; d < full; ++d) {
+                const float v = det_val((int64_t) t * full + d + 7) * 2.0f;
+                const __nv_fp8_storage_t code = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+                h_kv[(size_t) t * full + d] = (uint8_t) code;
+            }
+        }
+        std::vector<float> h_refs((size_t) R * kv_lora);
+        for (size_t i = 0; i < h_refs.size(); ++i) h_refs[i] = det_val((int64_t) i + 1234) * 3.0f;
+
+        uint8_t *d_kv = nullptr, *d_leaves = nullptr, *d_ring = nullptr, *d_sum = nullptr, *d_pool = nullptr;
+        float *d_refs = nullptr, *d_bhat = nullptr;
+        int *d_owner = nullptr, *d_stamp = nullptr, *d_pmap = nullptr, *d_aux = nullptr;
+        float* d_score = nullptr; uint8_t *d_rstar = nullptr, *d_sel = nullptr;
+        int *d_sel_list = nullptr, *d_sel_slot = nullptr, *d_sel_count = nullptr;
+        void *d_ref_sc = nullptr, *d_zha_sc = nullptr;
+
+        cudaMalloc(&d_kv, (size_t) cap * full);
+        cudaMallocHost(&d_leaves, (size_t) cap * full);
+        cudaMalloc(&d_ring, (size_t) zring * full);
+        cudaMalloc(&d_sum, (size_t) max_chunks * R * full);
+        cudaMalloc(&d_bhat, (size_t) max_chunks * R * 4);
+        cudaMalloc(&d_refs, h_refs.size() * 4);
+
+        const int P = 64;
+        cudaMalloc(&d_pool, (size_t) P * C * full);
+        cudaMalloc(&d_owner, (size_t) P * 4);
+        cudaMalloc(&d_stamp, (size_t) P * 4);
+        cudaMalloc(&d_pmap, (size_t) max_chunks * 4);
+        cudaMalloc(&d_aux, (size_t) (P + 2) * 4);
+
+        const size_t hs = (size_t) 32 * n_heads * max_chunks;
+        cudaMalloc(&d_score, hs * 4);
+        cudaMalloc(&d_rstar, hs);
+        cudaMalloc(&d_sel, max_chunks);
+        cudaMalloc(&d_sel_list, (size_t) max_chunks * 4);
+        cudaMalloc(&d_sel_slot, (size_t) max_chunks * 4);
+        cudaMalloc(&d_sel_count, 4);
+
+        cudaMalloc(&d_ref_sc, mla_attend_scratch_bytes(8, n_heads, kv_lora));
+        mla_attend_init_scratch(d_ref_sc, 8, n_heads, nullptr);
+        const size_t zha_sc_bytes = (8 * 32 * 64 * 2 + 8 * 32 * 64 * kv_lora + 8 * 4 + 32) * 4;
+        cudaMalloc(&d_zha_sc, zha_sc_bytes);
+        cudaMemset(d_zha_sc, 0, zha_sc_bytes);
+
+        cudaMemcpy(d_kv, h_kv.data(), (size_t) cap * full, cudaMemcpyHostToDevice);
+        std::memcpy(d_leaves, h_kv.data(), (size_t) cap * full);
+        cudaMemcpy(d_refs, h_refs.data(), h_refs.size() * 4, cudaMemcpyHostToDevice);
+
+        const int built = total_tokens / C;  // 32 chunks
+        zha_mla_build_f32(d_refs, d_leaves, 0, 0, built, C, R, scale, d_sum, d_bhat, nullptr);
+        const int64_t refill = total_tokens - 1280;
+        zha_mla_refill_ring_f32(d_leaves, d_ring, refill, 1280, zring, nullptr);
+
+        ZhaMlaCache cache{d_pool, P, d_owner, d_stamp, d_pmap, d_aux, 0};
+        ZhaMlaWork wk{d_score, d_rstar, d_sel, d_sel_list, d_sel_slot, d_sel_count, d_zha_sc};
+
+        for (int rows : {1, 4, 32}) {
+            const int pos0 = total_tokens - rows;
+            std::vector<float> h_q((size_t) rows * n_heads * full);
+            for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = det_val((int64_t) i + 4321 + rows) * 2.0f;
+            float *d_q = nullptr, *d_o_ref = nullptr, *d_o_zha = nullptr;
+            cudaMalloc(&d_q, h_q.size() * 4);
+            cudaMalloc(&d_o_ref, (size_t) n_heads * rows * kv_lora * 4);
+            cudaMalloc(&d_o_zha, (size_t) n_heads * rows * kv_lora * 4);
+            cudaMemcpy(d_q, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice);
+
+            mla_attend_f32(d_q, d_kv, pos0, rows, n_heads, kv_lora, qk_rope, cap, true, scale, d_o_ref,
+                           (rows <= 8) ? d_ref_sc : nullptr, nullptr);
+
+            // Exact check: budget=1.0, max_sel=63 -> all far chunks selected
+            zha_mla_cache_clear(cache, max_chunks, nullptr);
+            ZhaMlaParams zp_exact;
+            zp_exact.C = C; zp_exact.R = R; zp_exact.recent = 1024; zp_exact.budget = 1.0f; zp_exact.max_sel = 63;
+            zha_mla_attend_f32(zp_exact, d_q, d_leaves, d_ring, zring, d_sum, d_bhat, built, max_chunks,
+                               pos0, rows, n_heads, scale, cache, wk, d_o_zha, nullptr);
+
+            std::vector<float> o_ref((size_t) n_heads * rows * kv_lora), o_zha((size_t) n_heads * rows * kv_lora);
+            cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o_zha.data(), d_o_zha, o_zha.size() * 4, cudaMemcpyDeviceToHost);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < o_ref.size(); ++i) max_err = std::max(max_err, std::fabs(o_ref[i] - o_zha[i]));
+            const float tol = (rows <= 8) ? 1e-3f : 2e-3f;
+            if (max_err > tol || std::isnan(max_err)) {
+                std::fprintf(stderr, "FAIL zha_mla_attend_exact(rows=%d): max_err=%g\n", rows, max_err);
+                return 1;
+            }
+            std::printf("  zha_mla_attend_exact(rows=%d): max_err=%g PASS\n", rows, max_err);
+
+            // Sparse + clock eviction check: budget=0.25, small P=8 (1+4 <= 8)
+            ZhaMlaCache small_cache{d_pool, 8, d_owner, d_stamp, d_pmap, d_aux, 0};
+            zha_mla_cache_clear(small_cache, max_chunks, nullptr);
+            ZhaMlaParams zp_sparse;
+            zp_sparse.C = C; zp_sparse.R = R; zp_sparse.recent = 1024; zp_sparse.budget = 0.25f; zp_sparse.max_sel = 4;
+            zha_mla_attend_f32(zp_sparse, d_q, d_leaves, d_ring, zring, d_sum, d_bhat, built, max_chunks,
+                               pos0, rows, n_heads, scale, small_cache, wk, d_o_zha, nullptr);
+            cudaMemcpy(o_zha.data(), d_o_zha, o_zha.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0.0, n0 = 0.0, n1 = 0.0;
+            for (size_t i = 0; i < o_ref.size(); ++i) {
+                if (std::isnan(o_zha[i]) || std::isinf(o_zha[i])) {
+                    std::fprintf(stderr, "FAIL zha_mla_attend_sparse(rows=%d): NaN/Inf\n", rows);
+                    return 1;
+                }
+                dot += (double) o_ref[i] * o_zha[i];
+                n0 += (double) o_ref[i] * o_ref[i];
+                n1 += (double) o_zha[i] * o_zha[i];
+            }
+            const double cos_sim = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+            if (cos_sim < 0.98) {
+                std::fprintf(stderr, "FAIL zha_mla_attend_sparse(rows=%d): cos_sim=%g\n", rows, cos_sim);
+                return 1;
+            }
+            std::printf("  zha_mla_attend_sparse(rows=%d): cos_sim=%.5f PASS\n", rows, cos_sim);
+
+            cudaFree(d_q); cudaFree(d_o_ref); cudaFree(d_o_zha);
+        }
+
+        cudaFree(d_kv); cudaFreeHost(d_leaves); cudaFree(d_ring); cudaFree(d_sum); cudaFree(d_bhat); cudaFree(d_refs);
+        cudaFree(d_pool); cudaFree(d_owner); cudaFree(d_stamp); cudaFree(d_pmap); cudaFree(d_aux);
+        cudaFree(d_score); cudaFree(d_rstar); cudaFree(d_sel); cudaFree(d_sel_list); cudaFree(d_sel_slot);
+        cudaFree(d_sel_count); cudaFree(d_ref_sc); cudaFree(d_zha_sc);
     }
 
     std::printf("bailingmoe3_kernels_parity: PASS\n");

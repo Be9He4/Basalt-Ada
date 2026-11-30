@@ -4,6 +4,7 @@ add_library(bailingmoe3_kernels STATIC
   src/models/bailingmoe3/kernels/ops.cu
   src/models/bailingmoe3/kernels/kda.cu
   src/models/bailingmoe3/kernels/mla.cu
+  src/models/bailingmoe3/kernels/zha_mla.cu
 )
 target_include_directories(bailingmoe3_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(bailingmoe3_kernels PUBLIC ${_gpu_runtime_target})
@@ -13,6 +14,7 @@ add_library(model_bailingmoe3 STATIC
   src/models/bailingmoe3/pack.cpp
   src/models/bailingmoe3/model.cpp
   src/models/bailingmoe3/prefill_moe.cpp
+  src/models/bailingmoe3/zha_mla_state.cpp
   src/models/bailingmoe3/session.cpp
 )
 target_include_directories(model_bailingmoe3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
