@@ -1,0 +1,848 @@
+// src/models/bailingmoe3/session.cpp - bailingmoe3 (Ling-3.2-Air) inference session:
+//   - 42 trunk layers: 35 KDA (causal conv1d + lower-bounded delta-rule recurrence) + 7 Gated MLA (absorbed KV)
+//   - 2 leading dense SwiGLU layers + 40 MoE layers (512 experts, group-limited sigmoid top-8, clamped SwiGLU, 1 shared)
+//   - Decode (<= 8 rows) via native_mmvq + ExpertTier (VRAM LRU + pinned RAM + CPU pool)
+//   - Prefill via chunked FP16 cuBLAS GEMMs + ExpertTier micro-windows
+#include "models/bailingmoe3/session.hpp"
+
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/bailingmoe3/kernels.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace basalt::models::bailingmoe3 {
+namespace {
+
+constexpr int kMaxDecodeWindow = 8;
+constexpr int kChunkRows = 128;
+constexpr size_t kCublasWorkspace = 4ull << 20;
+
+bool ck(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string("bailingmoe3: ") + what + ": " + cudaGetErrorString(e);
+    return false;
+}
+
+template <typename T>
+bool dalloc(T*& p, size_t count, const char* what, std::string& err) {
+    p = nullptr;
+    if (count == 0) return true;
+    return ck(cudaMalloc(&p, count * sizeof(T)), what, err);
+}
+
+template <typename T>
+void dfree(T*& p) {
+    if (p) { cudaFree(p); p = nullptr; }
+}
+
+struct KdaLayerState {
+    float* conv_q = nullptr;
+    float* conv_k = nullptr;
+    float* conv_v = nullptr;
+    float* state = nullptr;
+    size_t conv_bytes = 0;
+    size_t state_bytes = 0;
+};
+
+struct MlaLayerState {
+    void* kv_cache = nullptr;
+    size_t kv_bytes = 0;
+};
+
+class BailingMoe3Session final : public model::ModelSession {
+public:
+    explicit BailingMoe3Session(BailingMoe3Model& m) : m_(m), g_(m.geo()) {}
+    ~BailingMoe3Session() override { release(); }
+
+    bool init(std::string& err) {
+        cudaSetDevice(m_.device());
+        if (!ck(cudaStreamCreate(&stream_), "stream", err)) return false;
+        if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+            err = "bailingmoe3: cublasCreate failed";
+            return false;
+        }
+        cublasSetStream(cublas_, stream_);
+        if (!ck(cudaMalloc(&cublas_ws_, kCublasWorkspace), "cublas_ws", err)) return false;
+        cublasSetWorkspace(cublas_, cublas_ws_, kCublasWorkspace);
+
+        const int H = g_.n_embd;
+        const int DI = g_.n_heads * g_.kda_head_dim;
+        const int NH = g_.n_heads;
+        const int QK_HEAD = g_.qk_head_dim;
+        const int KV_FULL = g_.kv_lora_rank + g_.qk_rope_dim;
+        const int FF_MAX = std::max({g_.n_ff, g_.n_ff_exp, g_.n_ff_shexp});
+        const int64_t ctx = m_.context();
+        const bool fp8 = m_.cache_fp8();
+
+        kda_.resize((size_t) g_.n_layers);
+        mla_.resize((size_t) g_.n_layers);
+        kv_bytes_ = 0;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (g_.is_kda(l)) {
+                auto& s = kda_[(size_t) l];
+                s.conv_bytes = (size_t) std::max(1, g_.kda_conv - 1) * (size_t) DI * sizeof(float);
+                s.state_bytes = (size_t) NH * (size_t) g_.kda_head_dim * (size_t) g_.kda_head_dim * sizeof(float);
+                if (!ck(cudaMalloc(&s.conv_q, s.conv_bytes), "kda conv_q", err) ||
+                    !ck(cudaMalloc(&s.conv_k, s.conv_bytes), "kda conv_k", err) ||
+                    !ck(cudaMalloc(&s.conv_v, s.conv_bytes), "kda conv_v", err) ||
+                    !ck(cudaMalloc(&s.state, s.state_bytes), "kda state", err))
+                    return false;
+                cudaMemsetAsync(s.conv_q, 0, s.conv_bytes, stream_);
+                cudaMemsetAsync(s.conv_k, 0, s.conv_bytes, stream_);
+                cudaMemsetAsync(s.conv_v, 0, s.conv_bytes, stream_);
+                cudaMemsetAsync(s.state, 0, s.state_bytes, stream_);
+                kv_bytes_ += (int64_t) (3 * s.conv_bytes + s.state_bytes);
+            } else {
+                auto& s = mla_[(size_t) l];
+                s.kv_bytes = (size_t) ctx * (size_t) KV_FULL * (fp8 ? 1 : 2);
+                if (!ck(cudaMalloc(&s.kv_cache, s.kv_bytes), "mla kv_cache", err)) return false;
+                cudaMemsetAsync(s.kv_cache, 0, s.kv_bytes, stream_);
+                kv_bytes_ += (int64_t) s.kv_bytes;
+            }
+        }
+
+        const size_t x_sz = (size_t) kChunkRows * (size_t) H;
+        const size_t di_sz = (size_t) kChunkRows * (size_t) DI;
+        const size_t ff_sz = (size_t) kChunkRows * (size_t) FF_MAX;
+        const size_t max_in = (size_t) std::max({H, DI, FF_MAX, NH * g_.v_head_dim});
+        const size_t max_w16 = (size_t) std::max(H, FF_MAX) * (size_t) std::max({H, DI, FF_MAX, NH * QK_HEAD});
+
+        if (!dalloc(d_x_, x_sz, "d_x", err) ||
+            !dalloc(d_norm_, x_sz, "d_norm", err) ||
+            !dalloc(d_res_, x_sz, "d_res", err) ||
+            !dalloc(d_q_, di_sz, "d_q", err) ||
+            !dalloc(d_k_, di_sz, "d_k", err) ||
+            !dalloc(d_v_, di_sz, "d_v", err) ||
+            !dalloc(d_q2_, di_sz, "d_q2", err) ||
+            !dalloc(d_k2_, di_sz, "d_k2", err) ||
+            !dalloc(d_v2_, di_sz, "d_v2", err) ||
+            !dalloc(d_f_, di_sz, "d_f", err) ||
+            !dalloc(d_g_, di_sz, "d_g", err) ||
+            !dalloc(d_kda_out_, di_sz, "d_kda_out", err) ||
+            !dalloc(d_beta_raw_, (size_t) kChunkRows * (size_t) NH, "d_beta_raw", err) ||
+            !dalloc(d_beta_, (size_t) kChunkRows * (size_t) NH, "d_beta", err) ||
+            !dalloc(d_mla_q_all_, (size_t) kChunkRows * (size_t) NH * (size_t) QK_HEAD, "d_mla_q_all", err) ||
+            !dalloc(d_mla_kv_all_, (size_t) kChunkRows * (size_t) KV_FULL, "d_mla_kv_all", err) ||
+            !dalloc(d_mla_q_nope_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.qk_nope_dim, "d_mla_q_nope", err) ||
+            !dalloc(d_mla_q_nope_abs_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.kv_lora_rank, "d_mla_q_nope_abs", err) ||
+            !dalloc(d_mla_q_pe_, (size_t) kChunkRows * (size_t) NH * (size_t) g_.qk_rope_dim, "d_mla_q_pe", err) ||
+            !dalloc(d_mla_q_full_, (size_t) kChunkRows * (size_t) NH * (size_t) KV_FULL, "d_mla_q_full", err) ||
+            !dalloc(d_mla_ctx_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.kv_lora_rank, "d_mla_ctx", err) ||
+            !dalloc(d_mla_v_head_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.v_head_dim, "d_mla_v_head", err) ||
+            !dalloc(d_mla_gate_, (size_t) kChunkRows * (size_t) NH, "d_mla_gate", err) ||
+            !dalloc(d_ff_gate_, ff_sz, "d_ff_gate", err) ||
+            !dalloc(d_ff_up_, ff_sz, "d_ff_up", err) ||
+            !dalloc(d_ff_act_, ff_sz, "d_ff_act", err) ||
+            !dalloc(d_shared_, x_sz, "d_shared", err) ||
+            !dalloc(d_router_logits_, (size_t) kChunkRows * (size_t) g_.n_expert, "d_router_logits", err) ||
+            !dalloc(d_ids_, (size_t) kChunkRows * (size_t) g_.n_used, "d_ids", err) ||
+            !dalloc(d_weights_, (size_t) kChunkRows * (size_t) g_.n_used, "d_weights", err) ||
+            !dalloc(d_routed_, (size_t) kChunkRows * (size_t) g_.n_used * (size_t) H, "d_routed", err) ||
+            !dalloc(d_logits_, (size_t) kMaxDecodeWindow * (size_t) g_.n_vocab, "d_logits", err) ||
+            !dalloc(d_w16_, max_w16, "d_w16", err) ||
+            !dalloc(d_x16_, (size_t) kChunkRows * max_in, "d_x16", err) ||
+            !dalloc(d_picks_, kMaxDecodeWindow, "d_picks", err) ||
+            !dalloc(d_bias_, g_.n_vocab, "d_bias", err))
+            return false;
+
+        const size_t q8_bytes = kernels::native_q8_1_bytes((int) max_in, kMaxDecodeWindow);
+        if (!ck(cudaMalloc(&d_xq_, q8_bytes), "d_xq", err)) return false;
+
+        const int dec_entries = kMaxDecodeWindow * g_.n_used;
+        const size_t exp_scratch = kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp);
+        if (!ck(cudaMalloc(&d_exp_scratch_, exp_scratch), "d_exp_scratch", err) ||
+            !dalloc(d_grp_ptr_, dec_entries, "d_grp_ptr", err) ||
+            !dalloc(d_grp_start_, dec_entries + 1, "d_grp_start", err) ||
+            !dalloc(d_n_groups_, 1, "d_n_groups", err) ||
+            !dalloc(d_ent_dst_, dec_entries, "d_ent_dst", err) ||
+            !dalloc(d_ent_tok_, dec_entries, "d_ent_tok", err))
+            return false;
+
+        const size_t lp_scratch = kernels::row_logprobs_scratch_floats(kMaxDecodeWindow, g_.n_vocab);
+        if (!dalloc(d_lp_scratch_, lp_scratch, "d_lp_scratch", err) ||
+            !dalloc(d_lp_out_, (size_t) kMaxDecodeWindow * kernels::kLogprobStride, "d_lp_out", err))
+            return false;
+
+        h_emb_.resize((size_t) kChunkRows * (size_t) H);
+        h_ids_.resize((size_t) kChunkRows * (size_t) g_.n_used);
+        h_grp_ptr_.resize((size_t) dec_entries);
+        h_grp_start_.resize((size_t) dec_entries + 1);
+        h_ent_dst_.resize((size_t) dec_entries);
+        h_ent_tok_.resize((size_t) dec_entries);
+
+        return ck(cudaStreamSynchronize(stream_), "init sync", err);
+    }
+
+    int max_window() const override { return kMaxDecodeWindow; }
+    int64_t kv_bytes() const override { return kv_bytes_; }
+
+    model::Result set_logit_bias(const float* bias) override {
+        bias_on_ = (bias != nullptr);
+        if (bias_on_) {
+            std::string err;
+            if (!ck(cudaMemcpyAsync(d_bias_, bias, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                    "set_logit_bias", err))
+                return {model::Status::Error, err};
+        }
+        return {};
+    }
+
+    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+        if (row < 0 || row >= last_window_n_) return {model::Status::Error, "bailingmoe3: resample_row out of range"};
+        std::string err;
+        kernels::SamplerParams sp = sampling_;
+        sp.logit_bias = bias;
+        sp.counter = sampling_.counter + (uint64_t) row;
+        const int* hist_row = (history_len_ > 0 && d_hist_) ? (d_hist_ + (size_t) row * (size_t) history_len_) : nullptr;
+        kernels::sample_tokens(d_logits_ + (size_t) row * (size_t) g_.n_vocab, 1, g_.n_vocab, hist_row, history_len_,
+                               sp, d_picks_, stream_);
+        if (!ck(cudaMemcpyAsync(&token, d_picks_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "resample copy", err) ||
+            !ck(cudaStreamSynchronize(stream_), "resample sync", err))
+            return {model::Status::Error, err};
+        return {};
+    }
+
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
+        if (row0 < 0 || n <= 0 || row0 + n > last_window_n_)
+            return {model::Status::Error, "bailingmoe3: row_logprobs out of range"};
+        std::string err;
+        if (!ck(cudaMemcpyAsync(d_picks_, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+                "logprobs picks", err))
+            return {model::Status::Error, err};
+        kernels::row_logprobs(d_logits_ + (size_t) row0 * (size_t) g_.n_vocab, n, g_.n_vocab, d_picks_, top, d_lp_out_,
+                              d_lp_scratch_, stream_);
+        if (!ck(cudaMemcpyAsync(out, d_lp_out_, (size_t) n * kernels::kLogprobStride * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_),
+                "logprobs out", err) ||
+            !ck(cudaStreamSynchronize(stream_), "logprobs sync", err))
+            return {model::Status::Error, err};
+        return {};
+    }
+
+    model::Result copy_logits(int row, float* out) override {
+        if (row < 0 || row >= last_window_n_) return {model::Status::Error, "bailingmoe3: copy_logits out of range"};
+        std::string err;
+        if (!ck(cudaMemcpyAsync(out, d_logits_ + (size_t) row * (size_t) g_.n_vocab,
+                                (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                "copy_logits", err) ||
+            !ck(cudaStreamSynchronize(stream_), "copy_logits sync", err))
+            return {model::Status::Error, err};
+        return {};
+    }
+
+    ExpertCounts expert_counts() const override {
+        if (auto* t = m_.shared_tier().tier.get())
+            return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+        return {};
+    }
+
+    std::vector<CardExperts> experts_by_card() const override {
+        std::vector<CardExperts> out;
+        if (auto* t = m_.shared_tier().tier.get()) {
+            for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
+        }
+        return out;
+    }
+
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        if (auto* t = m_.shared_tier().tier.get()) {
+            t->expert_map(total, homes, routed);
+            return true;
+        }
+        return false;
+    }
+
+    model::Result decode_window(const model::DecodeRequest& r) override {
+        if (r.n_tokens <= 0 || r.n_tokens > kMaxDecodeWindow)
+            return {model::Status::Error, "bailingmoe3: decode_window n_tokens out of range"};
+        if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
+            return {model::Status::Refused, "bailingmoe3: context limit reached"};
+        std::string err;
+        if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+
+        if (!forward_rows(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, err))
+            return {model::Status::Error, err};
+
+        last_window_n_ = r.n_tokens;
+        sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+        if (!r.sampling) sampling_.greedy = true;
+        sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
+
+        history_len_ = (r.history && r.history_len > 0) ? r.history_len : 0;
+        if (history_len_ > 0) {
+            const size_t elems = (size_t) r.n_tokens * (size_t) history_len_;
+            if (!ensure_hist(elems, err)) return {model::Status::Error, err};
+            if (!ck(cudaMemcpyAsync(d_hist_, r.history, elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+                    "history copy", err))
+                return {model::Status::Error, err};
+        }
+        kernels::sample_tokens(d_logits_, r.n_tokens, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_,
+                               sampling_, d_picks_, stream_);
+        std::vector<int32_t> picks((size_t) r.n_tokens);
+        if (!ck(cudaMemcpyAsync(picks.data(), d_picks_, (size_t) r.n_tokens * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_),
+                "picks copy", err))
+            return {model::Status::Error, err};
+        if (r.logits) {
+            if (!ck(cudaMemcpyAsync(r.logits, d_logits_ + (size_t) (r.n_tokens - 1) * (size_t) g_.n_vocab,
+                                    (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                    "logits copy", err))
+                return {model::Status::Error, err};
+        }
+        if (!ck(cudaStreamSynchronize(stream_), "decode sync", err)) return {model::Status::Error, err};
+        if (r.next_token) *r.next_token = picks.back();
+        if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
+        return {};
+    }
+
+    model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        if (r.n_tokens <= 0) return {};
+        if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
+            return {model::Status::Refused, "bailingmoe3: prefill exceeds context"};
+        std::string err;
+        if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (auto& st = m_.shared_tier(); st.tier) st.tier->forget_use();
+
+        int done = 0;
+        while (done < r.n_tokens) {
+            if (r.stop && r.stop()) break;
+            const int take = std::min(kChunkRows, r.n_tokens - done);
+            if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, err))
+                return {model::Status::Error, err};
+            done += take;
+            if (r.progress) r.progress(r.pos + done);
+        }
+        return {};
+    }
+
+private:
+    bool reset_state(std::string& err) {
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_kda(l)) continue;
+            auto& s = kda_[(size_t) l];
+            if (!ck(cudaMemsetAsync(s.conv_q, 0, s.conv_bytes, stream_), "reset conv_q", err) ||
+                !ck(cudaMemsetAsync(s.conv_k, 0, s.conv_bytes, stream_), "reset conv_k", err) ||
+                !ck(cudaMemsetAsync(s.conv_v, 0, s.conv_bytes, stream_), "reset conv_v", err) ||
+                !ck(cudaMemsetAsync(s.state, 0, s.state_bytes, stream_), "reset state", err))
+                return false;
+        }
+        return true;
+    }
+
+    bool ensure_hist(size_t elems, std::string& err) {
+        if (elems <= hist_cap_) return true;
+        dfree(d_hist_);
+        if (!dalloc(d_hist_, elems, "d_hist", err)) return false;
+        hist_cap_ = elems;
+        return true;
+    }
+
+    bool linear_mm_raw(int type, const void* w_ptr, const float* x, float* y, int rows, int n_in, int n_out,
+                       std::string& err) {
+        const float one = 1.0f, zero = 0.0f;
+        if (type == 0) {   // F32
+            if (cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
+                            (const float*) w_ptr, n_in, x, n_in, &zero, y, n_out) != CUBLAS_STATUS_SUCCESS) {
+                err = "bailingmoe3: cublasSgemm failed";
+                return false;
+            }
+            return true;
+        }
+        if (type == 1) {   // F16
+            f32_to_f16(x, d_x16_, (int64_t) rows * n_in, stream_);
+            if (cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
+                             w_ptr, CUDA_R_16F, n_in, d_x16_, CUDA_R_16F, n_in, &zero,
+                             y, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                err = "bailingmoe3: cublasGemmEx(F16) failed";
+                return false;
+            }
+            return true;
+        }
+        if (rows <= kMaxDecodeWindow) {
+            if (kernels::native_mmvq_supported(type)) {
+                kernels::native_quantize_q8_1(x, d_xq_, n_in, rows, stream_);
+                kernels::native_mmvq(type, w_ptr, d_xq_, y, n_in, n_out, rows, stream_);
+                return true;
+            }
+            if (kernels::iq_supported(type)) {
+                kernels::quantize_q8_1_rows(x, rows, n_in, d_xq_, stream_);
+                kernels::iq_mmvq(type, w_ptr, d_xq_, y, n_in, n_out, rows, stream_);
+                return true;
+            }
+        }
+        if (kernels::dequant_bf16_supported(type)) {
+            kernels::dequant_f16(type, w_ptr, 0, n_out, n_in, d_w16_, stream_);
+        } else if (kernels::iq_supported(type)) {
+            kernels::iq_dequant_f16(type, w_ptr, (int64_t) n_out * n_in, d_w16_, stream_);
+        } else {
+            err = "bailingmoe3: unsupported weight type " + std::to_string(type);
+            return false;
+        }
+        f32_to_f16(x, d_x16_, (int64_t) rows * n_in, stream_);
+        if (cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
+                         d_w16_, CUDA_R_16F, n_in, d_x16_, CUDA_R_16F, n_in, &zero,
+                         y, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            err = "bailingmoe3: cublasGemmEx(dequant) failed";
+            return false;
+        }
+        return true;
+    }
+
+    bool linear_mm(const DevTensor* w, const float* x, float* y, int rows, int n_in, int n_out, std::string& err) {
+        if (!w || !w->ptr) {
+            err = "bailingmoe3: missing tensor";
+            return false;
+        }
+        return linear_mm_raw(w->type, w->ptr, x, y, rows, n_in, n_out, err);
+    }
+
+    bool forward_rows(const int32_t* tokens, int64_t pos0, int rows, bool want_logits, std::string& err) {
+        const int H = g_.n_embd;
+        const int NH = g_.n_heads;
+        const int DI = NH * g_.kda_head_dim;
+
+        for (int r = 0; r < rows; ++r) {
+            if (!m_.embedding_row(tokens[r], h_emb_.data() + (size_t) r * H)) {
+                err = "bailingmoe3: embedding lookup failed for token " + std::to_string(tokens[r]);
+                return false;
+            }
+        }
+        if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                "embed h2d", err))
+            return false;
+
+        for (int l = 0; l < g_.n_layers; ++l) {
+            const DevTensor* attn_norm = m_.tensor(l, "attn_norm.weight");
+            if (!attn_norm) { err = "bailingmoe3: missing attn_norm"; return false; }
+            rms_norm_f32(d_x_, (const float*) attn_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+
+            if (g_.is_kda(l)) {
+                auto& s = kda_[(size_t) l];
+                if (!linear_mm(m_.tensor(l, "attn_q.weight"), d_norm_, d_q_, rows, H, DI, err) ||
+                    !linear_mm(m_.tensor(l, "attn_k.weight"), d_norm_, d_k_, rows, H, DI, err) ||
+                    !linear_mm(m_.tensor(l, "attn_v.weight"), d_norm_, d_v_, rows, H, DI, err) ||
+                    !linear_mm(m_.tensor(l, "ssm_f_a.weight"), d_norm_, d_f_, rows, H, DI, err) ||
+                    !linear_mm(m_.tensor(l, "ssm_beta.weight"), d_norm_, d_beta_raw_, rows, H, NH, err) ||
+                    !linear_mm(m_.tensor(l, "ssm_g_a.weight"), d_norm_, d_g_, rows, H, DI, err))
+                    return false;
+
+                const DevTensor* cq = m_.tensor(l, "ssm_conv1d_q.weight");
+                const DevTensor* ck_t = m_.tensor(l, "ssm_conv1d_k.weight");
+                const DevTensor* cv = m_.tensor(l, "ssm_conv1d_v.weight");
+                const DevTensor* dt_b = m_.tensor(l, "ssm_dt.bias");
+                const DevTensor* ssm_a = m_.tensor(l, "ssm_a");
+                const DevTensor* ssm_norm = m_.tensor(l, "ssm_norm.weight");
+                if (!cq || !ck_t || !cv || !dt_b || !ssm_a || !ssm_norm) {
+                    err = "bailingmoe3: missing KDA weight";
+                    return false;
+                }
+
+                kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, rows, DI, g_.kda_conv, stream_);
+                kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, rows, DI, g_.kda_conv, stream_);
+                kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, rows, DI, g_.kda_conv, stream_);
+
+                kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
+                             d_f_, d_beta_, rows, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
+                kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
+                                  rows, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
+                                  rows, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+
+                if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, d_res_, rows, DI, H, err)) return false;
+            } else {
+                auto& s = mla_[(size_t) l];
+                const int QK_HEAD = g_.qk_head_dim;
+                const int KV_FULL = g_.kv_lora_rank + g_.qk_rope_dim;
+                if (const DevTensor* wq = m_.tensor(l, "attn_q.weight")) {
+                    if (!linear_mm(wq, d_norm_, d_mla_q_all_, rows, H, NH * QK_HEAD, err)) return false;
+                } else {
+                    const DevTensor* wqa = m_.tensor(l, "attn_q_a.weight");
+                    const DevTensor* wqan = m_.tensor(l, "attn_q_a_norm.weight");
+                    const DevTensor* wqb = m_.tensor(l, "attn_q_b.weight");
+                    if (!wqa || !wqan || !wqb) { err = "bailingmoe3: missing attn_q"; return false; }
+                    const int q_lora = (int) wqan->shape[0];
+                    if (!linear_mm(wqa, d_norm_, d_q_, rows, H, q_lora, err)) return false;
+                    rms_norm_f32(d_q_, (const float*) wqan->ptr, d_k_, rows, q_lora, g_.rms_eps, stream_);
+                    if (!linear_mm(wqb, d_k_, d_mla_q_all_, rows, q_lora, NH * QK_HEAD, err)) return false;
+                }
+                if (!linear_mm(m_.tensor(l, "attn_kv_a_mqa.weight"), d_norm_, d_mla_kv_all_, rows, H, KV_FULL, err))
+                    return false;
+
+                const DevTensor* kv_norm = m_.tensor(l, "attn_kv_a_norm.weight");
+                const DevTensor* wk_b = m_.tensor(l, "attn_k_b.weight");
+                const DevTensor* wv_b = m_.tensor(l, "attn_v_b.weight");
+                const DevTensor* w_gate = m_.tensor(l, "attn_gate.weight");
+                if (!kv_norm || !wk_b || !wv_b || !w_gate) {
+                    err = "bailingmoe3: missing MLA weight";
+                    return false;
+                }
+
+                mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr, (int) pos0, rows,
+                                         NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
+                                         d_mla_q_nope_, d_mla_q_pe_, s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
+
+                const size_t kb_head_bytes = wk_b->bytes / (size_t) NH;
+                for (int h = 0; h < NH; ++h) {
+                    const uint8_t* wh = (const uint8_t*) wk_b->ptr + (size_t) h * kb_head_bytes;
+                    const float* xh = d_mla_q_nope_ + (size_t) h * (size_t) rows * (size_t) g_.qk_nope_dim;
+                    float* yh = d_mla_q_nope_abs_ + (size_t) h * (size_t) rows * (size_t) g_.kv_lora_rank;
+                    if (!linear_mm_raw(wk_b->type, wh, xh, yh, rows, g_.qk_nope_dim, g_.kv_lora_rank, err))
+                        return false;
+                }
+
+                mla_assemble_q_f32(d_mla_q_nope_abs_, d_mla_q_pe_, d_mla_q_full_, rows, NH,
+                                   g_.kv_lora_rank, g_.qk_rope_dim, stream_);
+                const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
+                mla_attend_f32(d_mla_q_full_, s.kv_cache, (int) pos0, rows, NH,
+                               g_.kv_lora_rank, g_.qk_rope_dim, m_.context(), m_.cache_fp8(), attn_scale,
+                               d_mla_ctx_, nullptr, stream_);
+
+                const size_t vb_head_bytes = wv_b->bytes / (size_t) NH;
+                for (int h = 0; h < NH; ++h) {
+                    const uint8_t* wh = (const uint8_t*) wv_b->ptr + (size_t) h * vb_head_bytes;
+                    const float* xh = d_mla_ctx_ + (size_t) h * (size_t) rows * (size_t) g_.kv_lora_rank;
+                    float* yh = d_mla_v_head_ + (size_t) h * (size_t) rows * (size_t) g_.v_head_dim;
+                    if (!linear_mm_raw(wv_b->type, wh, xh, yh, rows, g_.kv_lora_rank, g_.v_head_dim, err))
+                        return false;
+                }
+
+                mla_transpose_out_f32(d_mla_v_head_, d_q_, rows, NH, g_.v_head_dim, stream_);
+                if (!linear_mm(w_gate, d_norm_, d_mla_gate_, rows, H, NH, err)) return false;
+                mla_gate_mul_f32(d_q_, d_mla_gate_, rows, NH, g_.v_head_dim, stream_);
+                if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, d_res_, rows, NH * g_.v_head_dim, H, err))
+                    return false;
+            }
+
+            add_residual_f32(d_x_, d_res_, d_x_, (int64_t) rows * H, stream_);
+
+            const DevTensor* ffn_norm = m_.tensor(l, "ffn_norm.weight");
+            if (!ffn_norm) { err = "bailingmoe3: missing ffn_norm"; return false; }
+            rms_norm_f32(d_x_, (const float*) ffn_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+
+            if (g_.is_dense(l)) {
+                if (!linear_mm(m_.tensor(l, "ffn_gate.weight"), d_norm_, d_ff_gate_, rows, H, g_.n_ff, err) ||
+                    !linear_mm(m_.tensor(l, "ffn_up.weight"), d_norm_, d_ff_up_, rows, H, g_.n_ff, err))
+                    return false;
+                swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, rows, g_.n_ff, 0.0f, stream_);
+                if (!linear_mm(m_.tensor(l, "ffn_down.weight"), d_ff_act_, d_res_, rows, g_.n_ff, H, err))
+                    return false;
+                add_residual_f32(d_x_, d_res_, d_x_, (int64_t) rows * H, stream_);
+            } else {
+                if (!run_moe_layer(l, rows, err)) return false;
+            }
+        }
+
+        if (want_logits) {
+            const DevTensor* out_norm = m_.tensor("output_norm.weight");
+            const DevTensor* out_w = m_.tensor("output.weight");
+            if (!out_norm || !out_w) { err = "bailingmoe3: missing output weights"; return false; }
+            rms_norm_f32(d_x_, (const float*) out_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+            if (!linear_mm(out_w, d_norm_, d_logits_, rows, H, g_.n_vocab, err)) return false;
+        }
+        return true;
+    }
+
+    bool run_moe_layer(int l, int rows, std::string& err) {
+        const int H = g_.n_embd;
+        const int K = g_.n_used;
+        const int moe_l = l - g_.n_dense;
+
+        const DevTensor* gate_inp = m_.tensor(l, "ffn_gate_inp.weight");
+        const DevTensor* exp_bias = m_.tensor(l, "exp_probs_b.bias");
+        if (!gate_inp) { err = "bailingmoe3: missing ffn_gate_inp"; return false; }
+        if (!linear_mm(gate_inp, d_norm_, d_router_logits_, rows, H, g_.n_expert, err)) return false;
+
+        auto& st = m_.shared_tier();
+        auto* tier = st.tier.get();
+        group_router_select_f32(d_router_logits_, exp_bias ? (const float*) exp_bias->ptr : nullptr, nullptr,
+                                rows, g_.n_expert, K, g_.n_group, g_.topk_group, g_.routed_scale,
+                                d_ids_, d_weights_, 0, 0.0f, stream_);
+
+        // Shared expert
+        const float sh_clamp = (l < (int) g_.swiglu_clamp_shexp.size()) ? g_.swiglu_clamp_shexp[(size_t) l] : 0.0f;
+        if (!linear_mm(m_.tensor(l, "ffn_gate_shexp.weight"), d_norm_, d_ff_gate_, rows, H, g_.n_ff_shexp, err) ||
+            !linear_mm(m_.tensor(l, "ffn_up_shexp.weight"), d_norm_, d_ff_up_, rows, H, g_.n_ff_shexp, err))
+            return false;
+        swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, rows, g_.n_ff_shexp, sh_clamp, stream_);
+        if (!linear_mm(m_.tensor(l, "ffn_down_shexp.weight"), d_ff_act_, d_shared_, rows, g_.n_ff_shexp, H, err))
+            return false;
+
+        // Routed experts via ExpertTier in micro-windows of <= 8 rows
+        if (!ck(cudaMemcpyAsync(h_ids_.data(), d_ids_, (size_t) rows * K * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_),
+                "moe ids d2h", err) ||
+            !ck(cudaMemcpyAsync(st.h_x, d_norm_, (size_t) rows * H * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_),
+                "moe x d2h", err) ||
+            !ck(cudaStreamSynchronize(stream_), "moe sync", err))
+            return false;
+
+        const auto& exp_meta = m_.pack().experts[(size_t) l];
+        const float exp_clamp = (l < (int) g_.swiglu_clamp_exp.size()) ? g_.swiglu_clamp_exp[(size_t) l] : 0.0f;
+        const auto layout = kernels::native_expert_layout(exp_meta.gu_type, exp_meta.d_type, H, g_.n_ff_exp,
+                                                          exp_clamp, exp_meta.up_type);
+
+        for (int r0 = 0; r0 < rows; r0 += kMaxDecodeWindow) {
+            const int w = std::min(kMaxDecodeWindow, rows - r0);
+            if (!tier) {
+                err = "bailingmoe3: ExpertTier not initialized";
+                return false;
+            }
+            tier->begin_token(w);
+            if (tier->route_lossy()) tier->publish_held(stream_);
+
+            // Deduplicate active expert IDs across this micro-window
+            int32_t uniq_ids[core::ExpertTier::kMaxK];
+            core::ExpertTier::Use uses[core::ExpertTier::kMaxK];
+            int n_uniq = 0;
+            for (int t = 0; t < w; ++t) {
+                for (int k = 0; k < K; ++k) {
+                    const int32_t eid = h_ids_[(size_t) (r0 + t) * K + k];
+                    int idx = -1;
+                    for (int u = 0; u < n_uniq; ++u) {
+                        if (uniq_ids[u] == eid) { idx = u; break; }
+                    }
+                    if (idx < 0) {
+                        idx = n_uniq++;
+                        uniq_ids[idx] = eid;
+                        uses[idx].nt = 0;
+                    }
+                    auto& u = uses[idx];
+                    u.tok[u.nt] = t;
+                    u.row[u.nt] = t * K + k;
+                    u.nt++;
+                }
+            }
+
+            core::ExpertTier::Lookup lk;
+            if (!tier->lookup(moe_l, uniq_ids, n_uniq, lk, err)) return false;
+            if (!tier->await_reads(err)) return false;
+            tier->fetch(moe_l, lk, uses);
+            tier->start_cpu_window(moe_l, st.h_x + (size_t) r0 * H, lk, uses, st.h_rows, /*reading=*/false);
+
+            // Build GPU grouped dispatch tables for experts resident or fetched on GPU 0
+            int n_gpu_grp = 0;
+            int n_gpu_ent = 0;
+            for (int u = 0; u < n_uniq; ++u) {
+                if (!lk.dev[u] || lk.dropped[u]) continue;
+                h_grp_ptr_[(size_t) n_gpu_grp] = (unsigned long long) lk.dev[u];
+                h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
+                for (int j = 0; j < uses[u].nt; ++j) {
+                    h_ent_dst_[(size_t) n_gpu_ent] = uses[u].row[j];
+                    h_ent_tok_[(size_t) n_gpu_ent] = uses[u].tok[j];
+                    ++n_gpu_ent;
+                }
+                ++n_gpu_grp;
+            }
+            h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
+
+            float* dst_routed = d_routed_ + (size_t) r0 * K * H;
+            if (n_gpu_grp > 0) {
+                tier->await_fetch(stream_);
+                kernels::native_quantize_q8_1(d_norm_ + (size_t) r0 * H, d_xq_, H, w, stream_);
+                if (!ck(cudaMemcpyAsync(d_grp_ptr_, h_grp_ptr_.data(), (size_t) n_gpu_grp * sizeof(unsigned long long),
+                                        cudaMemcpyHostToDevice, stream_),
+                        "grp_ptr", err) ||
+                    !ck(cudaMemcpyAsync(d_grp_start_, h_grp_start_.data(), (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_),
+                        "grp_start", err) ||
+                    !ck(cudaMemcpyAsync(d_n_groups_, &n_gpu_grp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+                        "n_groups", err) ||
+                    !ck(cudaMemcpyAsync(d_ent_dst_, h_ent_dst_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_),
+                        "ent_dst", err) ||
+                    !ck(cudaMemcpyAsync(d_ent_tok_, h_ent_tok_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_),
+                        "ent_tok", err))
+                    return false;
+
+                if (exp_clamp > 0.0f) {
+                    kernels::native_expert_grouped_clamped(layout, exp_clamp, d_grp_ptr_, d_grp_start_, d_n_groups_,
+                                                           d_ent_dst_, d_ent_tok_, n_gpu_grp, n_gpu_ent, d_xq_,
+                                                           d_exp_scratch_, dst_routed, stream_, n_gpu_grp);
+                } else {
+                    kernels::native_expert_grouped(layout, d_grp_ptr_, d_grp_start_, d_n_groups_, d_ent_dst_,
+                                                   d_ent_tok_, n_gpu_grp, n_gpu_ent, d_xq_, d_exp_scratch_,
+                                                   dst_routed, stream_, n_gpu_grp);
+                }
+            }
+
+            tier->finish_cpu();
+            // Copy CPU-computed rows from st.h_rows into dst_routed
+            for (int u = 0; u < n_uniq; ++u) {
+                if (lk.dev[u] || lk.dropped[u] || !lk.host[u]) continue;
+                for (int j = 0; j < uses[u].nt; ++j) {
+                    const int row_idx = uses[u].row[j];
+                    if (!ck(cudaMemcpyAsync(dst_routed + (size_t) row_idx * H,
+                                            st.h_rows + (size_t) row_idx * H,
+                                            (size_t) H * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                            "cpu row h2d", err))
+                        return false;
+                }
+            }
+
+            tier->promote(moe_l, lk);
+            tier->mark_gap(stream_);
+            tier->pump(moe_l, 1);
+        }
+
+        moe_combine_f32(d_routed_, d_weights_, d_shared_, d_x_, d_x_, rows, K, H, stream_);
+        return true;
+    }
+
+    void release() {
+        if (stream_) cudaStreamSynchronize(stream_);
+        for (auto& s : kda_) {
+            dfree(s.conv_q);
+            dfree(s.conv_k);
+            dfree(s.conv_v);
+            dfree(s.state);
+        }
+        for (auto& s : mla_) dfree(s.kv_cache);
+        dfree(d_x_);
+        dfree(d_norm_);
+        dfree(d_res_);
+        dfree(d_q_);
+        dfree(d_k_);
+        dfree(d_v_);
+        dfree(d_q2_);
+        dfree(d_k2_);
+        dfree(d_v2_);
+        dfree(d_f_);
+        dfree(d_g_);
+        dfree(d_kda_out_);
+        dfree(d_beta_raw_);
+        dfree(d_beta_);
+        dfree(d_mla_q_all_);
+        dfree(d_mla_kv_all_);
+        dfree(d_mla_q_nope_);
+        dfree(d_mla_q_nope_abs_);
+        dfree(d_mla_q_pe_);
+        dfree(d_mla_q_full_);
+        dfree(d_mla_ctx_);
+        dfree(d_mla_v_head_);
+        dfree(d_mla_gate_);
+        dfree(d_ff_gate_);
+        dfree(d_ff_up_);
+        dfree(d_ff_act_);
+        dfree(d_shared_);
+        dfree(d_router_logits_);
+        dfree(d_ids_);
+        dfree(d_weights_);
+        dfree(d_routed_);
+        dfree(d_logits_);
+        dfree(d_w16_);
+        dfree(d_x16_);
+        dfree(d_xq_);
+        dfree(d_exp_scratch_);
+        dfree(d_grp_ptr_);
+        dfree(d_grp_start_);
+        dfree(d_n_groups_);
+        dfree(d_ent_dst_);
+        dfree(d_ent_tok_);
+        dfree(d_picks_);
+        dfree(d_hist_);
+        dfree(d_bias_);
+        dfree(d_lp_scratch_);
+        dfree(d_lp_out_);
+        dfree(cublas_ws_);
+        if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
+        if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+    }
+
+    BailingMoe3Model& m_;
+    const Geometry& g_;
+    cudaStream_t stream_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    void* cublas_ws_ = nullptr;
+    int64_t kv_bytes_ = 0;
+
+    std::vector<KdaLayerState> kda_;
+    std::vector<MlaLayerState> mla_;
+
+    float* d_x_ = nullptr;
+    float* d_norm_ = nullptr;
+    float* d_res_ = nullptr;
+    float* d_q_ = nullptr;
+    float* d_k_ = nullptr;
+    float* d_v_ = nullptr;
+    float* d_q2_ = nullptr;
+    float* d_k2_ = nullptr;
+    float* d_v2_ = nullptr;
+    float* d_f_ = nullptr;
+    float* d_g_ = nullptr;
+    float* d_kda_out_ = nullptr;
+    float* d_beta_raw_ = nullptr;
+    float* d_beta_ = nullptr;
+
+    float* d_mla_q_all_ = nullptr;
+    float* d_mla_kv_all_ = nullptr;
+    float* d_mla_q_nope_ = nullptr;
+    float* d_mla_q_nope_abs_ = nullptr;
+    float* d_mla_q_pe_ = nullptr;
+    float* d_mla_q_full_ = nullptr;
+    float* d_mla_ctx_ = nullptr;
+    float* d_mla_v_head_ = nullptr;
+    float* d_mla_gate_ = nullptr;
+
+    float* d_ff_gate_ = nullptr;
+    float* d_ff_up_ = nullptr;
+    float* d_ff_act_ = nullptr;
+    float* d_shared_ = nullptr;
+    float* d_router_logits_ = nullptr;
+    int32_t* d_ids_ = nullptr;
+    float* d_weights_ = nullptr;
+    float* d_routed_ = nullptr;
+    float* d_logits_ = nullptr;
+
+    uint16_t* d_w16_ = nullptr;
+    uint16_t* d_x16_ = nullptr;
+    void* d_xq_ = nullptr;
+    void* d_exp_scratch_ = nullptr;
+    unsigned long long* d_grp_ptr_ = nullptr;
+    int32_t* d_grp_start_ = nullptr;
+    int32_t* d_n_groups_ = nullptr;
+    int32_t* d_ent_dst_ = nullptr;
+    int32_t* d_ent_tok_ = nullptr;
+
+    int32_t* d_picks_ = nullptr;
+    int32_t* d_hist_ = nullptr;
+    size_t hist_cap_ = 0;
+    float* d_bias_ = nullptr;
+    bool bias_on_ = false;
+    float* d_lp_scratch_ = nullptr;
+    float* d_lp_out_ = nullptr;
+
+    int last_window_n_ = 0;
+    int history_len_ = 0;
+    kernels::SamplerParams sampling_;
+
+    std::vector<float> h_emb_;
+    std::vector<int32_t> h_ids_;
+    std::vector<unsigned long long> h_grp_ptr_;
+    std::vector<int32_t> h_grp_start_;
+    std::vector<int32_t> h_ent_dst_;
+    std::vector<int32_t> h_ent_tok_;
+};
+
+}  // namespace
+
+std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, std::string& err) {
+    auto s = std::make_unique<BailingMoe3Session>(model);
+    if (!s->init(err)) return nullptr;
+    return s;
+}
+
+}  // namespace basalt::models::bailingmoe3
