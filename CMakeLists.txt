@@ -436,6 +436,22 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_QWEN35MOE)
+add_library(qwen35moe_kernels STATIC src/models/qwen35moe/kernels.cu)
+target_include_directories(qwen35moe_kernels PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(qwen35moe_kernels PRIVATE warnings ${_gpu_runtime_target})
+add_library(model_qwen35moe STATIC src/models/qwen35moe/adapter.cpp src/models/qwen35moe/pack.cpp
+  src/models/qwen35moe/experts.cpp src/models/qwen35moe/model.cpp src/models/qwen35moe/session.cpp)
+target_include_directories(model_qwen35moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_qwen35moe PUBLIC model tokenizer engine_session expert_tier tiers kernels kernels_cpu window_gemm mmq prefill_q8 qwen35moe_kernels core vision_cuda ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(qwen35moe_meta_test tests/models/qwen35moe/meta_test.cpp)
+  target_include_directories(qwen35moe_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen35moe_meta_test PRIVATE core warnings)
+  basalt_cpu_test(NAME qwen35moe_meta_test COMMAND qwen35moe_meta_test)
+endif()
+endif()
+
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
