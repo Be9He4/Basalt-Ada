@@ -2052,19 +2052,20 @@ private:
         return out;
     }
 
-    // The projection fill's grid on `device`: two blocks a multiprocessor, or 0 when its L2 is smaller than a projection and
-    // the most a visit's guess or read-ahead requests together (that many experts' gate and up parts, any layer). A size
-    // screen only: nothing keeps the filled lines in L2.
+    // The projection fill's grid on `device`: two blocks a multiprocessor, or 0 when its L2 is smaller than a projection
+    // plus any active expert prefetch or read-ahead working set. A size screen only: nothing keeps the filled lines in L2.
     int fill_blocks(int device) const {
         int sms = 0, l2 = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
             cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess)
             return 0;
         size_t guess = 0;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            const LayerWeights& w = m_.layer(l);
-            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
-            guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
+        if (guess_prefetch_fits(device) || expert_read_ahead_enabled()) {
+            for (int l = 0; l < g_.n_layers; ++l) {
+                const LayerWeights& w = m_.layer(l);
+                const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
+                guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
+            }
         }
         return proj_bytes() + guess <= (size_t) l2 ? 2 * sms : 0;
     }
