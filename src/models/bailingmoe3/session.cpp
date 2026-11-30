@@ -774,7 +774,7 @@ public:
                 mtp_tail_pos_ = r.pos + done + take - 1;
             }
             done += take;
-            if (r.progress) r.progress(r.pos + done);
+            if (r.progress) r.progress(done);
         }
         return {};
     }

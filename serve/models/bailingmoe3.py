@@ -53,8 +53,8 @@ class BailingMoe3Parser:
             elif self.state == "call" and self.call is not None:
                 self.call.arguments = self.args
                 if self.stream_tools:
-                    out.append(Event("tool_args", text="}"))
-                out.append(Event("tool_end", call=self.call))
+                    out.append(Event("tool_args", text="}", call=self.call))
+                out.append(Event("tool_call", call=self.call))
                 self.calls_seen = True
             self.buf = ""
         return out
@@ -105,7 +105,7 @@ class BailingMoe3Parser:
                 self.sub = "args"
                 if self.stream_tools:
                     out.append(Event("tool_start", call=self.call))
-                    out.append(Event("tool_args", text="{"))
+                    out.append(Event("tool_args", text="{", call=self.call))
                 return True
             if end >= 0:
                 name = self.buf[:end].strip()
@@ -113,8 +113,8 @@ class BailingMoe3Parser:
                 tc = ToolCall(name=name, arguments={})
                 if self.stream_tools:
                     out.append(Event("tool_start", call=tc))
-                    out.append(Event("tool_args", text="{}"))
-                out.append(Event("tool_end", call=tc))
+                    out.append(Event("tool_args", text="{}", call=tc))
+                out.append(Event("tool_call", call=tc))
                 self.calls_seen = True
                 self.state = "content"
                 return True
@@ -127,8 +127,8 @@ class BailingMoe3Parser:
                 assert self.call is not None
                 self.call.arguments = self.args
                 if self.stream_tools:
-                    out.append(Event("tool_args", text="}"))
-                out.append(Event("tool_end", call=self.call))
+                    out.append(Event("tool_args", text="}", call=self.call))
+                out.append(Event("tool_call", call=self.call))
                 self.call = None
                 self.calls_seen = True
                 self.state = "content"
@@ -154,7 +154,7 @@ class BailingMoe3Parser:
             if self.stream_tools:
                 piece = ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ":" + json.dumps(val, ensure_ascii=False)
                 self.first = False
-                out.append(Event("tool_args", text=piece))
+                out.append(Event("tool_args", text=piece, call=self.call))
             self.sub = "args"
             return True
         return False
