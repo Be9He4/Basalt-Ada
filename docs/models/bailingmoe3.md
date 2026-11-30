@@ -79,3 +79,19 @@ Phase 1 adds:
 
 - **Watchdog Telemetry:** `min_avail_ram=2.08 GiB`, `min_avail_commit=13.36 GiB`, `peak_vram=11895 MiB`, `peak_gpu_temp=57.2°C`, `peak_power=123.3 W`.
 - **Speedup vs Baseline (`5b3f76de`):** 32k decode jumped **7.33×** (`3.9 → 28.6 tok/s`, only `~0.12 ms/tok` per 1k context) and 32k prefill jumped **3.01×** (`58.4 → 175.6 tok/s`).
+
+## Phase 2 Results: Batched MoE & Dense `prefill::mmq` (`Ling-3.2-air-IQ1_M.basalt`)
+
+Phase 2 adds:
+- `PrefillMoe` (`src/models/bailingmoe3/prefill_moe.{hpp,cpp}`): `kPrefillChunk = 1024`, CSR expert counting sort, single `mmq::quantize` + `mmq::gather_q8`, double-buffered async `copy_stream_` staging, native `IQ1_M`/`IQ2_XS` int8 Tensor-Core `prefill::mmq` (with mixed `up_type != gu_type` handling), parallel `pread_all` for SSD-only experts, and Ryzen CPU pool offload for low-multiplicity (`<= 4` rows) RAM experts.
+- Single-matrix dense `prefill::mmq` (`n = 1`) in `linear_mm_raw` / `linear_mm_q8` with Q8_1 layout-aware activation reuse, attention/dense-FFN `kAttRows = 128` tiling, and dynamic `d_w16_` sizing.
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 12322.6 | 332.4 | 128 | 4682.1 | 27.3 | 69.1% |
+| 8192 | 4223 | 3969 | 10841.0 | 366.1 | 128 | 4658.7 | 27.5 | 71.4% |
+| 16384 | 8319 | 8065 | 21121.3 | 381.8 | 128 | 4807.7 | 26.6 | 55.8% |
+| 32768 | 16511 | 16257 | 38107.5 | 426.6 | 128 | 4308.7 | 29.7 | 85.5% |
+
+- **Watchdog Telemetry:** `min_avail_ram=4.55 GiB`, `min_avail_commit=15.36 GiB`, `peak_vram=11615 MiB`, `peak_gpu_temp=56.2°C`, `peak_power=128.6 W`.
+- **Speedup vs Baseline (`5b3f76de`):** 32k prefill jumped **7.30×** (`58.4 → 426.6 tok/s`), 16k prefill **4.14×** (`92.3 → 381.8 tok/s`), 8k prefill **3.05×** (`120.2 → 366.1 tok/s`), 4k prefill **2.90×** (`114.5 → 332.4 tok/s`).

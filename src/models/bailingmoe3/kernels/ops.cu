@@ -73,6 +73,24 @@ __global__ void __launch_bounds__(256) swiglu_clamped_kernel(const float* __rest
     }
 }
 
+__global__ void __launch_bounds__(256) swiglu_split_clamped_kernel(const float* __restrict__ gu,
+                                                                     float* __restrict__ out, int64_t n, int n_ff,
+                                                                     float limit) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t r = i / n_ff;
+        const int64_t j = i - r * n_ff;
+        const float* row = gu + r * (2 * (int64_t) n_ff);
+        const float g = row[j];
+        float sg = g / (1.0f + expf(-g));
+        float u = row[n_ff + j];
+        if (limit > 0.f) {
+            sg = fminf(sg, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        out[i] = sg * u;
+    }
+}
+
 __global__ void __launch_bounds__(256) mla_gate_mul_kernel(float* __restrict__ attn_out,
                                                              const float* __restrict__ gate_logits, int rows,
                                                              int n_heads, int head_dim) {
@@ -181,6 +199,25 @@ moe_combine_kernel(const float* __restrict__ routed, const float* __restrict__ w
     }
 }
 
+__global__ void __launch_bounds__(256)
+moe_combine_mapped_kernel(const float* __restrict__ pair_rows, const int32_t* __restrict__ pair_map,
+                          const float* __restrict__ weights, const float* __restrict__ shared,
+                          const float* __restrict__ residual, float* __restrict__ out, int rows, int top_k, int n_embd) {
+    const int64_t total = (int64_t) rows * n_embd;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (int64_t) gridDim.x * blockDim.x) {
+        const int r = (int) (idx / n_embd);
+        const int c = (int) (idx % n_embd);
+        float acc = (shared ? shared[idx] : 0.0f) + (residual ? residual[idx] : 0.0f);
+        const float* rw = weights + (size_t) r * top_k;
+        const int32_t* pm = pair_map + (size_t) r * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            const float wk = rw[k];
+            if (wk != 0.0f) acc = fmaf(wk, pair_rows[(size_t) pm[k] * n_embd + c], acc);
+        }
+        out[idx] = acc;
+    }
+}
+
 __global__ void __launch_bounds__(256) f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = __float2half_rn(src[i]);
@@ -214,6 +251,14 @@ void swiglu_clamped_f32(const float* gate, const float* up, float* out, int rows
     check("swiglu_clamped_f32");
 }
 
+void swiglu_split_clamped_f32(const float* gu, float* out, int rows, int n_ff, float limit, void* stream) {
+    const int64_t n = (int64_t) rows * n_ff;
+    if (n <= 0) return;
+    const int blocks = (int) std::min<int64_t>(4096, (n + 255) / 256);
+    swiglu_split_clamped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, out, n, n_ff, limit);
+    check("swiglu_split_clamped_f32");
+}
+
 void mla_gate_mul_f32(float* attn_out, const float* gate_logits, int rows, int n_heads, int head_dim, void* stream) {
     const int64_t n = (int64_t) rows * n_heads * head_dim;
     if (n <= 0) return;
@@ -242,6 +287,16 @@ void moe_combine_f32(const float* routed_rows, const float* weights, const float
     moe_combine_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(routed_rows, weights, shared, residual, out, rows,
                                                                 top_k, n_embd);
     check("moe_combine_f32");
+}
+
+void moe_combine_mapped_f32(const float* pair_rows, const int32_t* pair_map, const float* weights, const float* shared,
+                            const float* residual, float* out, int rows, int top_k, int n_embd, void* stream) {
+    const int64_t n = (int64_t) rows * n_embd;
+    if (n <= 0) return;
+    const int blocks = (int) std::min<int64_t>(4096, (n + 255) / 256);
+    moe_combine_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(pair_rows, pair_map, weights, shared, residual,
+                                                                       out, rows, top_k, n_embd);
+    check("moe_combine_mapped_f32");
 }
 
 void f32_to_f16(const float* src, void* dst, int64_t count, void* stream) {

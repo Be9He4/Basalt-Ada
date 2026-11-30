@@ -212,6 +212,87 @@ int main() {
         std::printf("  mla_head_major_ids(32, 16): PASS\n");
     }
 
+    // 4. swiglu_split_clamped_f32 parity (limit = 0 and limit = 7.0f)
+    for (float limit : {0.0f, 7.0f}) {
+        const int rows = 5, n_ff = 64;
+        std::vector<float> h_gu((size_t) rows * 2 * n_ff), h_out((size_t) rows * n_ff);
+        for (size_t i = 0; i < h_gu.size(); ++i) h_gu[i] = det_val((int64_t) i + 313) * 12.0f;
+        float *d_gu = nullptr, *d_out = nullptr;
+        cudaMalloc(&d_gu, h_gu.size() * sizeof(float));
+        cudaMalloc(&d_out, h_out.size() * sizeof(float));
+        cudaMemcpy(d_gu, h_gu.data(), h_gu.size() * sizeof(float), cudaMemcpyHostToDevice);
+        swiglu_split_clamped_f32(d_gu, d_out, rows, n_ff, limit, nullptr);
+        cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float max_err = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < n_ff; ++j) {
+                const float g = h_gu[(size_t) r * 2 * n_ff + j];
+                float sg = g / (1.0f + std::exp(-g));
+                float u = h_gu[(size_t) r * 2 * n_ff + n_ff + j];
+                if (limit > 0.0f) {
+                    sg = std::min(sg, limit);
+                    u = std::clamp(u, -limit, limit);
+                }
+                max_err = std::max(max_err, std::fabs(h_out[(size_t) r * n_ff + j] - sg * u));
+            }
+        }
+        cudaFree(d_gu); cudaFree(d_out);
+        if (max_err > 1e-5f || std::isnan(max_err)) {
+            std::fprintf(stderr, "FAIL swiglu_split_clamped_f32(limit=%g): max_err=%g\n", limit, max_err);
+            return 1;
+        }
+        std::printf("  swiglu_split_clamped_f32(limit=%g): max_err=%g PASS\n", limit, max_err);
+    }
+
+    // 5. moe_combine_mapped_f32 parity
+    {
+        const int rows = 4, top_k = 3, n_embd = 32;
+        const int n_pairs = rows * top_k;
+        std::vector<float> h_pr((size_t) n_pairs * n_embd), h_w((size_t) n_pairs);
+        std::vector<float> h_sh((size_t) rows * n_embd), h_res((size_t) rows * n_embd), h_out((size_t) rows * n_embd);
+        std::vector<int32_t> h_map(n_pairs);
+        for (int i = 0; i < n_pairs; ++i) h_map[i] = n_pairs - 1 - i;
+        for (size_t i = 0; i < h_pr.size(); ++i) h_pr[i] = det_val((int64_t) i + 501);
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = (i % 3 == 2) ? 0.0f : (0.3f + 0.1f * (float) i);
+        for (size_t i = 0; i < h_sh.size(); ++i) h_sh[i] = det_val((int64_t) i + 901);
+        for (size_t i = 0; i < h_res.size(); ++i) h_res[i] = det_val((int64_t) i + 1201);
+
+        float *d_pr = nullptr, *d_w = nullptr, *d_sh = nullptr, *d_res = nullptr, *d_out = nullptr;
+        int32_t* d_map = nullptr;
+        cudaMalloc(&d_pr, h_pr.size() * sizeof(float));
+        cudaMalloc(&d_map, h_map.size() * sizeof(int32_t));
+        cudaMalloc(&d_w, h_w.size() * sizeof(float));
+        cudaMalloc(&d_sh, h_sh.size() * sizeof(float));
+        cudaMalloc(&d_res, h_res.size() * sizeof(float));
+        cudaMalloc(&d_out, h_out.size() * sizeof(float));
+        cudaMemcpy(d_pr, h_pr.data(), h_pr.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_map, h_map.data(), h_map.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_res, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        moe_combine_mapped_f32(d_pr, d_map, d_w, d_sh, d_res, d_out, rows, top_k, n_embd, nullptr);
+        cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        float max_err = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < n_embd; ++c) {
+                float acc = h_sh[(size_t) r * n_embd + c] + h_res[(size_t) r * n_embd + c];
+                for (int k = 0; k < top_k; ++k) {
+                    const float wk = h_w[(size_t) r * top_k + k];
+                    if (wk != 0.0f) acc += wk * h_pr[(size_t) h_map[(size_t) r * top_k + k] * n_embd + c];
+                }
+                max_err = std::max(max_err, std::fabs(h_out[(size_t) r * n_embd + c] - acc));
+            }
+        }
+        cudaFree(d_pr); cudaFree(d_map); cudaFree(d_w); cudaFree(d_sh); cudaFree(d_res); cudaFree(d_out);
+        if (max_err > 1e-5f || std::isnan(max_err)) {
+            std::fprintf(stderr, "FAIL moe_combine_mapped_f32: max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("  moe_combine_mapped_f32: max_err=%g PASS\n", max_err);
+    }
+
     // 3. Tensor-Core prefill MLA parity (rows = 32; pos0 = 0, 512; fp8 & fp16)
     for (bool fp8 : {false, true}) {
         for (int pos0 : {0, 512}) {

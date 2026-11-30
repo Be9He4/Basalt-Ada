@@ -12,6 +12,7 @@ namespace basalt::models::bailingmoe3 {
 void rms_norm_f32(const float* x, const float* w, float* y, int rows, int dim, float eps, void* stream);
 void add_residual_f32(const float* a, const float* b, float* y, int64_t count, void* stream);
 void swiglu_clamped_f32(const float* gate, const float* up, float* out, int rows, int n_ff, float limit, void* stream);
+void swiglu_split_clamped_f32(const float* gu, float* out, int rows, int n_ff, float limit, void* stream);
 void mla_gate_mul_f32(float* attn_out, const float* gate_logits, int rows, int n_heads, int head_dim, void* stream);
 
 // ---- MoE routing & combine ---------------------------------------------------------------------------------------------
@@ -22,6 +23,9 @@ void group_router_select_f32(const float* logits, const float* bias, const unsig
 
 void moe_combine_f32(const float* routed_rows, const float* weights, const float* shared, const float* residual,
                      float* out, int rows, int top_k, int n_embd, void* stream);
+
+void moe_combine_mapped_f32(const float* pair_rows, const int32_t* pair_map, const float* weights, const float* shared,
+                            const float* residual, float* out, int rows, int top_k, int n_embd, void* stream);
 
 // ---- KDA (Kimi Delta Attention) ----------------------------------------------------------------------------------------
 

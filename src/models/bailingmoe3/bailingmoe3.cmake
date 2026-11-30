@@ -12,6 +12,7 @@ add_library(model_bailingmoe3 STATIC
   src/models/bailingmoe3/adapter.cpp
   src/models/bailingmoe3/pack.cpp
   src/models/bailingmoe3/model.cpp
+  src/models/bailingmoe3/prefill_moe.cpp
   src/models/bailingmoe3/session.cpp
 )
 target_include_directories(model_bailingmoe3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src

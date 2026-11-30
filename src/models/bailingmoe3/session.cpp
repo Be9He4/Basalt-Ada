@@ -2,8 +2,9 @@
 //   - 42 trunk layers: 35 KDA (causal conv1d + lower-bounded delta-rule recurrence) + 7 Gated MLA (absorbed KV)
 //   - 2 leading dense SwiGLU layers + 40 MoE layers (512 experts, group-limited sigmoid top-8, clamped SwiGLU, 1 shared)
 //   - Decode (<= 8 rows) via native_mmvq + ExpertTier (VRAM LRU + pinned RAM + CPU pool)
-//   - Prefill via chunked FP16 cuBLAS GEMMs + ExpertTier micro-windows
+//   - Prefill via prefill::mmq (dense + batched MoE up to 1024 rows) and sm_89 Tensor-Core MLA
 #include "models/bailingmoe3/session.hpp"
+#include "models/bailingmoe3/prefill_moe.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -30,7 +31,8 @@ namespace basalt::models::bailingmoe3 {
 namespace {
 
 constexpr int kMaxDecodeWindow = 8;
-constexpr int kChunkRows = 128;
+constexpr int kAttRows = 128;
+constexpr int kPrefillChunk = 1024;
 constexpr size_t kCublasWorkspace = 4ull << 20;
 
 bool ck(cudaError_t e, const char* what, std::string& err) {
@@ -117,16 +119,40 @@ public:
             }
         }
 
-        const size_t x_sz = (size_t) kChunkRows * (size_t) H;
-        const size_t di_sz = (size_t) kChunkRows * (size_t) DI;
-        const size_t ff_sz = (size_t) kChunkRows * (size_t) FF_MAX;
+        const size_t x_sz = (size_t) kPrefillChunk * (size_t) H;
+        const size_t di_sz = (size_t) kAttRows * (size_t) DI;
+        const size_t ff_sz = std::max((size_t) kAttRows * (size_t) FF_MAX,
+                                      (size_t) kPrefillChunk * (size_t) g_.n_ff_shexp);
         const size_t max_in = (size_t) std::max({H, DI, FF_MAX, NH * g_.v_head_dim});
-        const size_t max_w16 = std::max(
-            (size_t) std::max(H, FF_MAX) * (size_t) std::max({H, DI, FF_MAX, NH * QK_HEAD}),
-            (size_t) NH * (size_t) g_.kv_lora_rank * (size_t) std::max(g_.qk_nope_dim, g_.v_head_dim));
+        namespace mmq = basalt::prefill::mmq;
+
+        // Pre-load MMQ kernels and size d_w16_ only for tensors that actually fall back to dequant+cuBLAS.
+        size_t max_w16 = (size_t) NH * (size_t) g_.kv_lora_rank * (size_t) std::max(g_.qk_nope_dim, g_.v_head_dim);
+        for (const auto& [tname, tr] : m_.pack().tensors) {
+            if (tname == "token_embd.weight" || tname == "output.weight") continue;
+            if (tr.type == 0 || tr.type == 1 || tr.shape.size() < 2) continue;
+            if (tr.shape.size() == 3) {
+                const int64_t n_in = (int64_t) tr.shape[0];
+                const int64_t n_out = (int64_t) tr.shape[1];
+                if (mmq::built() && (n_in % 256) == 0 && mmq::fits(tr.type, n_out) &&
+                    mmq::read_past_bytes(tr.type, n_in) == 0) {
+                    if (mmq_loaded_.insert({tr.type, (int) n_out}).second) mmq::load(tr.type, n_out);
+                }
+                continue;
+            }
+            const int64_t n_in = (int64_t) tr.shape[0];
+            const int64_t n_out = (int64_t) tr.shape[1];
+            const bool mmq_ok = mmq::built() && (n_in % 256) == 0 && mmq::fits(tr.type, n_out) &&
+                                mmq::read_past_bytes(tr.type, n_in) == 0;
+            if (mmq_ok) {
+                if (mmq_loaded_.insert({tr.type, (int) n_out}).second) mmq::load(tr.type, n_out);
+            } else {
+                max_w16 = std::max(max_w16, (size_t) n_in * (size_t) n_out);
+            }
+        }
         const size_t max_x16 = std::max(
-            (size_t) kChunkRows * max_in,
-            (size_t) NH * (size_t) kChunkRows * (size_t) std::max(g_.qk_nope_dim, g_.kv_lora_rank));
+            (size_t) kAttRows * max_in,
+            (size_t) NH * (size_t) kAttRows * (size_t) std::max(g_.qk_nope_dim, g_.kv_lora_rank));
 
         if (!dalloc(d_x_, x_sz, "d_x", err) ||
             !dalloc(d_norm_, x_sz, "d_norm", err) ||
@@ -140,25 +166,25 @@ public:
             !dalloc(d_f_, di_sz, "d_f", err) ||
             !dalloc(d_g_, di_sz, "d_g", err) ||
             !dalloc(d_kda_out_, di_sz, "d_kda_out", err) ||
-            !dalloc(d_beta_raw_, (size_t) kChunkRows * (size_t) NH, "d_beta_raw", err) ||
-            !dalloc(d_beta_, (size_t) kChunkRows * (size_t) NH, "d_beta", err) ||
-            !dalloc(d_mla_q_all_, (size_t) kChunkRows * (size_t) NH * (size_t) QK_HEAD, "d_mla_q_all", err) ||
-            !dalloc(d_mla_kv_all_, (size_t) kChunkRows * (size_t) KV_FULL, "d_mla_kv_all", err) ||
-            !dalloc(d_mla_q_nope_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.qk_nope_dim, "d_mla_q_nope", err) ||
-            !dalloc(d_mla_q_nope_abs_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.kv_lora_rank, "d_mla_q_nope_abs", err) ||
-            !dalloc(d_mla_q_pe_, (size_t) kChunkRows * (size_t) NH * (size_t) g_.qk_rope_dim, "d_mla_q_pe", err) ||
-            !dalloc(d_mla_q_full_, (size_t) kChunkRows * (size_t) NH * (size_t) KV_FULL, "d_mla_q_full", err) ||
-            !dalloc(d_mla_ctx_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.kv_lora_rank, "d_mla_ctx", err) ||
-            !dalloc(d_mla_v_head_, (size_t) NH * (size_t) kChunkRows * (size_t) g_.v_head_dim, "d_mla_v_head", err) ||
-            !dalloc(d_mla_gate_, (size_t) kChunkRows * (size_t) NH, "d_mla_gate", err) ||
+            !dalloc(d_beta_raw_, (size_t) kAttRows * (size_t) NH, "d_beta_raw", err) ||
+            !dalloc(d_beta_, (size_t) kAttRows * (size_t) NH, "d_beta", err) ||
+            !dalloc(d_mla_q_all_, (size_t) kAttRows * (size_t) NH * (size_t) QK_HEAD, "d_mla_q_all", err) ||
+            !dalloc(d_mla_kv_all_, (size_t) kAttRows * (size_t) KV_FULL, "d_mla_kv_all", err) ||
+            !dalloc(d_mla_q_nope_, (size_t) NH * (size_t) kAttRows * (size_t) g_.qk_nope_dim, "d_mla_q_nope", err) ||
+            !dalloc(d_mla_q_nope_abs_, (size_t) NH * (size_t) kAttRows * (size_t) g_.kv_lora_rank, "d_mla_q_nope_abs", err) ||
+            !dalloc(d_mla_q_pe_, (size_t) kAttRows * (size_t) NH * (size_t) g_.qk_rope_dim, "d_mla_q_pe", err) ||
+            !dalloc(d_mla_q_full_, (size_t) kAttRows * (size_t) NH * (size_t) KV_FULL, "d_mla_q_full", err) ||
+            !dalloc(d_mla_ctx_, (size_t) NH * (size_t) kAttRows * (size_t) g_.kv_lora_rank, "d_mla_ctx", err) ||
+            !dalloc(d_mla_v_head_, (size_t) NH * (size_t) kAttRows * (size_t) g_.v_head_dim, "d_mla_v_head", err) ||
+            !dalloc(d_mla_gate_, (size_t) kAttRows * (size_t) NH, "d_mla_gate", err) ||
             !dalloc(d_ff_gate_, ff_sz, "d_ff_gate", err) ||
             !dalloc(d_ff_up_, ff_sz, "d_ff_up", err) ||
             !dalloc(d_ff_act_, ff_sz, "d_ff_act", err) ||
             !dalloc(d_shared_, x_sz, "d_shared", err) ||
-            !dalloc(d_router_logits_, (size_t) kChunkRows * (size_t) g_.n_expert, "d_router_logits", err) ||
-            !dalloc(d_ids_, (size_t) kChunkRows * (size_t) g_.n_used, "d_ids", err) ||
-            !dalloc(d_weights_, (size_t) kChunkRows * (size_t) g_.n_used, "d_weights", err) ||
-            !dalloc(d_routed_, (size_t) kChunkRows * (size_t) g_.n_used * (size_t) H, "d_routed", err) ||
+            !dalloc(d_router_logits_, (size_t) kPrefillChunk * (size_t) g_.n_expert, "d_router_logits", err) ||
+            !dalloc(d_ids_, (size_t) kPrefillChunk * (size_t) g_.n_used, "d_ids", err) ||
+            !dalloc(d_weights_, (size_t) kPrefillChunk * (size_t) g_.n_used, "d_weights", err) ||
+            !dalloc(d_routed_, (size_t) kMaxDecodeWindow * (size_t) g_.n_used * (size_t) H, "d_routed", err) ||
             !dalloc(d_logits_, (size_t) kMaxDecodeWindow * (size_t) g_.n_vocab, "d_logits", err) ||
             !dalloc(d_w16_, max_w16, "d_w16", err) ||
             !dalloc(d_x16_, max_x16, "d_x16", err) ||
@@ -173,14 +199,22 @@ public:
         if (!ck(cudaMalloc(&d_mla_scratch_, mla_sc), "d_mla_scratch", err)) return false;
         mla_attend_init_scratch(d_mla_scratch_, kMaxDecodeWindow, NH, stream_);
 
-        if (prefill::mmq::built()) {
-            const int max_head_rows = NH * kChunkRows;
-            const size_t mmq_xq_bytes = prefill::mmq::q8_bytes(max_head_rows, g_.kv_lora_rank);
+        if (mmq::built()) {
+            const int max_head_rows = NH * kAttRows;
+            const size_t mmq_xq_bytes = mmq::q8_bytes(max_head_rows, g_.kv_lora_rank);
+            const int max_dense_rows = std::max(kPrefillChunk, kAttRows);
+            const size_t dense_xq_bytes = mmq::q8_bytes(max_dense_rows, (int64_t) max_in);
             if (!ck(cudaMalloc(&d_mmq_xq_, mmq_xq_bytes), "d_mmq_xq", err) ||
                 !dalloc(d_heads_ids_, max_head_rows, "d_heads_ids", err) ||
-                !dalloc(d_heads_bounds_, NH + 1, "d_heads_bounds", err))
+                !dalloc(d_heads_bounds_, NH + 1, "d_heads_bounds", err) ||
+                !ck(cudaMalloc(&d_mmq_dense_xq_, dense_xq_bytes), "d_mmq_dense_xq", err) ||
+                !dalloc(d_mmq_dense_ids_, max_dense_rows, "d_mmq_dense_ids", err) ||
+                !dalloc(d_mmq_dense_bounds_, 2, "d_mmq_dense_bounds", err))
                 return false;
+            mmq::iota(d_mmq_dense_ids_, max_dense_rows, stream_);
         }
+
+        if (!prefill_moe_.init(m_, kPrefillChunk, err)) return false;
 
         const int dec_entries = kMaxDecodeWindow * g_.n_used;
         const size_t exp_scratch = kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp);
@@ -197,8 +231,8 @@ public:
             !dalloc(d_lp_out_, (size_t) kMaxDecodeWindow * kernels::kLogprobStride, "d_lp_out", err))
             return false;
 
-        h_emb_.resize((size_t) kChunkRows * (size_t) H);
-        h_ids_.resize((size_t) kChunkRows * (size_t) g_.n_used);
+        h_emb_.resize((size_t) kPrefillChunk * (size_t) H);
+        h_ids_.resize((size_t) kMaxDecodeWindow * (size_t) g_.n_used);
         h_grp_ptr_.resize((size_t) dec_entries);
         h_grp_start_.resize((size_t) dec_entries + 1);
         h_ent_dst_.resize((size_t) dec_entries);
@@ -362,12 +396,15 @@ public:
             return {model::Status::Refused, "bailingmoe3: prefill exceeds context"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
-        if (auto& st = m_.shared_tier(); st.tier) st.tier->forget_use();
+        if (auto& st = m_.shared_tier(); st.tier) {
+            st.tier->settle();
+            st.tier->forget_use();
+        }
 
         int done = 0;
         while (done < r.n_tokens) {
             if (r.stop && r.stop()) break;
-            const int take = std::min(kChunkRows, r.n_tokens - done);
+            const int take = std::min(kPrefillChunk, r.n_tokens - done);
             if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, err))
                 return {model::Status::Error, err};
             done += take;
@@ -398,8 +435,15 @@ private:
         return true;
     }
 
+    void set_dense_mmq_bounds(int rows) {
+        if (rows == last_dense_bounds_rows_) return;
+        const int32_t b[2] = {0, rows};
+        cudaMemcpyAsync(d_mmq_dense_bounds_, b, sizeof(b), cudaMemcpyHostToDevice, stream_);
+        last_dense_bounds_rows_ = rows;
+    }
+
     bool linear_mm_raw(int type, const void* w_ptr, const float* x, float* y, int rows, int n_in, int n_out,
-                       std::string& err) {
+                       std::string& err, bool reuse_xq = false) {
         const float one = 1.0f, zero = 0.0f;
         if (type == 0) {   // F32
             if (cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
@@ -430,6 +474,38 @@ private:
                 kernels::iq_mmvq(type, w_ptr, d_xq_, y, n_in, n_out, rows, stream_);
                 return true;
             }
+        } else {
+            namespace mmq = basalt::prefill::mmq;
+            if ((n_in % 256) == 0 && mmq::built() && mmq::fits(type, n_out) &&
+                mmq::read_past_bytes(type, n_in) == 0) {
+                if (mmq_loaded_.insert({type, n_out}).second) mmq::load(type, n_out);
+                const int layout = mmq_ds_layout(type);
+                if (!reuse_xq || x != mmq_xq_ptr_ || n_in != mmq_xq_cols_ || rows != mmq_xq_rows_ ||
+                    layout != mmq_xq_layout_) {
+                    mmq::quantize(x, nullptr, d_mmq_dense_xq_, type, n_in, n_in, rows, stream_);
+                    mmq_xq_ptr_ = x;
+                    mmq_xq_cols_ = n_in;
+                    mmq_xq_rows_ = rows;
+                    mmq_xq_layout_ = layout;
+                }
+                set_dense_mmq_bounds(rows);
+                mmq::Product p;
+                p.w = w_ptr;
+                p.type = type;
+                p.w_rows = n_out;
+                p.w_cols = n_in;
+                p.expert_bytes = mmq::matrix_bytes(type, n_out, n_in);
+                p.n = 1;
+                p.xq = d_mmq_dense_xq_;
+                p.bounds = d_mmq_dense_bounds_;
+                p.ids = d_mmq_dense_ids_;
+                p.total_rows = rows;
+                p.max_rows = rows;
+                p.dst = y;
+                p.ld_dst = n_out;
+                mmq_ctx_.run(p, stream_);
+                return true;
+            }
         }
         if (kernels::dequant_bf16_supported(type)) {
             kernels::dequant_f16(type, w_ptr, 0, n_out, n_in, d_w16_, stream_);
@@ -457,7 +533,7 @@ private:
         return linear_mm_raw(w->type, w->ptr, x, y, rows, n_in, n_out, err);
     }
 
-    // Fast path for decode rows <= 8 when caller already quantized `x` into `d_xq_`.
+    // Fast path when caller already quantized `x` into `d_xq_` (rows <= 8) or `d_mmq_dense_xq_` (rows > 8).
     bool linear_mm_q8(const DevTensor* w, const float* x, float* y, int rows, int n_in, int n_out, std::string& err) {
         if (!w || !w->ptr) {
             err = "bailingmoe3: missing tensor";
@@ -467,7 +543,7 @@ private:
             kernels::native_mmvq(w->type, w->ptr, d_xq_, y, n_in, n_out, rows, stream_);
             return true;
         }
-        return linear_mm_raw(w->type, w->ptr, x, y, rows, n_in, n_out, err);
+        return linear_mm_raw(w->type, w->ptr, x, y, rows, n_in, n_out, err, /*reuse_xq=*/true);
     }
 
     // Batched per-head projection: W[n_heads, n_out, n_in] * X[n_heads, rows, n_in] -> Y[n_heads, rows, n_out].
@@ -537,115 +613,140 @@ private:
         if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice, stream_),
                 "embed h2d", err))
             return false;
-        if (auto* tier = m_.shared_tier().tier.get()) tier->begin_token(rows);
+        if (rows <= kMaxDecodeWindow) {
+            if (auto* tier = m_.shared_tier().tier.get()) tier->begin_token(rows);
+        }
 
         for (int l = 0; l < g_.n_layers; ++l) {
             const DevTensor* attn_norm = m_.tensor(l, "attn_norm.weight");
             if (!attn_norm) { err = "bailingmoe3: missing attn_norm"; return false; }
-            rms_norm_f32(d_x_, (const float*) attn_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
-            if (rows <= kMaxDecodeWindow) kernels::native_quantize_q8_1(d_norm_, d_xq_, H, rows, stream_);
 
-            if (g_.is_kda(l)) {
-                auto& s = kda_[(size_t) l];
-                if (!linear_mm_q8(m_.tensor(l, "attn_q.weight"), d_norm_, d_q_, rows, H, DI, err) ||
-                    !linear_mm_q8(m_.tensor(l, "attn_k.weight"), d_norm_, d_k_, rows, H, DI, err) ||
-                    !linear_mm_q8(m_.tensor(l, "attn_v.weight"), d_norm_, d_v_, rows, H, DI, err) ||
-                    !linear_mm_q8(m_.tensor(l, "ssm_f_a.weight"), d_norm_, d_f_, rows, H, DI, err) ||
-                    !linear_mm(m_.tensor(l, "ssm_beta.weight"), d_norm_, d_beta_raw_, rows, H, NH, err) ||
-                    !linear_mm_q8(m_.tensor(l, "ssm_g_a.weight"), d_norm_, d_g_, rows, H, DI, err))
-                    return false;
+            // Attention sub-step: tiled in <= kAttRows (128) sub-chunks so prefill chunks up to 1024 stay lean on VRAM.
+            for (int a0 = 0; a0 < rows; a0 += kAttRows) {
+                const int aw = std::min(kAttRows, rows - a0);
+                float* x_sub = d_x_ + (size_t) a0 * H;
+                float* norm_sub = d_norm_ + (size_t) a0 * H;
+                float* res_sub = d_res_ + (size_t) a0 * H;
 
-                const DevTensor* cq = m_.tensor(l, "ssm_conv1d_q.weight");
-                const DevTensor* ck_t = m_.tensor(l, "ssm_conv1d_k.weight");
-                const DevTensor* cv = m_.tensor(l, "ssm_conv1d_v.weight");
-                const DevTensor* dt_b = m_.tensor(l, "ssm_dt.bias");
-                const DevTensor* ssm_a = m_.tensor(l, "ssm_a");
-                const DevTensor* ssm_norm = m_.tensor(l, "ssm_norm.weight");
-                if (!cq || !ck_t || !cv || !dt_b || !ssm_a || !ssm_norm) {
-                    err = "bailingmoe3: missing KDA weight";
-                    return false;
-                }
+                rms_norm_f32(x_sub, (const float*) attn_norm->ptr, norm_sub, aw, H, g_.rms_eps, stream_);
+                mmq_xq_ptr_ = nullptr;
+                if (aw <= kMaxDecodeWindow) kernels::native_quantize_q8_1(norm_sub, d_xq_, H, aw, stream_);
 
-                kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, rows, DI, g_.kda_conv, stream_);
-                kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, rows, DI, g_.kda_conv, stream_);
-                kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, rows, DI, g_.kda_conv, stream_);
+                if (g_.is_kda(l)) {
+                    auto& s = kda_[(size_t) l];
+                    if (!linear_mm_q8(m_.tensor(l, "attn_q.weight"), norm_sub, d_q_, aw, H, DI, err) ||
+                        !linear_mm_q8(m_.tensor(l, "attn_k.weight"), norm_sub, d_k_, aw, H, DI, err) ||
+                        !linear_mm_q8(m_.tensor(l, "attn_v.weight"), norm_sub, d_v_, aw, H, DI, err) ||
+                        !linear_mm_q8(m_.tensor(l, "ssm_f_a.weight"), norm_sub, d_f_, aw, H, DI, err) ||
+                        !linear_mm(m_.tensor(l, "ssm_beta.weight"), norm_sub, d_beta_raw_, aw, H, NH, err) ||
+                        !linear_mm_q8(m_.tensor(l, "ssm_g_a.weight"), norm_sub, d_g_, aw, H, DI, err))
+                        return false;
 
-                kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
-                             d_f_, d_beta_, rows, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
-                kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
-                                  rows, NH, g_.kda_head_dim, g_.rms_eps, stream_);
-                kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
-                                  rows, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                    const DevTensor* cq = m_.tensor(l, "ssm_conv1d_q.weight");
+                    const DevTensor* ck_t = m_.tensor(l, "ssm_conv1d_k.weight");
+                    const DevTensor* cv = m_.tensor(l, "ssm_conv1d_v.weight");
+                    const DevTensor* dt_b = m_.tensor(l, "ssm_dt.bias");
+                    const DevTensor* ssm_a = m_.tensor(l, "ssm_a");
+                    const DevTensor* ssm_norm = m_.tensor(l, "ssm_norm.weight");
+                    if (!cq || !ck_t || !cv || !dt_b || !ssm_a || !ssm_norm) {
+                        err = "bailingmoe3: missing KDA weight";
+                        return false;
+                    }
 
-                if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, d_res_, rows, DI, H, err)) return false;
-            } else {
-                auto& s = mla_[(size_t) l];
-                const int QK_HEAD = g_.qk_head_dim;
-                const int KV_FULL = g_.kv_lora_rank + g_.qk_rope_dim;
-                if (!linear_mm_q8(m_.tensor(l, "attn_kv_a_mqa.weight"), d_norm_, d_mla_kv_all_, rows, H, KV_FULL, err))
-                    return false;
-                if (const DevTensor* wq = m_.tensor(l, "attn_q.weight")) {
-                    if (!linear_mm_q8(wq, d_norm_, d_mla_q_all_, rows, H, NH * QK_HEAD, err)) return false;
+                    kda_conv1d_silu_w_f32(s.conv_q, d_q_, (const float*) cq->ptr, d_q2_, aw, DI, g_.kda_conv, stream_);
+                    kda_conv1d_silu_w_f32(s.conv_k, d_k_, (const float*) ck_t->ptr, d_k2_, aw, DI, g_.kda_conv, stream_);
+                    kda_conv1d_silu_w_f32(s.conv_v, d_v_, (const float*) cv->ptr, d_v2_, aw, DI, g_.kda_conv, stream_);
+
+                    kda_gate_f32(d_f_, (const float*) dt_b->ptr, (const float*) ssm_a->ptr, d_beta_raw_,
+                                 d_f_, d_beta_, aw, NH, g_.kda_head_dim, g_.kda_lower_bound, stream_);
+                    kda_recurrent_f32(d_q2_, d_k2_, d_v2_, d_f_, d_beta_, s.state, d_kda_out_,
+                                      aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+                    kda_norm_gate_f32(d_kda_out_, d_g_, (const float*) ssm_norm->ptr, d_q_,
+                                      aw, NH, g_.kda_head_dim, g_.rms_eps, stream_);
+
+                    if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, res_sub, aw, DI, H, err)) return false;
                 } else {
-                    const DevTensor* wqa = m_.tensor(l, "attn_q_a.weight");
-                    const DevTensor* wqan = m_.tensor(l, "attn_q_a_norm.weight");
-                    const DevTensor* wqb = m_.tensor(l, "attn_q_b.weight");
-                    if (!wqa || !wqan || !wqb) { err = "bailingmoe3: missing attn_q"; return false; }
-                    const int q_lora = (int) wqan->shape[0];
-                    if (!linear_mm_q8(wqa, d_norm_, d_q_, rows, H, q_lora, err)) return false;
-                    rms_norm_f32(d_q_, (const float*) wqan->ptr, d_k_, rows, q_lora, g_.rms_eps, stream_);
-                    if (!linear_mm(wqb, d_k_, d_mla_q_all_, rows, q_lora, NH * QK_HEAD, err)) return false;
+                    auto& s = mla_[(size_t) l];
+                    const int QK_HEAD = g_.qk_head_dim;
+                    const int KV_FULL = g_.kv_lora_rank + g_.qk_rope_dim;
+                    if (!linear_mm_q8(m_.tensor(l, "attn_kv_a_mqa.weight"), norm_sub, d_mla_kv_all_, aw, H, KV_FULL, err))
+                        return false;
+                    if (const DevTensor* wq = m_.tensor(l, "attn_q.weight")) {
+                        if (!linear_mm_q8(wq, norm_sub, d_mla_q_all_, aw, H, NH * QK_HEAD, err)) return false;
+                    } else {
+                        const DevTensor* wqa = m_.tensor(l, "attn_q_a.weight");
+                        const DevTensor* wqan = m_.tensor(l, "attn_q_a_norm.weight");
+                        const DevTensor* wqb = m_.tensor(l, "attn_q_b.weight");
+                        if (!wqa || !wqan || !wqb) { err = "bailingmoe3: missing attn_q"; return false; }
+                        const int q_lora = (int) wqan->shape[0];
+                        if (!linear_mm_q8(wqa, norm_sub, d_q_, aw, H, q_lora, err)) return false;
+                        rms_norm_f32(d_q_, (const float*) wqan->ptr, d_k_, aw, q_lora, g_.rms_eps, stream_);
+                        if (!linear_mm(wqb, d_k_, d_mla_q_all_, aw, q_lora, NH * QK_HEAD, err)) return false;
+                    }
+
+                    const DevTensor* kv_norm = m_.tensor(l, "attn_kv_a_norm.weight");
+                    const DevTensor* wk_b = m_.tensor(l, "attn_k_b.weight");
+                    const DevTensor* wv_b = m_.tensor(l, "attn_v_b.weight");
+                    const DevTensor* w_gate = m_.tensor(l, "attn_gate.weight");
+                    if (!kv_norm || !wk_b || !wv_b || !w_gate) {
+                        err = "bailingmoe3: missing MLA weight";
+                        return false;
+                    }
+
+                    mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
+                                             (int) (pos0 + a0), aw, NH, g_.qk_nope_dim, g_.qk_rope_dim,
+                                             g_.kv_lora_rank, g_.rope_theta, g_.rms_eps, d_mla_q_nope_, d_mla_q_pe_,
+                                             s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
+
+                    if (!heads_mm(wk_b, d_mla_q_nope_, d_mla_q_nope_abs_, NH, aw, g_.qk_nope_dim, g_.kv_lora_rank, err))
+                        return false;
+
+                    mla_assemble_q_f32(d_mla_q_nope_abs_, d_mla_q_pe_, d_mla_q_full_, aw, NH,
+                                       g_.kv_lora_rank, g_.qk_rope_dim, stream_);
+                    const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
+                    mla_attend_f32(d_mla_q_full_, s.kv_cache, (int) (pos0 + a0), aw, NH,
+                                   g_.kv_lora_rank, g_.qk_rope_dim, m_.context(), m_.cache_fp8(), attn_scale,
+                                   d_mla_ctx_, d_mla_scratch_, stream_);
+
+                    if (!heads_mm(wv_b, d_mla_ctx_, d_mla_v_head_, NH, aw, g_.kv_lora_rank, g_.v_head_dim, err))
+                        return false;
+
+                    mla_transpose_out_f32(d_mla_v_head_, d_q_, aw, NH, g_.v_head_dim, stream_);
+                    if (!linear_mm(w_gate, norm_sub, d_mla_gate_, aw, H, NH, err)) return false;
+                    mla_gate_mul_f32(d_q_, d_mla_gate_, aw, NH, g_.v_head_dim, stream_);
+                    if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, res_sub, aw, NH * g_.v_head_dim, H, err))
+                        return false;
                 }
 
-                const DevTensor* kv_norm = m_.tensor(l, "attn_kv_a_norm.weight");
-                const DevTensor* wk_b = m_.tensor(l, "attn_k_b.weight");
-                const DevTensor* wv_b = m_.tensor(l, "attn_v_b.weight");
-                const DevTensor* w_gate = m_.tensor(l, "attn_gate.weight");
-                if (!kv_norm || !wk_b || !wv_b || !w_gate) {
-                    err = "bailingmoe3: missing MLA weight";
-                    return false;
-                }
-
-                mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr, (int) pos0, rows,
-                                         NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
-                                         d_mla_q_nope_, d_mla_q_pe_, s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
-
-                if (!heads_mm(wk_b, d_mla_q_nope_, d_mla_q_nope_abs_, NH, rows, g_.qk_nope_dim, g_.kv_lora_rank, err))
-                    return false;
-
-                mla_assemble_q_f32(d_mla_q_nope_abs_, d_mla_q_pe_, d_mla_q_full_, rows, NH,
-                                   g_.kv_lora_rank, g_.qk_rope_dim, stream_);
-                const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
-                mla_attend_f32(d_mla_q_full_, s.kv_cache, (int) pos0, rows, NH,
-                               g_.kv_lora_rank, g_.qk_rope_dim, m_.context(), m_.cache_fp8(), attn_scale,
-                               d_mla_ctx_, d_mla_scratch_, stream_);
-
-                if (!heads_mm(wv_b, d_mla_ctx_, d_mla_v_head_, NH, rows, g_.kv_lora_rank, g_.v_head_dim, err))
-                    return false;
-
-                mla_transpose_out_f32(d_mla_v_head_, d_q_, rows, NH, g_.v_head_dim, stream_);
-                if (!linear_mm(w_gate, d_norm_, d_mla_gate_, rows, H, NH, err)) return false;
-                mla_gate_mul_f32(d_q_, d_mla_gate_, rows, NH, g_.v_head_dim, stream_);
-                if (!linear_mm(m_.tensor(l, "attn_output.weight"), d_q_, d_res_, rows, NH * g_.v_head_dim, H, err))
-                    return false;
+                add_residual_f32(x_sub, res_sub, x_sub, (int64_t) aw * H, stream_);
             }
-
-            add_residual_f32(d_x_, d_res_, d_x_, (int64_t) rows * H, stream_);
 
             const DevTensor* ffn_norm = m_.tensor(l, "ffn_norm.weight");
             if (!ffn_norm) { err = "bailingmoe3: missing ffn_norm"; return false; }
-            rms_norm_f32(d_x_, (const float*) ffn_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
-            if (rows <= kMaxDecodeWindow) kernels::native_quantize_q8_1(d_norm_, d_xq_, H, rows, stream_);
 
             if (g_.is_dense(l)) {
-                if (!linear_mm_q8(m_.tensor(l, "ffn_gate.weight"), d_norm_, d_ff_gate_, rows, H, g_.n_ff, err) ||
-                    !linear_mm_q8(m_.tensor(l, "ffn_up.weight"), d_norm_, d_ff_up_, rows, H, g_.n_ff, err))
-                    return false;
-                swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, rows, g_.n_ff, 0.0f, stream_);
-                if (!linear_mm(m_.tensor(l, "ffn_down.weight"), d_ff_act_, d_res_, rows, g_.n_ff, H, err))
-                    return false;
-                add_residual_f32(d_x_, d_res_, d_x_, (int64_t) rows * H, stream_);
+                for (int f0 = 0; f0 < rows; f0 += kAttRows) {
+                    const int fw = std::min(kAttRows, rows - f0);
+                    float* x_sub = d_x_ + (size_t) f0 * H;
+                    float* norm_sub = d_norm_ + (size_t) f0 * H;
+                    float* res_sub = d_res_ + (size_t) f0 * H;
+
+                    rms_norm_f32(x_sub, (const float*) ffn_norm->ptr, norm_sub, fw, H, g_.rms_eps, stream_);
+                    mmq_xq_ptr_ = nullptr;
+                    if (fw <= kMaxDecodeWindow) kernels::native_quantize_q8_1(norm_sub, d_xq_, H, fw, stream_);
+
+                    if (!linear_mm_q8(m_.tensor(l, "ffn_gate.weight"), norm_sub, d_ff_gate_, fw, H, g_.n_ff, err) ||
+                        !linear_mm_q8(m_.tensor(l, "ffn_up.weight"), norm_sub, d_ff_up_, fw, H, g_.n_ff, err))
+                        return false;
+                    swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, fw, g_.n_ff, 0.0f, stream_);
+                    if (!linear_mm(m_.tensor(l, "ffn_down.weight"), d_ff_act_, res_sub, fw, g_.n_ff, H, err))
+                        return false;
+                    add_residual_f32(x_sub, res_sub, x_sub, (int64_t) fw * H, stream_);
+                }
             } else {
+                rms_norm_f32(d_x_, (const float*) ffn_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+                mmq_xq_ptr_ = nullptr;
+                if (rows <= kMaxDecodeWindow) kernels::native_quantize_q8_1(d_norm_, d_xq_, H, rows, stream_);
                 if (!run_moe_layer(l, rows, err)) return false;
             }
         }
@@ -655,6 +756,7 @@ private:
             const DevTensor* out_w = m_.tensor("output.weight");
             if (!out_norm || !out_w) { err = "bailingmoe3: missing output weights"; return false; }
             rms_norm_f32(d_x_, (const float*) out_norm->ptr, d_norm_, rows, H, g_.rms_eps, stream_);
+            mmq_xq_ptr_ = nullptr;
             if (!linear_mm(out_w, d_norm_, d_logits_, rows, H, g_.n_vocab, err)) return false;
         }
         return true;
@@ -684,6 +786,10 @@ private:
         swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, rows, g_.n_ff_shexp, sh_clamp, stream_);
         if (!linear_mm(m_.tensor(l, "ffn_down_shexp.weight"), d_ff_act_, d_shared_, rows, g_.n_ff_shexp, H, err))
             return false;
+
+        if (rows > kMaxDecodeWindow && prefill_moe_.can_run(l)) {
+            return prefill_moe_.run(l, rows, d_norm_, d_ids_, d_weights_, d_shared_, d_x_, stream_, mmq_ctx_, err);
+        }
 
         // Routed experts via ExpertTier in micro-windows of <= 8 rows
         if (!ck(cudaMemcpyAsync(h_ids_.data(), d_ids_, (size_t) rows * K * sizeof(int32_t),
@@ -877,6 +983,10 @@ private:
         dfree(d_mmq_xq_);
         dfree(d_heads_ids_);
         dfree(d_heads_bounds_);
+        dfree(d_mmq_dense_xq_);
+        dfree(d_mmq_dense_ids_);
+        dfree(d_mmq_dense_bounds_);
+        prefill_moe_.release();
         dfree(cublas_ws_);
         if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
         if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
@@ -948,8 +1058,17 @@ private:
     void* d_mmq_xq_ = nullptr;
     int32_t* d_heads_ids_ = nullptr;
     int32_t* d_heads_bounds_ = nullptr;
+    void* d_mmq_dense_xq_ = nullptr;
+    int32_t* d_mmq_dense_ids_ = nullptr;
+    int32_t* d_mmq_dense_bounds_ = nullptr;
+    int last_dense_bounds_rows_ = -1;
+    const float* mmq_xq_ptr_ = nullptr;
+    int mmq_xq_cols_ = 0;
+    int mmq_xq_rows_ = 0;
+    int mmq_xq_layout_ = -1;
     prefill::mmq::Context mmq_ctx_;
     std::set<std::pair<int, int>> mmq_loaded_;
+    PrefillMoe prefill_moe_;
 
     int last_window_n_ = 0;
     int history_len_ = 0;
