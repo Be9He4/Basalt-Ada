@@ -9,6 +9,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -66,6 +67,203 @@ struct KdaLayerState {
 struct MlaLayerState {
     void* kv_cache = nullptr;
     size_t kv_bytes = 0;
+};
+
+struct ActBufs {
+    float* x = nullptr;
+    float* norm = nullptr;
+    float* res = nullptr;
+    float* shared = nullptr;
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* q2 = nullptr;
+    float* k2 = nullptr;
+    float* v2 = nullptr;
+    float* f = nullptr;
+    float* g = nullptr;
+    float* kda_out = nullptr;
+    float* beta_raw = nullptr;
+    float* beta = nullptr;
+
+    float* mla_q_all = nullptr;
+    float* mla_kv_all = nullptr;
+    float* mla_q_nope = nullptr;
+    float* mla_q_nope_abs = nullptr;
+    float* mla_q_pe = nullptr;
+    float* mla_q_full = nullptr;
+    float* mla_ctx = nullptr;
+    float* mla_v_head = nullptr;
+    float* mla_gate = nullptr;
+
+    float* ff_gate = nullptr;
+    float* ff_up = nullptr;
+    float* ff_act = nullptr;
+    float* router_logits = nullptr;
+    int32_t* ids = nullptr;
+    float* weights = nullptr;
+    uint16_t* x16 = nullptr;
+
+    void* mmq_xq = nullptr;
+    int32_t* heads_ids = nullptr;
+    int32_t* heads_bounds = nullptr;
+    void* mmq_dense_xq = nullptr;
+    int32_t* mmq_dense_ids = nullptr;
+    int32_t* mmq_dense_bounds = nullptr;
+
+    static uint64_t bytes(const Geometry& g, int chunk_rows, int att_rows, size_t max_in, bool with_mmq) {
+        const int H = g.n_embd;
+        const int NH = g.n_heads;
+        const int DI = NH * g.kda_head_dim;
+        const int QK_HEAD = g.qk_head_dim;
+        const int KV_FULL = g.kv_lora_rank + g.qk_rope_dim;
+        const int FF_MAX = std::max({g.n_ff, g.n_ff_exp, g.n_ff_shexp});
+
+        const size_t x_sz = (size_t) chunk_rows * (size_t) H;
+        const size_t di_sz = (size_t) att_rows * (size_t) DI;
+        const size_t ff_sz = std::max((size_t) att_rows * (size_t) FF_MAX,
+                                      (size_t) chunk_rows * (size_t) g.n_ff_shexp);
+        const size_t max_x16 = std::max(
+            (size_t) att_rows * max_in,
+            (size_t) NH * (size_t) att_rows * (size_t) std::max(g.qk_nope_dim, g.kv_lora_rank));
+
+        uint64_t b = 0;
+        b += 4ull * x_sz * sizeof(float);
+        b += 9ull * di_sz * sizeof(float);
+        b += 2ull * (size_t) att_rows * (size_t) NH * sizeof(float);
+        b += (size_t) att_rows * (size_t) NH * (size_t) QK_HEAD * sizeof(float);
+        b += (size_t) att_rows * (size_t) KV_FULL * sizeof(float);
+        b += (size_t) NH * (size_t) att_rows * (size_t) g.qk_nope_dim * sizeof(float);
+        b += (size_t) NH * (size_t) att_rows * (size_t) g.kv_lora_rank * sizeof(float);
+        b += (size_t) att_rows * (size_t) NH * (size_t) g.qk_rope_dim * sizeof(float);
+        b += (size_t) att_rows * (size_t) NH * (size_t) KV_FULL * sizeof(float);
+        b += (size_t) NH * (size_t) att_rows * (size_t) g.kv_lora_rank * sizeof(float);
+        b += (size_t) NH * (size_t) att_rows * (size_t) g.v_head_dim * sizeof(float);
+        b += (size_t) att_rows * (size_t) NH * sizeof(float);
+        b += 3ull * ff_sz * sizeof(float);
+        b += (size_t) chunk_rows * (size_t) g.n_expert * sizeof(float);
+        b += (size_t) chunk_rows * (size_t) g.n_used * (sizeof(int32_t) + sizeof(float));
+        b += max_x16 * sizeof(uint16_t);
+        if (with_mmq && basalt::prefill::mmq::built()) {
+            const int max_head_rows = NH * att_rows;
+            const int max_dense_rows = std::max(chunk_rows, att_rows);
+            b += basalt::prefill::mmq::q8_bytes(max_head_rows, g.kv_lora_rank);
+            b += (size_t) max_head_rows * sizeof(int32_t) + (size_t) (NH + 1) * sizeof(int32_t);
+            b += basalt::prefill::mmq::q8_bytes(max_dense_rows, (int64_t) max_in);
+            b += (size_t) max_dense_rows * sizeof(int32_t) + 2ull * sizeof(int32_t);
+        }
+        return b;
+    }
+
+    bool init(const Geometry& geo, int chunk_rows, int att_rows, size_t max_in, bool with_mmq, cudaStream_t stream,
+              std::string& err) {
+        release();
+        const int H = geo.n_embd;
+        const int NH = geo.n_heads;
+        const int DI = NH * geo.kda_head_dim;
+        const int QK_HEAD = geo.qk_head_dim;
+        const int KV_FULL = geo.kv_lora_rank + geo.qk_rope_dim;
+        const int FF_MAX = std::max({geo.n_ff, geo.n_ff_exp, geo.n_ff_shexp});
+
+        const size_t x_sz = (size_t) chunk_rows * (size_t) H;
+        const size_t di_sz = (size_t) att_rows * (size_t) DI;
+        const size_t ff_sz = std::max((size_t) att_rows * (size_t) FF_MAX,
+                                      (size_t) chunk_rows * (size_t) geo.n_ff_shexp);
+        const size_t max_x16 = std::max(
+            (size_t) att_rows * max_in,
+            (size_t) NH * (size_t) att_rows * (size_t) std::max(geo.qk_nope_dim, geo.kv_lora_rank));
+
+        if (!dalloc(x, x_sz, "act x", err) ||
+            !dalloc(norm, x_sz, "act norm", err) ||
+            !dalloc(res, x_sz, "act res", err) ||
+            !dalloc(shared, x_sz, "act shared", err) ||
+            !dalloc(q, di_sz, "act q", err) ||
+            !dalloc(k, di_sz, "act k", err) ||
+            !dalloc(v, di_sz, "act v", err) ||
+            !dalloc(q2, di_sz, "act q2", err) ||
+            !dalloc(k2, di_sz, "act k2", err) ||
+            !dalloc(v2, di_sz, "act v2", err) ||
+            !dalloc(f, di_sz, "act f", err) ||
+            !dalloc(g, di_sz, "act g", err) ||
+            !dalloc(kda_out, di_sz, "act kda_out", err) ||
+            !dalloc(beta_raw, (size_t) att_rows * (size_t) NH, "act beta_raw", err) ||
+            !dalloc(beta, (size_t) att_rows * (size_t) NH, "act beta", err) ||
+            !dalloc(mla_q_all, (size_t) att_rows * (size_t) NH * (size_t) QK_HEAD, "act mla_q_all", err) ||
+            !dalloc(mla_kv_all, (size_t) att_rows * (size_t) KV_FULL, "act mla_kv_all", err) ||
+            !dalloc(mla_q_nope, (size_t) NH * (size_t) att_rows * (size_t) geo.qk_nope_dim, "act mla_q_nope", err) ||
+            !dalloc(mla_q_nope_abs, (size_t) NH * (size_t) att_rows * (size_t) geo.kv_lora_rank, "act mla_q_nope_abs", err) ||
+            !dalloc(mla_q_pe, (size_t) att_rows * (size_t) NH * (size_t) geo.qk_rope_dim, "act mla_q_pe", err) ||
+            !dalloc(mla_q_full, (size_t) att_rows * (size_t) NH * (size_t) KV_FULL, "act mla_q_full", err) ||
+            !dalloc(mla_ctx, (size_t) NH * (size_t) att_rows * (size_t) geo.kv_lora_rank, "act mla_ctx", err) ||
+            !dalloc(mla_v_head, (size_t) NH * (size_t) att_rows * (size_t) geo.v_head_dim, "act mla_v_head", err) ||
+            !dalloc(mla_gate, (size_t) att_rows * (size_t) NH, "act mla_gate", err) ||
+            !dalloc(ff_gate, ff_sz, "act ff_gate", err) ||
+            !dalloc(ff_up, ff_sz, "act ff_up", err) ||
+            !dalloc(ff_act, ff_sz, "act ff_act", err) ||
+            !dalloc(router_logits, (size_t) chunk_rows * (size_t) geo.n_expert, "act router_logits", err) ||
+            !dalloc(ids, (size_t) chunk_rows * (size_t) geo.n_used, "act ids", err) ||
+            !dalloc(weights, (size_t) chunk_rows * (size_t) geo.n_used, "act weights", err) ||
+            !dalloc(x16, max_x16, "act x16", err)) {
+            release();
+            return false;
+        }
+        if (with_mmq && basalt::prefill::mmq::built()) {
+            namespace mmq = basalt::prefill::mmq;
+            const int max_head_rows = NH * att_rows;
+            const int max_dense_rows = std::max(chunk_rows, att_rows);
+            if (!ck(cudaMalloc(&mmq_xq, mmq::q8_bytes(max_head_rows, geo.kv_lora_rank)), "act mmq_xq", err) ||
+                !dalloc(heads_ids, max_head_rows, "act heads_ids", err) ||
+                !dalloc(heads_bounds, NH + 1, "act heads_bounds", err) ||
+                !ck(cudaMalloc(&mmq_dense_xq, mmq::q8_bytes(max_dense_rows, (int64_t) max_in)), "act mmq_dense_xq", err) ||
+                !dalloc(mmq_dense_ids, max_dense_rows, "act mmq_dense_ids", err) ||
+                !dalloc(mmq_dense_bounds, 2, "act mmq_dense_bounds", err)) {
+                release();
+                return false;
+            }
+            mmq::iota(mmq_dense_ids, max_dense_rows, stream);
+        }
+        return true;
+    }
+
+    void release() {
+        dfree(x);
+        dfree(norm);
+        dfree(res);
+        dfree(shared);
+        dfree(q);
+        dfree(k);
+        dfree(v);
+        dfree(q2);
+        dfree(k2);
+        dfree(v2);
+        dfree(f);
+        dfree(g);
+        dfree(kda_out);
+        dfree(beta_raw);
+        dfree(beta);
+        dfree(mla_q_all);
+        dfree(mla_kv_all);
+        dfree(mla_q_nope);
+        dfree(mla_q_nope_abs);
+        dfree(mla_q_pe);
+        dfree(mla_q_full);
+        dfree(mla_ctx);
+        dfree(mla_v_head);
+        dfree(mla_gate);
+        dfree(ff_gate);
+        dfree(ff_up);
+        dfree(ff_act);
+        dfree(router_logits);
+        dfree(ids);
+        dfree(weights);
+        dfree(x16);
+        dfree(mmq_xq);
+        dfree(heads_ids);
+        dfree(heads_bounds);
+        dfree(mmq_dense_xq);
+        dfree(mmq_dense_ids);
+        dfree(mmq_dense_bounds);
+    }
 };
 
 class BailingMoe3Session final : public model::ModelSession {
@@ -134,11 +332,8 @@ public:
             kv_bytes_ += (int64_t) zha_.device_bytes();
         }
 
-        const size_t x_sz = (size_t) kPrefillChunk * (size_t) H;
-        const size_t di_sz = (size_t) kAttRows * (size_t) DI;
-        const size_t ff_sz = std::max((size_t) kAttRows * (size_t) FF_MAX,
-                                      (size_t) kPrefillChunk * (size_t) g_.n_ff_shexp);
         const size_t max_in = (size_t) std::max({H, DI, FF_MAX, NH * g_.v_head_dim});
+        max_in_ = max_in;
         namespace mmq = basalt::prefill::mmq;
 
         // Pre-load MMQ kernels and size d_w16_ only for tensors that actually fall back to dequant+cuBLAS.
@@ -165,47 +360,15 @@ public:
                 max_w16 = std::max(max_w16, (size_t) n_in * (size_t) n_out);
             }
         }
-        const size_t max_x16 = std::max(
-            (size_t) kAttRows * max_in,
-            (size_t) NH * (size_t) kAttRows * (size_t) std::max(g_.qk_nope_dim, g_.kv_lora_rank));
 
-        if (!dalloc(d_x_, x_sz, "d_x", err) ||
-            !dalloc(d_norm_, x_sz, "d_norm", err) ||
-            !dalloc(d_res_, x_sz, "d_res", err) ||
-            !dalloc(d_q_, di_sz, "d_q", err) ||
-            !dalloc(d_k_, di_sz, "d_k", err) ||
-            !dalloc(d_v_, di_sz, "d_v", err) ||
-            !dalloc(d_q2_, di_sz, "d_q2", err) ||
-            !dalloc(d_k2_, di_sz, "d_k2", err) ||
-            !dalloc(d_v2_, di_sz, "d_v2", err) ||
-            !dalloc(d_f_, di_sz, "d_f", err) ||
-            !dalloc(d_g_, di_sz, "d_g", err) ||
-            !dalloc(d_kda_out_, di_sz, "d_kda_out", err) ||
-            !dalloc(d_beta_raw_, (size_t) kAttRows * (size_t) NH, "d_beta_raw", err) ||
-            !dalloc(d_beta_, (size_t) kAttRows * (size_t) NH, "d_beta", err) ||
-            !dalloc(d_mla_q_all_, (size_t) kAttRows * (size_t) NH * (size_t) QK_HEAD, "d_mla_q_all", err) ||
-            !dalloc(d_mla_kv_all_, (size_t) kAttRows * (size_t) KV_FULL, "d_mla_kv_all", err) ||
-            !dalloc(d_mla_q_nope_, (size_t) NH * (size_t) kAttRows * (size_t) g_.qk_nope_dim, "d_mla_q_nope", err) ||
-            !dalloc(d_mla_q_nope_abs_, (size_t) NH * (size_t) kAttRows * (size_t) g_.kv_lora_rank, "d_mla_q_nope_abs", err) ||
-            !dalloc(d_mla_q_pe_, (size_t) kAttRows * (size_t) NH * (size_t) g_.qk_rope_dim, "d_mla_q_pe", err) ||
-            !dalloc(d_mla_q_full_, (size_t) kAttRows * (size_t) NH * (size_t) KV_FULL, "d_mla_q_full", err) ||
-            !dalloc(d_mla_ctx_, (size_t) NH * (size_t) kAttRows * (size_t) g_.kv_lora_rank, "d_mla_ctx", err) ||
-            !dalloc(d_mla_v_head_, (size_t) NH * (size_t) kAttRows * (size_t) g_.v_head_dim, "d_mla_v_head", err) ||
-            !dalloc(d_mla_gate_, (size_t) kAttRows * (size_t) NH, "d_mla_gate", err) ||
-            !dalloc(d_ff_gate_, ff_sz, "d_ff_gate", err) ||
-            !dalloc(d_ff_up_, ff_sz, "d_ff_up", err) ||
-            !dalloc(d_ff_act_, ff_sz, "d_ff_act", err) ||
-            !dalloc(d_shared_, x_sz, "d_shared", err) ||
-            !dalloc(d_router_logits_, (size_t) kPrefillChunk * (size_t) g_.n_expert, "d_router_logits", err) ||
-            !dalloc(d_ids_, (size_t) kPrefillChunk * (size_t) g_.n_used, "d_ids", err) ||
-            !dalloc(d_weights_, (size_t) kPrefillChunk * (size_t) g_.n_used, "d_weights", err) ||
+        if (!dec_bufs_.init(g_, kMaxDecodeWindow, kMaxDecodeWindow, max_in_, false, stream_, err) ||
             !dalloc(d_routed_, (size_t) kMaxDecodeWindow * (size_t) g_.n_used * (size_t) H, "d_routed", err) ||
             !dalloc(d_logits_, (size_t) kMaxDecodeWindow * (size_t) g_.n_vocab, "d_logits", err) ||
             !dalloc(d_w16_, max_w16, "d_w16", err) ||
-            !dalloc(d_x16_, max_x16, "d_x16", err) ||
             !dalloc(d_picks_, kMaxDecodeWindow, "d_picks", err) ||
             !dalloc(d_bias_, g_.n_vocab, "d_bias", err))
             return false;
+        bind_bufs(dec_bufs_);
 
         const size_t q8_bytes = kernels::native_q8_1_bytes((int) max_in, kMaxDecodeWindow);
         if (!ck(cudaMalloc(&d_xq_, q8_bytes), "d_xq", err)) return false;
@@ -214,22 +377,10 @@ public:
         if (!ck(cudaMalloc(&d_mla_scratch_, mla_sc), "d_mla_scratch", err)) return false;
         mla_attend_init_scratch(d_mla_scratch_, kMaxDecodeWindow, NH, stream_);
 
-        if (mmq::built()) {
-            const int max_head_rows = NH * kAttRows;
-            const size_t mmq_xq_bytes = mmq::q8_bytes(max_head_rows, g_.kv_lora_rank);
-            const int max_dense_rows = std::max(kPrefillChunk, kAttRows);
-            const size_t dense_xq_bytes = mmq::q8_bytes(max_dense_rows, (int64_t) max_in);
-            if (!ck(cudaMalloc(&d_mmq_xq_, mmq_xq_bytes), "d_mmq_xq", err) ||
-                !dalloc(d_heads_ids_, max_head_rows, "d_heads_ids", err) ||
-                !dalloc(d_heads_bounds_, NH + 1, "d_heads_bounds", err) ||
-                !ck(cudaMalloc(&d_mmq_dense_xq_, dense_xq_bytes), "d_mmq_dense_xq", err) ||
-                !dalloc(d_mmq_dense_ids_, max_dense_rows, "d_mmq_dense_ids", err) ||
-                !dalloc(d_mmq_dense_bounds_, 2, "d_mmq_dense_bounds", err))
-                return false;
-            mmq::iota(d_mmq_dense_ids_, max_dense_rows, stream_);
-        }
-
-        if (!prefill_moe_.init(m_, kPrefillChunk, err)) return false;
+        if (!prefill_moe_.init_host(m_, kPrefillChunk, err)) return false;
+        prompt_bytes_ = ActBufs::bytes(g_, kPrefillChunk, kAttRows, max_in_, true) +
+                        prefill_moe_.device_bytes() + zha_.prompt_wk_bytes();
+        growth_bytes_ = zha_.max_sum_growth_bytes();
 
         const int dec_entries = kMaxDecodeWindow * g_.n_used;
         const size_t exp_scratch = kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp);
@@ -258,6 +409,8 @@ public:
 
     int max_window() const override { return kMaxDecodeWindow; }
     int64_t kv_bytes() const override { return kv_bytes_; }
+    uint64_t prompt_bytes() const { return prompt_bytes_; }
+    uint64_t growth_bytes() const { return growth_bytes_; }
 
     size_t running_bytes() const override {
         size_t tot = 0;
@@ -369,7 +522,7 @@ public:
             return {model::Status::Refused, "bailingmoe3: context limit reached"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
-        if (zha_.enabled()) zha_.release_prompt_wk(stream_);
+        release_prompt(/*regrow=*/true);
 
         if (!forward_rows(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, err))
             return {model::Status::Error, err};
@@ -412,6 +565,7 @@ public:
             return {model::Status::Refused, "bailingmoe3: prefill exceeds context"};
         std::string err;
         if (r.pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (r.n_tokens > kMaxDecodeWindow && !acquire_prompt(err)) return {model::Status::Error, err};
         if (auto& st = m_.shared_tier(); st.tier) {
             st.tier->settle();
             st.tier->forget_use();
@@ -441,7 +595,104 @@ private:
                 return false;
         }
         if (zha_.enabled()) zha_.reset_state(stream_);
+        if (prompt_acquired_) release_prompt(/*regrow=*/true);
         return true;
+    }
+
+    void bind_bufs(const ActBufs& b) {
+        d_x_ = b.x;
+        d_norm_ = b.norm;
+        d_res_ = b.res;
+        d_shared_ = b.shared;
+        d_q_ = b.q;
+        d_k_ = b.k;
+        d_v_ = b.v;
+        d_q2_ = b.q2;
+        d_k2_ = b.k2;
+        d_v2_ = b.v2;
+        d_f_ = b.f;
+        d_g_ = b.g;
+        d_kda_out_ = b.kda_out;
+        d_beta_raw_ = b.beta_raw;
+        d_beta_ = b.beta;
+        d_mla_q_all_ = b.mla_q_all;
+        d_mla_kv_all_ = b.mla_kv_all;
+        d_mla_q_nope_ = b.mla_q_nope;
+        d_mla_q_nope_abs_ = b.mla_q_nope_abs;
+        d_mla_q_pe_ = b.mla_q_pe;
+        d_mla_q_full_ = b.mla_q_full;
+        d_mla_ctx_ = b.mla_ctx;
+        d_mla_v_head_ = b.mla_v_head;
+        d_mla_gate_ = b.mla_gate;
+        d_ff_gate_ = b.ff_gate;
+        d_ff_up_ = b.ff_up;
+        d_ff_act_ = b.ff_act;
+        d_router_logits_ = b.router_logits;
+        d_ids_ = b.ids;
+        d_weights_ = b.weights;
+        d_x16_ = b.x16;
+        d_mmq_xq_ = b.mmq_xq;
+        d_heads_ids_ = b.heads_ids;
+        d_heads_bounds_ = b.heads_bounds;
+        d_mmq_dense_xq_ = b.mmq_dense_xq;
+        d_mmq_dense_ids_ = b.mmq_dense_ids;
+        d_mmq_dense_bounds_ = b.mmq_dense_bounds;
+    }
+
+    bool acquire_prompt(std::string& err) {
+        if (prompt_acquired_) return true;
+        cudaStreamSynchronize(stream_);
+        if (core::ExpertTier* t = m_.shared_tier().tier.get()) {
+            t->shrink();
+            if (t->partial_lend()) {
+                size_t free_b = 0, total_b = 0;
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+                    (uint64_t) free_b < prompt_bytes_ + (256ull << 20)) {
+                    if (t->lend(prompt_bytes_ + (64ull << 20))) lent_ = true;
+                }
+            }
+        }
+        if (!prompt_bufs_.init(g_, kPrefillChunk, kAttRows, max_in_, true, stream_, err) ||
+            !prefill_moe_.acquire_device(err)) {
+            prefill_moe_.release_device();
+            prompt_bufs_.release();
+            bind_bufs(dec_bufs_);
+            if (core::ExpertTier* t = m_.shared_tier().tier.get()) {
+                if (lent_) {
+                    std::string e;
+                    t->reclaim(e, /*restore=*/true);
+                    lent_ = false;
+                }
+                t->grow();
+            }
+            return false;
+        }
+        last_dense_bounds_rows_ = -1;
+        prompt_acquired_ = true;
+        return true;
+    }
+
+    void release_prompt(bool regrow) {
+        if (prompt_acquired_) {
+            cudaStreamSynchronize(stream_);
+            prefill_moe_.release_device();
+            prompt_bufs_.release();
+            bind_bufs(dec_bufs_);
+            last_dense_bounds_rows_ = -1;
+            prompt_acquired_ = false;
+        }
+        if (zha_.enabled()) zha_.release_prompt_wk(stream_);
+        if (regrow) {
+            if (core::ExpertTier* t = m_.shared_tier().tier.get()) {
+                if (lent_) {
+                    std::string e;
+                    if (!t->reclaim(e, /*restore=*/true))
+                        basalt::log::warn("basalt bailingmoe3", "expert tier reclaim: %s", e.c_str());
+                    lent_ = false;
+                }
+                t->grow();
+            }
+        }
     }
 
     bool ensure_hist(size_t elems, std::string& err) {
@@ -617,6 +868,8 @@ private:
     }
 
     bool forward_rows(const int32_t* tokens, int64_t pos0, int rows, bool want_logits, std::string& err) {
+        if (rows > kMaxDecodeWindow && !acquire_prompt(err)) return false;
+        bind_bufs(rows > kMaxDecodeWindow ? prompt_bufs_ : dec_bufs_);
         const int H = g_.n_embd;
         const int NH = g_.n_heads;
         const int DI = NH * g_.kda_head_dim;
@@ -971,40 +1224,12 @@ private:
             dfree(s.state);
         }
         for (auto& s : mla_) dfree(s.kv_cache);
-        dfree(d_x_);
-        dfree(d_norm_);
-        dfree(d_res_);
-        dfree(d_q_);
-        dfree(d_k_);
-        dfree(d_v_);
-        dfree(d_q2_);
-        dfree(d_k2_);
-        dfree(d_v2_);
-        dfree(d_f_);
-        dfree(d_g_);
-        dfree(d_kda_out_);
-        dfree(d_beta_raw_);
-        dfree(d_beta_);
-        dfree(d_mla_q_all_);
-        dfree(d_mla_kv_all_);
-        dfree(d_mla_q_nope_);
-        dfree(d_mla_q_nope_abs_);
-        dfree(d_mla_q_pe_);
-        dfree(d_mla_q_full_);
-        dfree(d_mla_ctx_);
-        dfree(d_mla_v_head_);
-        dfree(d_mla_gate_);
-        dfree(d_ff_gate_);
-        dfree(d_ff_up_);
-        dfree(d_ff_act_);
-        dfree(d_shared_);
-        dfree(d_router_logits_);
-        dfree(d_ids_);
-        dfree(d_weights_);
+        release_prompt(/*regrow=*/false);
+        dec_bufs_.release();
+        prompt_bufs_.release();
         dfree(d_routed_);
         dfree(d_logits_);
         dfree(d_w16_);
-        dfree(d_x16_);
         dfree(d_xq_);
         dfree(d_exp_scratch_);
         dfree(d_grp_ptr_);
@@ -1018,12 +1243,6 @@ private:
         dfree(d_lp_scratch_);
         dfree(d_lp_out_);
         dfree(d_mla_scratch_);
-        dfree(d_mmq_xq_);
-        dfree(d_heads_ids_);
-        dfree(d_heads_bounds_);
-        dfree(d_mmq_dense_xq_);
-        dfree(d_mmq_dense_ids_);
-        dfree(d_mmq_dense_bounds_);
         prefill_moe_.release();
         dfree(cublas_ws_);
         if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
@@ -1036,9 +1255,16 @@ private:
     cublasHandle_t cublas_ = nullptr;
     void* cublas_ws_ = nullptr;
     int64_t kv_bytes_ = 0;
+    size_t max_in_ = 0;
+    uint64_t prompt_bytes_ = 0;
+    uint64_t growth_bytes_ = 0;
+    bool prompt_acquired_ = false;
+    bool lent_ = false;
 
     std::vector<KdaLayerState> kda_;
     std::vector<MlaLayerState> mla_;
+    ActBufs dec_bufs_;
+    ActBufs prompt_bufs_;
 
     float* d_x_ = nullptr;
     float* d_norm_ = nullptr;
@@ -1123,9 +1349,11 @@ private:
 
 }  // namespace
 
-std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, std::string& err) {
+std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, SessionReserve& reserve, std::string& err) {
     auto s = std::make_unique<BailingMoe3Session>(model);
     if (!s->init(err)) return nullptr;
+    reserve.prompt_bytes = s->prompt_bytes();
+    reserve.growth_bytes = s->growth_bytes();
     return s;
 }
 

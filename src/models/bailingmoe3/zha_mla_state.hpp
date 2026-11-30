@@ -50,6 +50,8 @@ public:
 
     uint64_t host_bytes() const;
     uint64_t device_bytes() const;
+    uint64_t prompt_wk_bytes() const { return (enabled_ && wk_vmm_va_) ? wk_vmm_bytes_ : 0; }
+    uint64_t max_sum_growth_bytes() const;
 
 private:
     struct Slot {

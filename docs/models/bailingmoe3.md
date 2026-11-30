@@ -146,3 +146,32 @@ For 128k–262k context on 12 GiB VRAM, exact `--kv fp8` across all 7 MLA layers
 | 65536 | 32831 | 32705 | 72826.3 | 449.1 | 64 | 2794.0 | 22.9 | 43.9% | 3.99 GiB | 11449 MiB |
 | 131072 | 65599 | 65473 | 171851.2 | 381.0 | 64 | 2778.9 | 23.0 | 63.7% | 3.99 GiB | 11479 MiB |
 
+### Phase 6 — Prompt-Workspace VRAM Loan via `ExpertTier`
+
+Phase 6 moves `~277.5 MiB` of prefill-only VRAM (`PrefillMoe` device buffers + `kPrefillChunk=1024` / `kAttRows=128` activation & MMQ buffers + ZHA VMM prompt scratch) out of permanent `BailingMoe3Session::init()` into a demand-allocated prompt workspace (`acquire_prompt()` / `release_prompt()`):
+- **During decode (`rows <= 8`):** only `dec_bufs_` (`~5.5 MiB`) is resident; `ExpertTier::reclaim(true)` + `grow()` fills the freed `~277.5 MiB` with extra VRAM expert slots.
+- **During prefill (`rows > 8`):** `ExpertTier::shrink()` (and segmented `lend()` when `partial_lend()` is active) releases the borrowed slots cleanly before `prompt_bufs_` + `PrefillMoe` device buffers are allocated, while preserving `kCardSpare = 512 MiB` safety margin.
+
+**4k–32k Multi-Turn (Exact FP8, `--decode-tokens 128 --kv fp8`):**
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 7304.9 | 560.7 | 128 | 4696.7 | 27.3 | 51.9% |
+| 8192 | 4223 | 3969 | 6831.4 | 581.0 | 128 | 4798.6 | 26.7 | 49.5% |
+| 16384 | 8319 | 8065 | 12658.7 | 637.1 | 128 | 4330.9 | 29.6 | 58.3% |
+| 32768 | 16511 | 16257 | 30066.7 | 540.7 | 128 | 4230.1 | **30.3** | 63.0% |
+
+- **Watchdog Telemetry (Exact FP8):** `min_avail_ram=4.03 GiB`, `min_avail_commit=14.06 GiB`, `peak_vram=11553 MiB`, `peak_gpu_temp=58.2°C`, `peak_power=132.5 W`.
+
+**4k–32k Multi-Turn (`BASALT_BM3_ZHA`, `--decode-tokens 128 --kv fp8`):**
+
+| Context | Reused | New Prefill | PP Time (ms) | PP (tok/s) | Decode Tokens | TG Time (ms) | TG (tok/s) | VRAM Hit % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 0 | 4096 | 7157.0 | 572.3 | 128 | 4003.7 | **32.0** | 72.6% |
+| 8192 | 4223 | 3969 | 6828.3 | 581.3 | 128 | 3822.0 | **33.5** | 78.3% |
+| 16384 | 8319 | 8065 | 13971.3 | 577.3 | 128 | 4697.0 | 27.3 | 52.7% |
+| 32768 | 16511 | 16257 | 36084.2 | 450.5 | 128 | 4463.8 | 28.7 | 59.5% |
+
+- **Watchdog Telemetry (MLA-ZHA):** `min_avail_ram=3.39 GiB`, `min_avail_commit=13.22 GiB`, `peak_vram=11614 MiB`, `peak_gpu_temp=54.7°C`, `peak_power=133.9 W`.
+
+

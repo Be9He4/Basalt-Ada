@@ -138,7 +138,7 @@ core::ExpertTierSpec BailingMoe3Model::tier_spec() const {
     s.expert_profile = flags_.expert_profile;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    if (zha_cfg_.enabled) s.lend_segment = 64ull << 20;
+    s.lend_segment = 64ull << 20;
     return s;
 }
 
@@ -211,7 +211,8 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
     }
 
     // Create session up front so its KDA states + MLA KV caches are allocated before ExpertTier sizes VRAM!
-    auto sess = make_session(*this, err);
+    SessionReserve sr;
+    auto sess = make_session(*this, sr, err);
     if (!sess) return {model::Status::Error, err};
     sessions.push_back(std::move(sess));
 
@@ -227,14 +228,17 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
     core::ExpertTierSpec ts = tier_spec();
     auto tier = std::make_shared<core::ExpertTier>(ts);
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = res.beside_homes = kCardSpare;
+    res.copies = kCardSpare + sr.growth_bytes;
+    res.beside_homes = kCardSpare + sr.growth_bytes;
+    res.homes = res.beside_homes + sr.prompt_bytes + (32ull << 20);
     if (!tier->open(res, shared_tier_.h_rows, reads, err)) return {model::Status::Error, err};
     shared_tier_.tier = std::move(tier);
 
     basalt::log::info("basalt bailingmoe3",
-                      "Ling-3.2-Air: %d layers (%d KDA, %d MLA), %d MoE layers x %d experts (top-%d), dense GPU %.2f GiB, kv=%s ctx=%lld",
+                      "Ling-3.2-Air: %d layers (%d KDA, %d MLA), %d MoE layers x %d experts (top-%d), dense GPU %.2f GiB, kv=%s ctx=%lld, prompt_loan=%.1f MiB",
                       g.n_layers, g.num_kda_layers(), g.num_mla_layers(), ts.n_layers, g.n_expert, g.n_used,
-                      (double) gpu_bytes / (double) (1ull << 30), fp8_ ? "fp8" : "fp16", (long long) ctx_);
+                      (double) gpu_bytes / (double) (1ull << 30), fp8_ ? "fp8" : "fp16", (long long) ctx_,
+                      (double) sr.prompt_bytes / (double) (1ull << 20));
     return {};
 }
 

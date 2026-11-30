@@ -81,10 +81,11 @@ int mmq_ds_layout(int ggml_type) noexcept {
     }
 }
 
-bool PrefillMoe::init(BailingMoe3Model& m, int max_rows, std::string& err) {
+bool PrefillMoe::init_host(BailingMoe3Model& m, int max_rows, std::string& err) {
     release();
     m_ = &m;
     max_rows_ = max_rows;
+    device_bytes_ = 0;
     const Geometry& g = m.geo();
     const int H = g.n_embd;
     const int F = g.n_ff_exp;
@@ -94,7 +95,7 @@ bool PrefillMoe::init(BailingMoe3Model& m, int max_rows, std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     layer_ok_.assign((size_t) g.n_layers, 0);
     if (!mmq::built() || max_rows <= 0 || (H % 256) != 0 || (F % 256) != 0) {
-        ready_ = false;
+        host_ready_ = false;
         return true;
     }
 
@@ -130,7 +131,7 @@ bool PrefillMoe::init(BailingMoe3Model& m, int max_rows, std::string& err) {
     }
 
     if (!any_layer) {
-        ready_ = false;
+        host_ready_ = false;
         return true;
     }
 
@@ -144,36 +145,28 @@ bool PrefillMoe::init(BailingMoe3Model& m, int max_rows, std::string& err) {
         return false;
     }
 
-    const size_t gu_buf_bytes = (size_t) kStageExperts * max_gu_stride_ + kMmqTail;
-    const size_t d_buf_bytes = (size_t) kStageExperts * max_d_stride_ + kMmqTail;
     for (int s = 0; s < 2; ++s) {
         auto& st = stage_[s];
-        if (!dalloc(st.gu, gu_buf_bytes, "stage gu", err) ||
-            !dalloc(st.down, d_buf_bytes, "stage down", err) ||
-            !dalloc(st.tok, kLaunchRows, "stage tok", err) ||
-            !dalloc(st.bounds, kStageExperts + 1, "stage bounds", err) ||
-            !ck(cudaMemsetAsync(st.gu, 0, gu_buf_bytes, copy_stream_), "memset stage gu", err) ||
-            !ck(cudaMemsetAsync(st.down, 0, d_buf_bytes, copy_stream_), "memset stage down", err) ||
-            !ck(cudaEventCreateWithFlags(&st.copied, cudaEventDisableTiming), "stage copied", err) ||
+        if (!ck(cudaEventCreateWithFlags(&st.copied, cudaEventDisableTiming), "stage copied", err) ||
             !ck(cudaEventCreateWithFlags(&st.done, cudaEventDisableTiming), "stage done", err)) {
             release();
             return false;
         }
     }
 
+    const size_t gu_buf_bytes = (size_t) kStageExperts * max_gu_stride_ + kMmqTail;
+    const size_t d_buf_bytes = (size_t) kStageExperts * max_d_stride_ + kMmqTail;
     const size_t max_pairs = (size_t) max_rows * (size_t) K;
-    if (!dalloc(pair_rows_, max_pairs * (size_t) H, "pair_rows", err) ||
-        !dalloc(pair_ident_, max_pairs, "pair_ident", err) ||
-        !dalloc(pair_map_, max_pairs, "pair_map", err) ||
-        !ck(cudaMalloc(&xq_all_, mmq::q8_bytes(max_rows, H)), "xq_all", err) ||
-        !ck(cudaMalloc(&xq1_, mmq::q8_bytes(kLaunchRows, H)), "xq1", err) ||
-        !dalloc(gu_, (size_t) kLaunchRows * 2 * (size_t) F, "gu", err) ||
-        !dalloc(h_, (size_t) kLaunchRows * (size_t) F, "h", err) ||
-        !ck(cudaMalloc(&xq2_, mmq::q8_bytes(kLaunchRows, F)), "xq2", err)) {
-        release();
-        return false;
-    }
-    mmq::iota(pair_ident_, (int64_t) max_pairs, copy_stream_);
+    device_bytes_ =
+        2ull * (gu_buf_bytes + d_buf_bytes + (size_t) kLaunchRows * sizeof(int32_t) +
+                (size_t) (kStageExperts + 1) * sizeof(int32_t)) +
+        max_pairs * (size_t) H * sizeof(float) +
+        2ull * max_pairs * sizeof(int32_t) +
+        mmq::q8_bytes(max_rows, H) +
+        mmq::q8_bytes(kLaunchRows, H) +
+        (size_t) kLaunchRows * 2 * (size_t) F * sizeof(float) +
+        (size_t) kLaunchRows * (size_t) F * sizeof(float) +
+        mmq::q8_bytes(kLaunchRows, F);
 
     if (!halloc(h_ids_, max_pairs, "h_ids", err) ||
         !halloc(h_pair_map_, max_pairs, "h_pair_map", err) ||
@@ -190,25 +183,63 @@ bool PrefillMoe::init(BailingMoe3Model& m, int max_rows, std::string& err) {
     h_off_.resize((size_t) NE + 1);
     h_pairs_.resize(max_pairs);
 
-    if (!ck(cudaStreamSynchronize(copy_stream_), "init sync", err)) {
-        release();
-        return false;
-    }
-    ready_ = true;
+    host_ready_ = true;
+    device_ready_ = false;
     return true;
 }
 
-void PrefillMoe::release() {
-    ready_ = false;
+bool PrefillMoe::acquire_device(std::string& err) {
+    if (!host_ready_ || device_ready_) return true;
+    const Geometry& g = m_->geo();
+    const int H = g.n_embd;
+    const int F = g.n_ff_exp;
+    const int K = g.n_used;
+    namespace mmq = basalt::prefill::mmq;
+
+    const size_t gu_buf_bytes = (size_t) kStageExperts * max_gu_stride_ + kMmqTail;
+    const size_t d_buf_bytes = (size_t) kStageExperts * max_d_stride_ + kMmqTail;
+    for (int s = 0; s < 2; ++s) {
+        auto& st = stage_[s];
+        if (!dalloc(st.gu, gu_buf_bytes, "stage gu", err) ||
+            !dalloc(st.down, d_buf_bytes, "stage down", err) ||
+            !dalloc(st.tok, kLaunchRows, "stage tok", err) ||
+            !dalloc(st.bounds, kStageExperts + 1, "stage bounds", err) ||
+            !ck(cudaMemsetAsync(st.gu, 0, gu_buf_bytes, copy_stream_), "memset stage gu", err) ||
+            !ck(cudaMemsetAsync(st.down, 0, d_buf_bytes, copy_stream_), "memset stage down", err)) {
+            release_device();
+            return false;
+        }
+    }
+
+    const size_t max_pairs = (size_t) max_rows_ * (size_t) K;
+    if (!dalloc(pair_rows_, max_pairs * (size_t) H, "pair_rows", err) ||
+        !dalloc(pair_ident_, max_pairs, "pair_ident", err) ||
+        !dalloc(pair_map_, max_pairs, "pair_map", err) ||
+        !ck(cudaMalloc(&xq_all_, mmq::q8_bytes(max_rows_, H)), "xq_all", err) ||
+        !ck(cudaMalloc(&xq1_, mmq::q8_bytes(kLaunchRows, H)), "xq1", err) ||
+        !dalloc(gu_, (size_t) kLaunchRows * 2 * (size_t) F, "gu", err) ||
+        !dalloc(h_, (size_t) kLaunchRows * (size_t) F, "h", err) ||
+        !ck(cudaMalloc(&xq2_, mmq::q8_bytes(kLaunchRows, F)), "xq2", err)) {
+        release_device();
+        return false;
+    }
+    mmq::iota(pair_ident_, (int64_t) max_pairs, copy_stream_);
+    if (!ck(cudaStreamSynchronize(copy_stream_), "acquire sync", err)) {
+        release_device();
+        return false;
+    }
+    device_ready_ = true;
+    return true;
+}
+
+void PrefillMoe::release_device() {
+    device_ready_ = false;
     if (copy_stream_) cudaStreamSynchronize(copy_stream_);
     for (int s = 0; s < 2; ++s) {
         dfree(stage_[s].gu);
         dfree(stage_[s].down);
         dfree(stage_[s].tok);
         dfree(stage_[s].bounds);
-        hfree(stage_[s].host);
-        if (stage_[s].copied) { cudaEventDestroy(stage_[s].copied); stage_[s].copied = nullptr; }
-        if (stage_[s].done) { cudaEventDestroy(stage_[s].done); stage_[s].done = nullptr; }
     }
     dfree(pair_rows_);
     dfree(pair_ident_);
@@ -218,6 +249,16 @@ void PrefillMoe::release() {
     dfree(gu_);
     dfree(h_);
     dfree(xq2_);
+}
+
+void PrefillMoe::release() {
+    host_ready_ = false;
+    release_device();
+    for (int s = 0; s < 2; ++s) {
+        hfree(stage_[s].host);
+        if (stage_[s].copied) { cudaEventDestroy(stage_[s].copied); stage_[s].copied = nullptr; }
+        if (stage_[s].done) { cudaEventDestroy(stage_[s].done); stage_[s].done = nullptr; }
+    }
     hfree(h_ids_);
     hfree(h_pair_map_);
     hfree(h_launch_tok_);
@@ -228,11 +269,13 @@ void PrefillMoe::release() {
     if (ev_xnorm_) { cudaEventDestroy(ev_xnorm_); ev_xnorm_ = nullptr; }
     if (ev_map_) { cudaEventDestroy(ev_map_); ev_map_ = nullptr; }
     if (copy_stream_) { cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
+    device_bytes_ = 0;
     layer_ok_.clear();
 }
 
 bool PrefillMoe::can_run(int layer) const {
-    return ready_ && layer >= 0 && layer < (int) layer_ok_.size() && layer_ok_[(size_t) layer] != 0;
+    return host_ready_ && device_ready_ && layer >= 0 && layer < (int) layer_ok_.size() &&
+           layer_ok_[(size_t) layer] != 0;
 }
 
 bool PrefillMoe::run(int l, int rows, const float* d_norm, const int32_t* d_ids, const float* d_weights,

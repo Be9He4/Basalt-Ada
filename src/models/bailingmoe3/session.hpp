@@ -8,6 +8,11 @@
 
 namespace basalt::models::bailingmoe3 {
 
-std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, std::string& err);
+struct SessionReserve {
+    uint64_t prompt_bytes = 0;  ///< demand-allocated prompt VRAM (freed before decode)
+    uint64_t growth_bytes = 0;  ///< permanent long-context ZHA summary growth headroom
+};
+
+std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, SessionReserve& reserve, std::string& err);
 
 }  // namespace basalt::models::bailingmoe3

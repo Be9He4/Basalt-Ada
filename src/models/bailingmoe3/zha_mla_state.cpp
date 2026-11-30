@@ -517,4 +517,10 @@ uint64_t ZhaMlaSession::device_bytes() const {
     return n;
 }
 
+uint64_t ZhaMlaSession::max_sum_growth_bytes() const {
+    if (!enabled_ || max_chunks_ <= sum_cap0_) return 0;
+    const uint64_t per_chunk = (uint64_t) cfg_.params.R * (kZhaMlaDim + sizeof(float));
+    return (uint64_t) geo_.num_mla_layers() * (uint64_t) (max_chunks_ - sum_cap0_) * per_chunk;
+}
+
 }  // namespace basalt::models::bailingmoe3

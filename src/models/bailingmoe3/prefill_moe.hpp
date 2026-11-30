@@ -29,9 +29,12 @@ public:
     PrefillMoe(const PrefillMoe&) = delete;
     PrefillMoe& operator=(const PrefillMoe&) = delete;
 
-    bool init(BailingMoe3Model& m, int max_rows, std::string& err);
+    bool init_host(BailingMoe3Model& m, int max_rows, std::string& err);
+    bool acquire_device(std::string& err);
+    void release_device();
     void release();
 
+    uint64_t device_bytes() const { return device_bytes_; }
     bool can_run(int layer) const;
 
     bool run(int layer, int rows, const float* d_norm, const int32_t* d_ids, const float* d_weights,
@@ -51,7 +54,9 @@ private:
 
     BailingMoe3Model* m_ = nullptr;
     int max_rows_ = 0;
-    bool ready_ = false;
+    bool host_ready_ = false;
+    bool device_ready_ = false;
+    uint64_t device_bytes_ = 0;
     std::vector<uint8_t> layer_ok_;
 
     size_t max_gu_stride_ = 0;
