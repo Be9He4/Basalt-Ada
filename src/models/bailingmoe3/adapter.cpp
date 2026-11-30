@@ -102,7 +102,7 @@ public:
     }
 
     model::TokenNames token_names() const override {
-        return {{"<|role_end|>", "<|endoftext|>"}, "<role>", "", "", "ASSISTANT"};
+        return {{"<|role_end|>", "<|endoftext|>"}, "<role>", "<|image_pad|>", "", "ASSISTANT"};
     }
 };
 

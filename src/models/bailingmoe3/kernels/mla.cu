@@ -54,11 +54,18 @@ __device__ __forceinline__ void neox_rope_pair(float x0, float x1, int pair, int
     y1 = x0 * s + x1 * c;
 }
 
+__device__ __forceinline__ int mrope_pair_pos(const int32_t* __restrict__ pos_3d, int r, int base_pos, int pair) {
+    if (!pos_3d) return base_pos + r;
+    if (pair < 24) return pos_3d[(size_t) r * 3 + ((pair & 1) ? 2 : 1)];
+    return pos_3d[(size_t) r * 3];
+}
+
 // Split q_all [rows, n_heads, qk_nope + qk_rope] -> q_nope [n_heads, rows, qk_nope] (head-major for per-head wk_b)
-// and q_pe [rows, n_heads, qk_rope] with NeoX RoPE applied.
+// and q_pe [rows, n_heads, qk_rope] with NeoX RoPE (or 3D M-RoPE when pos_3d != nullptr) applied.
 __global__ void __launch_bounds__(256)
-mla_q_split_rope_kernel(const float* __restrict__ q_all, int pos0, int rows, int n_heads, int qk_nope, int qk_rope,
-                        float rope_theta, float* __restrict__ q_nope, float* __restrict__ q_pe) {
+mla_q_split_rope_kernel(const float* __restrict__ q_all, int base_pos, const int32_t* __restrict__ pos_3d, int rows,
+                        int n_heads, int qk_nope, int qk_rope, float rope_theta, float* __restrict__ q_nope,
+                        float* __restrict__ q_pe) {
     const int qk_head = qk_nope + qk_rope;
     const int r = blockIdx.x;
     const int h = blockIdx.y;
@@ -69,17 +76,19 @@ mla_q_split_rope_kernel(const float* __restrict__ q_all, int pos0, int rows, int
     const int half = qk_rope >> 1;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
-        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, pos0 + r, rope_theta, y0, y1, qk_rope);
+        const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
+        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, rp, rope_theta, y0, y1, qk_rope);
         dst_p[i] = y0;
         dst_p[half + i] = y1;
     }
 }
 
-// Norm kv [rows, kv_lora] with kv_norm_w, apply NeoX RoPE to k_pe [rows, qk_rope], and write [kv | k_pe] into cache.
+// Norm kv [rows, kv_lora] with kv_norm_w, apply NeoX RoPE (or 3D M-RoPE) to k_pe [rows, qk_rope], and write [kv | k_pe] into cache.
 template <bool FP8>
 __global__ void __launch_bounds__(256)
 mla_kv_norm_rope_cache_kernel(const float* __restrict__ kv_all, const float* __restrict__ kv_norm_w, int pos0,
-                              int kv_lora, int qk_rope, float rope_theta, float eps, void* __restrict__ kv_cache) {
+                              int base_pos, const int32_t* __restrict__ pos_3d, int kv_lora, int qk_rope,
+                              float rope_theta, float eps, void* __restrict__ kv_cache) {
     __shared__ float s_red[8];
     const int r = blockIdx.x;
     const int stride = kv_lora + qk_rope;
@@ -98,7 +107,8 @@ mla_kv_norm_rope_cache_kernel(const float* __restrict__ kv_all, const float* __r
         const int half = qk_rope >> 1;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float y0, y1;
-            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, pos0 + r, rope_theta, y0, y1, qk_rope);
+            const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
+            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
             dst[kv_lora + i] = __nv_cvt_float_to_fp8(y0, __NV_SATFINITE, __NV_E4M3);
             dst[kv_lora + half + i] = __nv_cvt_float_to_fp8(y1, __NV_SATFINITE, __NV_E4M3);
         }
@@ -109,7 +119,8 @@ mla_kv_norm_rope_cache_kernel(const float* __restrict__ kv_all, const float* __r
         const int half = qk_rope >> 1;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float y0, y1;
-            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, pos0 + r, rope_theta, y0, y1, qk_rope);
+            const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
+            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
             dst[kv_lora + i] = __float2half_rn(y0);
             dst[kv_lora + half + i] = __float2half_rn(y1);
         }
@@ -542,19 +553,21 @@ __global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, 
 
 void mla_split_rope_cache_f32(const float* q_all, const float* kv_all, const float* kv_norm_w, int pos0, int rows,
                               int n_heads, int qk_nope, int qk_rope, int kv_lora, float rope_theta, float eps,
-                              float* q_nope, float* q_pe, void* kv_cache, int64_t cap, bool fp8, void* stream) {
+                              float* q_nope, float* q_pe, void* kv_cache, int64_t cap, bool fp8, void* stream,
+                              const int32_t* pos_3d, int rope_pos0) {
     if (rows <= 0) return;
     if ((int64_t) pos0 + rows > cap) throw std::runtime_error("bailingmoe3: MLA cache overflow");
+    const int base_pos = rope_pos0 >= 0 ? rope_pos0 : pos0;
     if (q_all && q_nope && q_pe) {
         mla_q_split_rope_kernel<<<dim3((unsigned) rows, (unsigned) n_heads), 256, 0, (cudaStream_t) stream>>>(
-            q_all, pos0, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
+            q_all, base_pos, pos_3d, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
     }
     if (fp8) {
         mla_kv_norm_rope_cache_kernel<true><<<rows, 256, 0, (cudaStream_t) stream>>>(
-            kv_all, kv_norm_w, pos0, kv_lora, qk_rope, rope_theta, eps, kv_cache);
+            kv_all, kv_norm_w, pos0, base_pos, pos_3d, kv_lora, qk_rope, rope_theta, eps, kv_cache);
     } else {
         mla_kv_norm_rope_cache_kernel<false><<<rows, 256, 0, (cudaStream_t) stream>>>(
-            kv_all, kv_norm_w, pos0, kv_lora, qk_rope, rope_theta, eps, kv_cache);
+            kv_all, kv_norm_w, pos0, base_pos, pos_3d, kv_lora, qk_rope, rope_theta, eps, kv_cache);
     }
     check("mla_split_rope_cache_f32");
 }

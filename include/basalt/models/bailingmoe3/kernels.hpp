@@ -61,7 +61,8 @@ void kda_decode_fused_f32(float* conv_q, float* conv_k, float* conv_v,
 
 void mla_split_rope_cache_f32(const float* q_all, const float* kv_all, const float* kv_norm_w, int pos0, int rows,
                               int n_heads, int qk_nope, int qk_rope, int kv_lora, float rope_theta, float eps,
-                              float* q_nope, float* q_pe, void* kv_cache, int64_t cap, bool fp8, void* stream);
+                              float* q_nope, float* q_pe, void* kv_cache, int64_t cap, bool fp8, void* stream,
+                              const int32_t* pos_3d = nullptr, int rope_pos0 = -1);
 
 void mla_assemble_q_f32(const float* q_nope_abs, const float* q_pe, float* q_full, int rows, int n_heads, int kv_lora,
                         int qk_rope, void* stream);

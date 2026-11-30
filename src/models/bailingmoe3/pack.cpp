@@ -184,6 +184,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     const uint64_t ex_bytes = ex_sec->bytes;
     p.experts_range = p.file.range("experts");
+    p.vision_mmproj = p.file.range("vision/mmproj");
 
     std::vector<uint8_t> layout_bytes;
     if (!p.file.read("experts.layout", layout_bytes, err)) return false;

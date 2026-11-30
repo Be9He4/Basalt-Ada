@@ -43,7 +43,8 @@ public:
 
     bool prepare_kv(int layer, const float* q_all, const float* kv_all, const float* kv_norm_w, int64_t pos0, int rows,
                     int n_heads, int qk_nope, int qk_rope, int kv_lora, float rope_theta, float eps, float scale,
-                    float* q_nope, float* q_pe, void* stream, std::string& err);
+                    float* q_nope, float* q_pe, void* stream, std::string& err,
+                    const int32_t* pos_3d = nullptr, int64_t rope_pos0 = -1);
 
     bool attend(int layer, const float* q_full, int64_t pos0, int rows, int n_heads, float scale, float* ctx_out,
                 void* stream, std::string& err);

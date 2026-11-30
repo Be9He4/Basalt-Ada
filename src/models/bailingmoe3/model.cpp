@@ -8,6 +8,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/bailingmoe3/session.hpp"
 
 #include <cuda_runtime.h>
@@ -63,6 +64,12 @@ BailingMoe3Model::~BailingMoe3Model() {
         if (t.ptr) cudaFree(t.ptr);
     for (auto& [_, t] : mtp_dev_)
         if (t.ptr) cudaFree(t.ptr);
+    if (vis_arena_) {
+        vis_enc_.detach();
+        cudaFree(vis_arena_);
+        vis_arena_ = nullptr;
+        vis_arena_bytes_ = 0;
+    }
 }
 
 const DevTensor* BailingMoe3Model::tensor(const std::string& name) const {
@@ -259,6 +266,18 @@ model::Result BailingMoe3Model::plan(const model::LoadRequest& req, core::LoadPl
                           (double) exp_bytes / (double) (1ull << 30), draft_experts());
     }
 
+    if (req.vision && pack_.vision_mmproj.bytes > 0) {
+        if (!mmproj_.open(pack_.vision_mmproj, err, "ling3vl") ||
+            !vis_enc_.stage(mmproj_, /*pinned=*/true, err) ||
+            !vis_enc_.create(err)) {
+            return {model::Status::Error, "bailingmoe3 vision: " + err};
+        }
+        vis_staged_ = true;
+        basalt::log::info("basalt bailingmoe3",
+                          "Vision encoder (ling3vl): %.1f MiB pinned RAM (dynamic VRAM borrow)",
+                          (double) vis_enc_.weights_bytes() / (double) (1ull << 20));
+    }
+
     // Create session up front so its KDA states + MLA KV caches are allocated before ExpertTier sizes VRAM!
     SessionReserve sr;
     auto sess = make_session(*this, sr, err);
@@ -299,6 +318,83 @@ model::Result BailingMoe3Model::attach(const model::LoadRequest& req,
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     return {};
+}
+
+model::Result BailingMoe3Model::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                             model::ImageGrid& grid, cudaStream_t stream, bool& shrunk, bool& lent) {
+    if (!vis_staged_) return {model::Status::NotImplemented, "bailingmoe3: started without --vision or pack has no vision/mmproj"};
+    std::string err;
+    vision::Image img;
+    if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, "bailingmoe3 vision: " + err};
+    vision::Geometry vg;
+    vg.patch = mmproj_.hp().patch;
+    vg.merge = mmproj_.hp().merge;
+    vg.min_tokens = 8;
+    vg.max_tokens = 2048;
+    const vision::Size canvas = vision::fit_size(img.w, img.h, vg);
+    const vision::Image resized = vision::to_canvas(img, canvas);
+    std::vector<float> planar, patches;
+    vision::normalize_planar(resized, planar);
+    vision::patchify(planar, canvas, vg, patches);
+    const int gx = canvas.w / (vg.patch * vg.merge);
+    const int gy = canvas.h / (vg.patch * vg.merge);
+    const int max_tokens = gx * gy;
+    const size_t need = vis_enc_.arena_bytes(max_tokens);
+    if (need == 0) return {model::Status::Error, "bailingmoe3 vision: invalid arena size"};
+
+    cudaSetDevice(device_);
+    if (!vis_arena_ || vis_arena_bytes_ < need) {
+        if (vis_arena_) {
+            vis_enc_.detach();
+            cudaFree(vis_arena_);
+            vis_arena_ = nullptr;
+            vis_arena_bytes_ = 0;
+        }
+        core::ExpertTier* tier = shared_tier_.tier.get();
+        for (int step = 0; step < 3; ++step) {
+            if (cudaMalloc(&vis_arena_, need) == cudaSuccess) break;
+            (void) cudaGetLastError();
+            if (!tier || step == 2) return {model::Status::Error, "bailingmoe3 vision: out of VRAM"};
+            cudaStreamSynchronize(stream);
+            if (step == 0) {
+                tier->shrink();
+            } else {
+                if (!tier->partial_lend() || !tier->lend(need)) tier->lend_all();
+                lent = true;
+            }
+            shrunk = true;
+        }
+        vis_arena_bytes_ = need;
+        if (!vis_enc_.attach(vis_arena_, vis_arena_bytes_, max_tokens, err)) {
+            cudaFree(vis_arena_);
+            vis_arena_ = nullptr;
+            vis_arena_bytes_ = 0;
+            return {model::Status::Error, "bailingmoe3 vision: " + err};
+        }
+    }
+    if (!vis_enc_.encode(patches, canvas, rows, {})) {
+        return {model::Status::Error, "bailingmoe3 vision: " + vis_enc_.last_error()};
+    }
+    n_rows = max_tokens;
+    grid = {gx, gy};
+    return {};
+}
+
+void BailingMoe3Model::release_vision(bool& shrunk, bool& lent) {
+    cudaSetDevice(device_);
+    vis_enc_.detach();
+    if (vis_arena_) {
+        cudaFree(vis_arena_);
+        vis_arena_ = nullptr;
+        vis_arena_bytes_ = 0;
+    }
+    if (shrunk && shared_tier_.tier) {
+        std::string e;
+        if (lent && !shared_tier_.tier->reclaim(e, /*restore=*/true))
+            basalt::log::warn("basalt bailingmoe3", "vision expert tier reclaim: %s", e.c_str());
+        shared_tier_.tier->grow();
+        lent = shrunk = false;
+    }
 }
 
 }  // namespace basalt::models::bailingmoe3

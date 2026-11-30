@@ -214,6 +214,28 @@ def add_dspark(a) -> None:
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
 
 
+def add_vision_mmproj(a) -> None:
+    """--mmproj with --into: attach a vision projector GGUF as vision/mmproj."""
+    pack = Path(a.into)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
+    mm_path = Path(a.mmproj)
+    if not mm_path.is_file():
+        die(f"missing input: {mm_path}")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
+    meta["vision"] = {"mmproj": "vision/mmproj", "mmproj_bytes": mm_path.stat().st_size, "source": str(mm_path)}
+    try:
+        append_section(str(pack), "vision/mmproj", str(mm_path),
+                       json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+    except (ValueError, FileExistsError) as e:
+        die(str(e))
+    m = ModelFile(str(pack))
+    if not m.verify("vision/mmproj") or not m.verify("meta"):
+        die(f"{pack}: vision/mmproj verification failed; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections, vision/mmproj={mm_path.stat().st_size} B")
+
+
 def add_mtp_gguf(a) -> None:
     """--mtp-gguf with --into: attach quantized blk.<L>.* non-expert tensors as mtp/gguf."""
     pack = Path(a.into)
@@ -1024,13 +1046,15 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj or --roll-back, and nothing else")
         if a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
         elif a.mtp_gguf:
             add_mtp_gguf(a)
+        elif a.mmproj:
+            add_vision_mmproj(a)
         else:
             add_dspark(a)
         return

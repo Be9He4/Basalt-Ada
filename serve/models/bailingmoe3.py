@@ -162,6 +162,7 @@ class BailingMoe3Parser:
 
 class BailingMoe3(Dialect):
     name = "bailingmoe3"
+    in_engine_vision = True
     stop_texts = (ROLE_END, "<|endoftext|>")
     reasoning_close = "\n</think>"
     call_newlines = 0

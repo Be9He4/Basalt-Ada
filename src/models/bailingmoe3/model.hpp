@@ -6,8 +6,12 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/mmproj.hpp"
 #include "models/bailingmoe3/pack.hpp"
 #include "models/bailingmoe3/zha_mla_state.hpp"
+
+#include <cuda_runtime.h>
 
 #include <cstdint>
 #include <map>
@@ -69,6 +73,10 @@ public:
     const uint8_t* mtp_experts_ram() const { return mtp_experts_ram_.empty() ? nullptr : mtp_experts_ram_.data(); }
     const kernels::NativeExpertLayout& mtp_gpu_lay() const { return mtp_gpu_lay_; }
     int draft_experts() const { return std::clamp(flags_.draft_experts, 0, 64); }
+    bool has_vision() const { return vis_staged_; }
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid, cudaStream_t stream, bool& shrunk, bool& lent);
+    void release_vision(bool& shrunk, bool& lent);
 
 private:
     Pack pack_;
@@ -90,6 +98,11 @@ private:
     std::map<std::string, DevTensor> mtp_dev_;
     std::vector<uint8_t> mtp_experts_ram_;
     kernels::NativeExpertLayout mtp_gpu_lay_{};
+    vision::Mmproj mmproj_;
+    vision::CudaEncoder vis_enc_;
+    bool vis_staged_ = false;
+    void* vis_arena_ = nullptr;
+    size_t vis_arena_bytes_ = 0;
 };
 
 std::unique_ptr<model::ModelSession> make_session(BailingMoe3Model& model, std::string& err);

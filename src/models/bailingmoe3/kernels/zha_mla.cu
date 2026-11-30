@@ -90,11 +90,18 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+__device__ __forceinline__ int64_t zha_mrope_pair_pos(const int32_t* __restrict__ pos_3d, int r, int64_t base_pos,
+                                                     int pair) {
+    if (!pos_3d) return base_pos + r;
+    if (pair < 24) return pos_3d[(size_t) r * 3 + ((pair & 1) ? 2 : 1)];
+    return pos_3d[(size_t) r * 3];
+}
+
 // ---- 1. Split Q + Norm/RoPE KV -> Host FP8 Leaves + VRAM FP8 Ring -------------------------------------------------------
 
 __global__ void __launch_bounds__(256)
-mla_q_split_rope_zha_kernel(const float* __restrict__ q_all, int64_t pos0, int rows, int n_heads,
-                            int qk_nope, int qk_rope, float rope_theta,
+mla_q_split_rope_zha_kernel(const float* __restrict__ q_all, int64_t base_pos, const int32_t* __restrict__ pos_3d,
+                            int rows, int n_heads, int qk_nope, int qk_rope, float rope_theta,
                             float* __restrict__ q_nope, float* __restrict__ q_pe) {
     const int qk_head = qk_nope + qk_rope;
     const int r = blockIdx.x;
@@ -106,7 +113,8 @@ mla_q_split_rope_zha_kernel(const float* __restrict__ q_all, int64_t pos0, int r
     const int half = qk_rope >> 1;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
-        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, pos0 + r, rope_theta, y0, y1, qk_rope);
+        const int64_t rp = zha_mrope_pair_pos(pos_3d, r, base_pos, i);
+        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, rp, rope_theta, y0, y1, qk_rope);
         dst_p[i] = y0;
         dst_p[half + i] = y1;
     }
@@ -114,7 +122,8 @@ mla_q_split_rope_zha_kernel(const float* __restrict__ q_all, int64_t pos0, int r
 
 __global__ void __launch_bounds__(256)
 mla_kv_norm_rope_zha_kernel(const float* __restrict__ kv_all, const float* __restrict__ kv_norm_w,
-                            int64_t pos0, int kv_lora, int qk_rope, float rope_theta, float eps,
+                            int64_t pos0, int64_t base_pos, const int32_t* __restrict__ pos_3d,
+                            int kv_lora, int qk_rope, float rope_theta, float eps,
                             uint8_t* __restrict__ leaves_fp8, uint8_t* __restrict__ ring_fp8, int64_t zring) {
     __shared__ float s_red[8];
     const int r = blockIdx.x;
@@ -137,7 +146,8 @@ mla_kv_norm_rope_zha_kernel(const float* __restrict__ kv_all, const float* __res
     const int half = qk_rope >> 1;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
-        neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, pos, rope_theta, y0, y1, qk_rope);
+        const int64_t rp = zha_mrope_pair_pos(pos_3d, r, base_pos, i);
+        neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
         const __nv_fp8_storage_t c0 = __nv_cvt_float_to_fp8(y0, __NV_SATFINITE, __NV_E4M3);
         const __nv_fp8_storage_t c1 = __nv_cvt_float_to_fp8(y1, __NV_SATFINITE, __NV_E4M3);
         dst_l[kv_lora + i] = c0;
@@ -914,12 +924,13 @@ zha_mla_attend_prefill_kernel(const float* __restrict__ q_full,
 void mla_split_rope_zha_f32(const float* q_all, const float* kv_all, const float* kv_norm_w, int64_t pos0, int rows,
                             int n_heads, int qk_nope, int qk_rope, int kv_lora, float rope_theta, float eps,
                             float* q_nope, float* q_pe, uint8_t* leaves_fp8, uint8_t* ring_fp8, int64_t zring,
-                            void* stream) {
+                            void* stream, const int32_t* pos_3d, int64_t rope_pos0) {
     if (rows <= 0) return;
+    const int64_t base_pos = rope_pos0 >= 0 ? rope_pos0 : pos0;
     mla_q_split_rope_zha_kernel<<<dim3((unsigned) rows, (unsigned) n_heads), 256, 0, (cudaStream_t) stream>>>(
-        q_all, pos0, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
+        q_all, base_pos, pos_3d, rows, n_heads, qk_nope, qk_rope, rope_theta, q_nope, q_pe);
     mla_kv_norm_rope_zha_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
-        kv_all, kv_norm_w, pos0, kv_lora, qk_rope, rope_theta, eps, leaves_fp8, ring_fp8, zring);
+        kv_all, kv_norm_w, pos0, base_pos, pos_3d, kv_lora, qk_rope, rope_theta, eps, leaves_fp8, ring_fp8, zring);
     check("mla_split_rope_zha_f32");
 }
 

@@ -779,6 +779,81 @@ public:
         return {};
     }
 
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override {
+        return m_.encode_image(data, bytes, rows, n_rows, grid, stream_, vis_shrunk_, vis_lent_);
+    }
+
+    void images_done() override { m_.release_vision(vis_shrunk_, vis_lent_); }
+
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
+        if (n_rows <= 0) return {};
+        if (pos < 0 || pos + n_rows > m_.context())
+            return {model::Status::Refused, "bailingmoe3: image prefill exceeds context"};
+        if (grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
+            return {model::Status::Error, "bailingmoe3: image block requires valid grid"};
+        std::string err;
+        if (pos == 0 && !reset_state(err)) return {model::Status::Error, err};
+        if (!settle(pos, err)) return {model::Status::Error, err};
+        if (n_rows > kMaxDecodeWindow && !acquire_prompt(err)) return {model::Status::Error, err};
+        if (auto& st = m_.shared_tier(); st.tier) {
+            st.tier->settle();
+            st.tier->forget_use();
+        }
+        if ((size_t) kPrefillChunk * 3 > pos_3d_cap_) {
+            dfree(d_pos_3d_);
+            if (!dalloc(d_pos_3d_, (size_t) kPrefillChunk * 3, "d_pos_3d", err)) return {model::Status::Error, err};
+            pos_3d_cap_ = (size_t) kPrefillChunk * 3;
+        }
+        const int64_t p0 = pos + rope_delta_;
+        std::vector<int32_t> h_pos3d((size_t) kPrefillChunk * 3);
+        const int H = g_.n_embd;
+        for (int at = 0; at < n_rows; at += kPrefillChunk) {
+            const int take = std::min(kPrefillChunk, n_rows - at);
+            for (int i = 0; i < take; ++i) {
+                const int j = at + i;
+                h_pos3d[(size_t) i * 3 + 0] = (int32_t) p0;
+                h_pos3d[(size_t) i * 3 + 1] = (int32_t) (p0 + j / grid.nx);
+                h_pos3d[(size_t) i * 3 + 2] = (int32_t) (p0 + j % grid.nx);
+            }
+            if (!ck(cudaMemcpyAsync(d_pos_3d_, h_pos3d.data(), (size_t) take * 3 * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "pos_3d h2d", err))
+                return {model::Status::Error, err};
+            if (!forward_rows(nullptr, pos + at, take, /*want_logits=*/false, err, /*kda_verify=*/false,
+                              rows + (size_t) at * H, d_pos_3d_))
+                return {model::Status::Error, err};
+            if (m_.has_mtp()) {
+                const DevTensor* out_norm = m_.tensor("output_norm.weight");
+                if (!out_norm) return {model::Status::Error, "bailingmoe3: missing output_norm.weight"};
+                rms_norm_f32(d_x_, (const float*) out_norm->ptr, d_norm_, take, H, g_.rms_eps, stream_);
+                if (mtp_tail_pos_ == pos + at - 1) {
+                    if (!ck(cudaMemcpyAsync(d_mtp_emb_, rows + (size_t) at * H, (size_t) H * sizeof(float),
+                                            cudaMemcpyHostToDevice, stream_),
+                            "mtp img emb0", err))
+                        return {model::Status::Error, err};
+                    if (!mtp_step(1, d_mtp_tail_, nullptr, pos + at - 1, /*full=*/false, nullptr, nullptr, nullptr, err,
+                                  d_mtp_emb_, nullptr))
+                        return {model::Status::Error, err};
+                    mtp_kv_committed_ = pos + at - 1;
+                }
+                if (take >= 2) {
+                    if (!mtp_prefill_attn_only(d_norm_, nullptr, pos + at, take - 1, err,
+                                               rows + (size_t) (at + 1) * H, d_pos_3d_))
+                        return {model::Status::Error, err};
+                    mtp_kv_committed_ = pos + at + take - 2;
+                }
+                if (!ck(cudaMemcpyAsync(d_mtp_tail_, d_norm_ + (size_t) (take - 1) * H, (size_t) H * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_),
+                        "mtp_tail img", err))
+                    return {model::Status::Error, err};
+                mtp_tail_pos_ = pos + at + take - 1;
+            }
+        }
+        rope_delta_ += (int64_t) std::max(grid.nx, grid.ny) - (int64_t) n_rows;
+        return {};
+    }
+
 private:
     bool reset_state(std::string& err) {
         for (int l = 0; l < g_.n_layers; ++l) {
@@ -797,6 +872,7 @@ private:
         pend_toks_.clear();
         mtp_tail_pos_ = -1;
         mtp_kv_committed_ = -1;
+        rope_delta_ = 0;
         return true;
     }
 
@@ -842,33 +918,43 @@ private:
         return true;
     }
 
-    bool mtp_prefill_attn_only(const float* hid_all, const int32_t* toks, int64_t pos0, int n, std::string& err) {
+    bool mtp_prefill_attn_only(const float* hid_all, const int32_t* toks, int64_t pos0, int n, std::string& err,
+                               const float* pre_emb_all = nullptr, const int32_t* pos_3d_all = nullptr) {
         const int H = g_.n_embd;
         const bool batched = (prompt_acquired_ && n <= kPrefillChunk);
         if (batched) {
-            for (int r = 0; r < n; ++r) {
-                if (!m_.embedding_row(toks[r], h_emb_.data() + (size_t) r * H)) {
-                    err = "bailingmoe3: MTP embedding lookup failed";
+            if (pre_emb_all) {
+                if (!ck(cudaMemcpyAsync(d_x_, pre_emb_all, (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice,
+                                        stream_),
+                        "mtp prefill pre_emb", err))
                     return false;
+            } else {
+                for (int r = 0; r < n; ++r) {
+                    if (!m_.embedding_row(toks[r], h_emb_.data() + (size_t) r * H)) {
+                        err = "bailingmoe3: MTP embedding lookup failed";
+                        return false;
+                    }
                 }
+                if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice,
+                                        stream_),
+                        "mtp prefill emb", err))
+                    return false;
             }
-            if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice,
-                                    stream_),
-                    "mtp prefill emb", err))
-                return false;
         }
         for (int i = 0; i < n; i += kMaxDecodeWindow) {
             const int take = std::min(kMaxDecodeWindow, n - i);
             const float* pre_emb = batched ? (d_x_ + (size_t) i * H) : nullptr;
-            if (!mtp_step(take, hid_all + (size_t) i * H, toks + i, pos0 + i, /*full=*/false, nullptr, nullptr,
-                          nullptr, err, pre_emb))
+            const int32_t* p3d = pos_3d_all ? (pos_3d_all + (size_t) i * 3) : nullptr;
+            if (!mtp_step(take, hid_all + (size_t) i * H, toks ? (toks + i) : nullptr, pos0 + i, /*full=*/false,
+                          nullptr, nullptr, nullptr, err, pre_emb, p3d))
                 return false;
         }
         return true;
     }
 
     bool mtp_step(int n, const float* hid, const int32_t* toks, int64_t pos0, bool full_step, float* out_hid,
-                  int32_t* out_id, float* out_prob, std::string& err, const float* pre_emb = nullptr) {
+                  int32_t* out_id, float* out_prob, std::string& err, const float* pre_emb = nullptr,
+                  const int32_t* pos_3d = nullptr) {
         const int H = g_.n_embd;
         const int NH = g_.n_heads;
         const int K = g_.n_used;
@@ -912,10 +998,12 @@ private:
         if (n <= kMaxDecodeWindow) kernels::native_quantize_q8_1(d_mtp_norm_, d_xq_, H, n, stream_);
         if (!linear_mm_q8(wkv, d_mtp_norm_, dec_bufs_.mla_kv_all, n, H, g_.kv_lora_rank + g_.qk_rope_dim, err))
             return false;
+        const int rpos0 = pos_3d ? -1 : (int) (pos0 + rope_delta_);
         if (!full_step) {
             mla_split_rope_cache_f32(nullptr, dec_bufs_.mla_kv_all, (const float*) kv_norm->ptr, (int) pos0, n, NH,
                                      g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
-                                     nullptr, nullptr, d_mtp_kv_, (int) m_.context(), /*fp8=*/true, stream_);
+                                     nullptr, nullptr, d_mtp_kv_, (int) m_.context(), /*fp8=*/true, stream_,
+                                     pos_3d, rpos0);
             return true;
         }
         if (!linear_mm_q8(wq, d_mtp_norm_, dec_bufs_.mla_q_all, n, H, NH * QK_HEAD, err)) return false;
@@ -924,7 +1012,7 @@ private:
         mla_split_rope_cache_f32(dec_bufs_.mla_q_all, dec_bufs_.mla_kv_all, (const float*) kv_norm->ptr, (int) pos0,
                                  n, NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank, g_.rope_theta, g_.rms_eps,
                                  dec_bufs_.mla_q_nope, dec_bufs_.mla_q_pe, d_mtp_kv_, (int) m_.context(),
-                                 /*fp8=*/true, stream_);
+                                 /*fp8=*/true, stream_, pos_3d, rpos0);
         auto heads_dec = [&](const DevTensor* w, const float* x, float* y, int n_in, int n_out) -> bool {
             const int64_t total_rows = (int64_t) NH * n_out;
             if (kernels::dequant_bf16_supported(w->type))
@@ -1332,22 +1420,29 @@ private:
     }
 
     bool forward_rows(const int32_t* tokens, int64_t pos0, int rows, bool want_logits, std::string& err,
-                      bool kda_verify = false) {
+                      bool kda_verify = false, const float* pre_emb = nullptr, const int32_t* pos_3d = nullptr) {
         if (rows > kMaxDecodeWindow && !acquire_prompt(err)) return false;
         bind_bufs(rows > kMaxDecodeWindow ? prompt_bufs_ : dec_bufs_);
         const int H = g_.n_embd;
         const int NH = g_.n_heads;
         const int DI = NH * g_.kda_head_dim;
 
-        for (int r = 0; r < rows; ++r) {
-            if (!m_.embedding_row(tokens[r], h_emb_.data() + (size_t) r * H)) {
-                err = "bailingmoe3: embedding lookup failed for token " + std::to_string(tokens[r]);
+        if (pre_emb) {
+            if (!ck(cudaMemcpyAsync(d_x_, pre_emb, (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                    "pre_emb h2d", err))
                 return false;
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                if (!m_.embedding_row(tokens[r], h_emb_.data() + (size_t) r * H)) {
+                    err = "bailingmoe3: embedding lookup failed for token " + std::to_string(tokens[r]);
+                    return false;
+                }
             }
+            if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_),
+                    "embed h2d", err))
+                return false;
         }
-        if (!ck(cudaMemcpyAsync(d_x_, h_emb_.data(), (size_t) rows * H * sizeof(float), cudaMemcpyHostToDevice, stream_),
-                "embed h2d", err))
-            return false;
         if (rows <= kMaxDecodeWindow) {
             if (auto* tier = m_.shared_tier().tier.get()) {
                 tier->begin_token(rows);
@@ -1466,17 +1561,20 @@ private:
                     }
 
                     const float attn_scale = 1.0f / std::sqrt((float) QK_HEAD);
+                    const int32_t* sub_p3d = pos_3d ? (pos_3d + (size_t) a0 * 3) : nullptr;
+                    const int64_t rpos0 = sub_p3d ? -1 : (pos0 + a0 + rope_delta_);
                     if (zha_.enabled()) {
                         if (!zha_.prepare_kv(l, d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
                                              pos0 + a0, aw, NH, g_.qk_nope_dim, g_.qk_rope_dim, g_.kv_lora_rank,
                                              g_.rope_theta, g_.rms_eps, attn_scale, d_mla_q_nope_, d_mla_q_pe_,
-                                             stream_, err))
+                                             stream_, err, sub_p3d, rpos0))
                             return false;
                     } else {
                         mla_split_rope_cache_f32(d_mla_q_all_, d_mla_kv_all_, (const float*) kv_norm->ptr,
                                                  (int) (pos0 + a0), aw, NH, g_.qk_nope_dim, g_.qk_rope_dim,
                                                  g_.kv_lora_rank, g_.rope_theta, g_.rms_eps, d_mla_q_nope_, d_mla_q_pe_,
-                                                 s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_);
+                                                 s.kv_cache, (int) m_.context(), m_.cache_fp8(), stream_,
+                                                 sub_p3d, (int) rpos0);
                     }
 
                     if (!heads_mm(wk_b, d_mla_q_nope_, d_mla_q_nope_abs_, NH, aw, g_.qk_nope_dim, g_.kv_lora_rank, err))
@@ -1777,6 +1875,8 @@ private:
         dfree(d_mtp_pick_prob_);
         dfree(d_mtp_xq2_);
         dfree(mtp_cache_.dev_pool);
+        dfree(d_pos_3d_);
+        pos_3d_cap_ = 0;
         if (h_mtp_bounce_) { cudaFreeHost(h_mtp_bounce_); h_mtp_bounce_ = nullptr; }
         prefill_moe_.release();
         dfree(cublas_ws_);
@@ -1828,6 +1928,11 @@ private:
     int64_t mtp_tail_pos_ = -1;
     int64_t mtp_kv_committed_ = -1;
     uint8_t* h_mtp_bounce_ = nullptr;
+    int64_t rope_delta_ = 0;
+    bool vis_shrunk_ = false;
+    bool vis_lent_ = false;
+    int32_t* d_pos_3d_ = nullptr;
+    size_t pos_3d_cap_ = 0;
     int32_t draft_anchor_ = 0;
     int64_t draft_pos_ = 0;
     int draft_req_ = 0;

@@ -91,6 +91,7 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;
     core::FileRange experts_range;
+    core::FileRange vision_mmproj;
     MtpPack mtp;
 
     const TensorRef* find(const std::string& n) const {

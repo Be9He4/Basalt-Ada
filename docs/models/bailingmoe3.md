@@ -206,5 +206,14 @@ Wired `ExpertTier::publish_held()` + `held_tabs()` into `group_router_select_f32
 
 - **Speedup vs Phase 7 (`--spec 0`, `32.4–36.7 tok/s`):** **+26% to +154% TG** (`peak_gpu_temp=54.1°C`).
 
+### Phase 9 — Native Vision (`--vision`) & M-RoPE
+
+`Ling-3.2-Air` (`BailingMoeV3VL`) uses a 27-layer `qwen3_moe_vit` vision tower (`hidden=1152`, `ffn=4304`, `heads=16`, `patch=16`, `merge=2`) with a `ling3vl` projector (`mm.input_norm` + `4608 -> 2560` GELU-erf + `2560 -> 2560`):
+- **Pack & Converter (`tools/convert/arch/bailingmoe3.py`, `tools/convert/convert.py`):** bundles the projector GGUF as `vision/mmproj` via `--into PACK.basalt --mmproj FILE.gguf --undo-dir DIR`.
+- **Encoder (`src/vision/encoder_cuda.cu`):** adds `ling3vl` merger dimensions and F16-to-BF16/F32 weight staging alongside dynamic VRAM borrowing from `ExpertTier` (`shrink` / `lend` / `reclaim` / `grow`).
+- **M-RoPE (`mla.cu`, `zha_mla.cu`, `session.cpp`):** implements `[24 H/W interleaved, 8 T]` 3D rotary positions (`rope.dimension_sections = [8, 12, 12, 0]`) across both exact and MLA-ZHA KV paths plus `rope_delta_` tracking for post-image text and MTP, and sets `in_engine_vision = True` in [serve/models/bailingmoe3.py](file:///d:/Basalt-Ada/serve/models/bailingmoe3.py).
+- **Verification:** `bailingmoe3_kernels_parity` (`41/41`, including `mla_mrope_3d_parity: max_err=3.8e-7`), `bailingmoe3_meta_test`, `bailingmoe3_math_test`, and end-to-end `--vision --spec 3 --draft-experts 64 --route-prior 0.08` on a synthetic 256×256 PNG (encoded 64 rows in `305 ms`, accurately identifying `"A red circle on the left"` and `"A blue square on the right"`).
+
+
 
 

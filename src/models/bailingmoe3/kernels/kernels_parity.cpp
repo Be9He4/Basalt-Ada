@@ -858,6 +858,49 @@ int main() {
         cudaFree(d_lg); cudaFree(d_pr); cudaFree(d_id);
     }
 
+    // M-RoPE 3D parity (pairs 0..23 H/W interleaved, 24..31 T)
+    {
+        const int rows = 2, n_heads = 2, qk_nope = 4, qk_rope = 64, kv_lora = 512, cap = 8;
+        const int qk_head = qk_nope + qk_rope, stride = kv_lora + qk_rope;
+        const float theta = 6000000.0f, eps = 1e-6f;
+        std::vector<float> hq((size_t) rows * n_heads * qk_head, 0.25f);
+        std::vector<float> hkv((size_t) rows * stride, 0.5f);
+        std::vector<float> hnw(kv_lora, 1.0f);
+        const int32_t pos3d[6] = {10, 12, 17, 10, 13, 19};
+        float *dq = nullptr, *dkv = nullptr, *dnw = nullptr, *dqn = nullptr, *dqp = nullptr;
+        uint16_t* dcache = nullptr;
+        int32_t* dpos = nullptr;
+        cudaMalloc(&dq, hq.size() * 4); cudaMalloc(&dkv, hkv.size() * 4); cudaMalloc(&dnw, hnw.size() * 4);
+        cudaMalloc(&dqn, (size_t) n_heads * rows * qk_nope * 4); cudaMalloc(&dqp, (size_t) rows * n_heads * qk_rope * 4);
+        cudaMalloc(&dcache, (size_t) cap * stride * 2); cudaMalloc(&dpos, sizeof(pos3d));
+        cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkv, hkv.data(), hkv.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dnw, hnw.data(), hnw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dpos, pos3d, sizeof(pos3d), cudaMemcpyHostToDevice);
+        mla_split_rope_cache_f32(dq, dkv, dnw, 0, rows, n_heads, qk_nope, qk_rope, kv_lora, theta, eps, dqn, dqp,
+                                 dcache, cap, /*fp8=*/false, nullptr, dpos, -1);
+        std::vector<float> qp((size_t) rows * n_heads * qk_rope);
+        cudaMemcpy(qp.data(), dqp, qp.size() * 4, cudaMemcpyDeviceToHost);
+        float mx = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < 32; ++i) {
+                const int rp = (i < 24) ? pos3d[r * 3 + ((i & 1) ? 2 : 1)] : pos3d[r * 3];
+                const float inv = std::pow(theta, -2.0f * (float) i / (float) qk_rope);
+                const float ang = (float) rp * inv;
+                const float e0 = 0.25f * std::cos(ang) - 0.25f * std::sin(ang);
+                const float e1 = 0.25f * std::sin(ang) + 0.25f * std::cos(ang);
+                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + i] - e0));
+                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + 32 + i] - e1));
+            }
+        }
+        if (mx > 1e-5f || std::isnan(mx)) {
+            std::fprintf(stderr, "FAIL mla_mrope_3d_parity: max_err=%g\n", mx);
+            return 1;
+        }
+        std::printf("  mla_mrope_3d_parity: max_err=%g PASS\n", mx);
+        cudaFree(dq); cudaFree(dkv); cudaFree(dnw); cudaFree(dqn); cudaFree(dqp); cudaFree(dcache); cudaFree(dpos);
+    }
+
     std::printf("bailingmoe3_kernels_parity: PASS\n");
     return 0;
 }

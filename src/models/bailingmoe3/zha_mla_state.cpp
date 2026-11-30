@@ -405,7 +405,7 @@ void ZhaMlaSession::release_prompt_wk(void* stream) {
 bool ZhaMlaSession::prepare_kv(int layer, const float* q_all, const float* kv_all, const float* kv_norm_w,
                                int64_t pos0, int rows, int n_heads, int qk_nope, int qk_rope, int kv_lora,
                                float rope_theta, float eps, float scale, float* q_nope, float* q_pe,
-                               void* stream, std::string& err) {
+                               void* stream, std::string& err, const int32_t* pos_3d, int64_t rope_pos0) {
     if (rows <= 0) return true;
     Slot& s = slots_[(size_t) layer];
     if (s.layer < 0) {
@@ -445,7 +445,7 @@ bool ZhaMlaSession::prepare_kv(int layer, const float* q_all, const float* kv_al
 
         s.leaf_used = std::max<int64_t>(s.leaf_used, pos0 + rows);
         mla_split_rope_zha_f32(q_all, kv_all, kv_norm_w, pos0, rows, n_heads, qk_nope, qk_rope, kv_lora,
-                               rope_theta, eps, q_nope, q_pe, s.leaves, s.ring, zring_, stream);
+                               rope_theta, eps, q_nope, q_pe, s.leaves, s.ring, zring_, stream, pos_3d, rope_pos0);
 
         const int done = (int) ((pos0 + rows) / C);
         if (!sum_room(s, done + 1, err)) return false;

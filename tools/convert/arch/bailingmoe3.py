@@ -48,6 +48,7 @@ REQUIRED_KEYS = (
 class BailingMoe3(Arch):
     name = "bailingmoe3"
     side_sections = False
+    mmproj_only = True
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
 
     def mtp_layers(self, kv: dict) -> list[int]:
