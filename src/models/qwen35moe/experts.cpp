@@ -326,7 +326,9 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    return p.learn(stream, err);
+    if (!p.learn(stream, err)) return false;
+    p.tier->settle();
+    return p.place(stream, err);
 }
 
 bool TierExperts::failed(std::string& err) const {

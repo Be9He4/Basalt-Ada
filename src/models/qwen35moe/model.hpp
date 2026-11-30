@@ -24,7 +24,6 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kChunk = 2048;
 
 struct Q8Mat {
-    const void* raw = nullptr;            // raw GGUF Q8_0 (for native_mmvq & prefill)
     const int8_t* codes = nullptr;        // wgemm::q8_planes int8 codes [rows][K]
     const uint16_t* scales = nullptr;     // row-major fp16 scales [rows][K/32]
     const uint16_t* scales_t = nullptr;   // transposed fp16 scales [K/32][scale_plane_ld(rows)] for prefill::q8
@@ -92,6 +91,8 @@ public:
     const Q8Mat& head() const { return head_; }
     const float* output_norm() const { return output_norm_; }
     KvFormat kv_format() const { return kv_; }
+    int64_t kv_resident() const { return kv_resident_; }
+    int64_t kv_far_cells() const { return ctx_ - kv_resident_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
 
@@ -135,6 +136,7 @@ private:
     KvFormat kv_ = KvFormat::Fp16;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t kv_resident_ = kDefaultContext;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
@@ -146,6 +148,7 @@ private:
     bool vision_cpu_ = false;
     void* enc_arena_ = nullptr;
     size_t enc_bytes_ = 0;
+    bool vision_lent_ = false;
     std::weak_ptr<void> shared_;
 };
 

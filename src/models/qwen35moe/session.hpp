@@ -1,6 +1,7 @@
 // src/models/qwen35moe/session.hpp - per-conversation state, decode/prefill forward, MTP drafter, and Vision for qwen35moe.
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -19,6 +20,8 @@ namespace basalt::models::qwen35moe {
 class Qwen35MoeSession final : public model::ModelSession {
 public:
     static constexpr int kMaxSpec = 8;
+    static constexpr int kMmqGroup = 16;
+    static constexpr int kStageSlots = 32;
 
     Qwen35MoeSession(Qwen35MoeModel& m, int id);
     ~Qwen35MoeSession() override;
@@ -63,10 +66,16 @@ public:
 private:
     void* dev_alloc(size_t bytes, std::string& err, const char* tag);
     void reset_if_pos0(int64_t pos);
+    bool ensure_kv(int64_t cells, std::string& err);
     bool ensure_prefill_ws(int64_t chunk_len, std::string& err);
     void release_prefill_ws();
 
     kernels::KvInt8 kv_int8_layer(int attn_idx) const;
+    kernels::KvFar kv_far_layer(int attn_idx) const;
+    kernels::KvFar kv_far_host(int attn_idx) const;
+    void stage_kv_rows(const kernels::KvFar& far_host, int64_t r0, int64_t r1, cudaStream_t s);
+    void stage_kv_prefetch(int attn_idx, int64_t pos);
+    kernels::KvFar stage_kv_far(int attn_idx, int64_t pos, int T);
     model::Result forward_decode_trunk(const int32_t* tokens_host, int n_tok, int64_t pos0, bool save_commit);
     model::Result forward_mtp_tokens(const int32_t* tokens_dev, const float* prev_hid_dev, int n_tok, int64_t pos0,
                                      float* hid_out, float* logits_out);
@@ -80,9 +89,18 @@ private:
 
     // Attention KV caches: n_attn_ trunk layers + (mtp_.present ? 1 : 0)
     int n_kv_layers_ = 0;
+    int64_t kv_resident_ = 0;
+    int64_t kv_far_cells_ = 0;
+    int64_t kv_backed_ = 0;
+    std::vector<std::unique_ptr<core::ElasticArray>> el_k_, el_v_, el_ks_, el_vs_;
     std::vector<uint16_t*> k_fp16_, v_fp16_;
     std::vector<int8_t*> k_i8_, v_i8_;
     std::vector<uint16_t*> ks_i8_, vs_i8_;
+    std::vector<uint16_t*> k_far_fp16_h_, v_far_fp16_h_, k_far_fp16_d_, v_far_fp16_d_;
+    std::vector<int8_t*> k_far_i8_h_, v_far_i8_h_, k_far_i8_d_, v_far_i8_d_;
+    std::vector<uint16_t*> ks_far_i8_h_, vs_far_i8_h_, ks_far_i8_d_, vs_far_i8_d_;
+    cudaStream_t kv_stage_stream_ = nullptr;
+    cudaEvent_t kv_stage_free_ = nullptr, kv_stage_ready_ = nullptr;
     size_t kv_bytes_total_ = 0;
 
     // GDN recurrent state & conv history (contiguous across n_gdn_ layers)
@@ -163,6 +181,10 @@ private:
 
     // Prefill workspace (allocated on demand, freed in end_prompt)
     int64_t pf_cap_ = 0;
+    bool pf_tier_lent_ = false;
+    cudaStream_t pf_copy_stream_ = nullptr;
+    cudaEvent_t pf_copied_[kStageSlots] = {};
+    cudaEvent_t pf_used_[kStageSlots] = {};
     std::vector<void*> pf_owned_;
     std::unique_ptr<prefill::mmq::Context> mmq_ctx_;
     int32_t* pf_tok_dev_ = nullptr;
@@ -176,6 +198,9 @@ private:
     float* pf_q_rot_ = nullptr;
     float* pf_attn_out_ = nullptr;
     float* pf_attn_gated_ = nullptr;
+    float* pf_gqa_split_ = nullptr;
+    size_t pf_gqa_split_floats_ = 0;
+    kernels::KvFar pf_kv_far_stage_ = {};
     float* pf_gdn_qkv_ = nullptr;
     float* pf_gdn_h_ = nullptr;
     float* pf_gdn_z_ = nullptr;
@@ -193,7 +218,9 @@ private:
     int32_t* pf_sort_tok_ = nullptr;
     int32_t* pf_sort_dst_ = nullptr;
     int32_t* pf_sort_exp_ = nullptr;
-    std::vector<int32_t> pf_bounds_host_;
+    int32_t* pf_bounds_host_ = nullptr;
+    int32_t* pf_grp_bounds_host_ = nullptr;
+    int32_t* pf_grp_bounds_dev_ = nullptr;
     std::vector<int32_t> pf_id_map_host_;
     int32_t* pf_id_map_dev_ = nullptr;
     void* pf_xq_ = nullptr;
@@ -207,6 +234,8 @@ private:
     float* pf_shexp_h_ = nullptr;
     float* pf_shexp_out_ = nullptr;
     uint8_t* pf_stage_dev_ = nullptr;
+    uint8_t* pf_grp_gu_ = nullptr;
+    uint8_t* pf_grp_d_ = nullptr;
 
     // Telemetry
     int64_t rope_delta_ = 0;

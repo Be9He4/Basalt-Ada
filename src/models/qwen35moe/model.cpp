@@ -31,13 +31,13 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBf16 = 30;
 
-uint64_t kv_bytes_per_token(const Geometry& g, int n_attn, KvFormat kv) {
+uint64_t kv_bytes_per_token(const Geometry& g, int n_attn, bool has_mtp, KvFormat kv) {
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
     const uint64_t per_layer = kv == KvFormat::Int8
                                    ? (uint64_t) (2 * (kernels::kv_code_bytes((size_t) row_elems, false) +
                                                       kernels::kv_scale_bytes((size_t) row_elems, false)))
                                    : (uint64_t) (2 * row_elems * sizeof(uint16_t));
-    return (uint64_t) (n_attn + (g.has_mtp() ? 1 : 0)) * per_layer;
+    return (uint64_t) (n_attn + (has_mtp ? 1 : 0)) * per_layer;
 }
 
 }  // namespace
@@ -80,19 +80,17 @@ bool Qwen35MoeModel::load_q8(const std::string& name, int64_t rows, int64_t cols
     }
     m.rows = rows;
     m.cols = cols;
-    m.raw = device_buf(te->bytes);
     const uint64_t code_bytes = (uint64_t) rows * (uint64_t) cols;
     const uint64_t sc_bytes = (uint64_t) rows * (uint64_t) (cols / 32) * sizeof(uint16_t);
-    uint8_t* planes = (uint8_t*) device_buf(code_bytes + sc_bytes);
+    uint8_t* planes = (uint8_t*) device_buf(te->bytes);
     m.codes = reinterpret_cast<const int8_t*>(planes);
     m.scales = reinterpret_cast<const uint16_t*>(planes + code_bytes);
     m.scales_t = (const uint16_t*) device_buf(prefill::q8::scale_plane_bytes(rows, cols));
-    if (!m.raw || !planes || !m.scales_t) {
+    if (!planes || !m.scales_t) {
         err = "qwen35moe: out of device memory loading " + name;
         return false;
     }
-    reads.add({file, te->offset, te->bytes, nullptr, -1, nullptr, const_cast<void*>(m.raw), device_,
-               core::Conv::Copy, te->bytes});
+    reads.add({file, te->offset, te->bytes, nullptr, -1, nullptr, planes, device_, core::Conv::Copy, te->bytes});
     return true;
 }
 
@@ -136,9 +134,33 @@ bool Qwen35MoeModel::vision_attach(int tokens, std::string& err) {
     const size_t need = cuda_enc_->arena_bytes(tokens);
     if (enc_arena_ && enc_bytes_ >= need) return true;
     vision_detach();
+
+    const core::OnDevice dev_guard(device_);
+    size_t free_b = 0, total_b = 0;
+    core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t floor = tier_ ? tier_->free_floor() : 0;
+    const uint64_t want = (uint64_t) need + 64ull * kMiB;
+    if (tier_ && free_b < want + floor) {
+        tier_->settle();
+        const uint64_t deficit = (want + floor) - free_b;
+        const int64_t before = tier_->slots();
+        tier_->shrink();
+        if (tier_->partial_lend()) {
+            size_t free_after = 0, total_after = 0;
+            core::gpu_mem_info(&free_after, &total_after);
+            if (free_after < want + floor && !tier_->lend((want + floor) - free_after)) tier_->lend_all();
+        }
+        (void) deficit;
+        vision_lent_ = true;
+        basalt::log::info("basalt qwen35moe",
+                          "vision: borrowed VRAM from expert tier (%lld -> %lld slots, need %.0f MiB for %d image tokens)",
+                          (long long) before, (long long) tier_->slots(), (double) need / (double) kMiB, tokens);
+    }
+
     if (cudaMalloc(&enc_arena_, need) != cudaSuccess) {
         cudaGetLastError();
         enc_arena_ = nullptr;
+        vision_detach();
         err = "qwen35moe: no device memory for image encoder (" + std::to_string((unsigned long long) (need >> 20)) +
               " MiB)";
         return false;
@@ -152,11 +174,25 @@ bool Qwen35MoeModel::vision_attach(int tokens, std::string& err) {
 }
 
 void Qwen35MoeModel::vision_detach() {
-    if (!enc_arena_) return;
-    if (cuda_enc_) cuda_enc_->detach();
-    cudaFree(enc_arena_);
-    enc_arena_ = nullptr;
-    enc_bytes_ = 0;
+    if (enc_arena_) {
+        const core::OnDevice dev_guard(device_);
+        if (cuda_enc_) cuda_enc_->detach();
+        cudaFree(enc_arena_);
+        enc_arena_ = nullptr;
+        enc_bytes_ = 0;
+    }
+    if (vision_lent_ && tier_) {
+        vision_lent_ = false;
+        const core::OnDevice dev_guard(device_);
+        const int64_t before = tier_->slots();
+        std::string rerr;
+        if (!tier_->reclaim(rerr, /*restore=*/true)) {
+            basalt::log::warn("basalt qwen35moe", "vision reclaim: %s", rerr.c_str());
+        }
+        tier_->grow();
+        basalt::log::info("basalt qwen35moe", "vision: yielded VRAM back to expert tier (%lld -> %lld slots)",
+                          (long long) before, (long long) tier_->slots());
+    }
 }
 
 model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -278,7 +314,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
         layers_[(size_t) il].expert_stride = kernels::native_expert_stride(el.gu_type, el.blob_bytes, el.d_type);
     }
 
-    if (g.has_mtp() && !pack_.mtp_experts.empty()) {
+    if (req.spec > 1 && g.has_mtp() && !pack_.mtp_experts.empty()) {
         const int ml = g.n_layers;
         const std::string mp = "blk." + std::to_string(ml) + ".";
         mtp_.present = true;
@@ -337,13 +373,16 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
         }
     }
 
-    // Reserve VRAM for KV cache, GDN state, decode/prompt scratch, and prompt expert staging
+    // Reserve VRAM for KV cache (resident portion), GDN state, and decode scratch; prefill & vision borrow from ExpertTier
     const int n_sess = std::max(1, req.sessions);
-    const uint64_t kv_bytes = (uint64_t) n_sess * (uint64_t) ctx_ * kv_bytes_per_token(g, n_attn_, kv_);
+    kv_resident_ = (req.kv_resident > 0) ? std::min<int64_t>(req.kv_resident, ctx_) : ctx_;
+    const uint64_t kv_per_tok = kv_bytes_per_token(g, n_attn_, mtp_.present, kv_);
+    const uint64_t kv_vram_bytes = (uint64_t) n_sess * (uint64_t) kv_resident_ * kv_per_tok;
+    const uint64_t kv_far_host_bytes = (uint64_t) n_sess * (uint64_t) (ctx_ - kv_resident_) * kv_per_tok;
     const uint64_t gdn_bytes = (uint64_t) n_sess * (uint64_t) n_gdn_ *
                                ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state +
                                 (uint64_t) g.gdn_conv_channels() * 3ull) * sizeof(float);
-    const uint64_t scratch_est = 384ull * kMiB;
+    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + 96ull * kMiB;
 
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto& el : pack_.experts) {
@@ -351,19 +390,22 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
         max_dn = std::max<uint64_t>(max_dn, prefill::mmq::matrix_bytes(el.d_type, g.n_embd, g.n_ff_exp));
     }
     stage_slot_ = max_gu + max_dn;
-    stage_experts_ = 64;
+    stage_experts_ = 32;
 
     size_t vram_free = 0, vram_total = 0;
     core::gpu_mem_info(&vram_free, &vram_total);
-    const uint64_t tier_reserve = kv_bytes + gdn_bytes + scratch_est +
-                                  (uint64_t) stage_experts_ * stage_slot_ +
-                                  (uint64_t) std::max(0, req.vram_reserve_mib) * kMiB;
-    basalt::log::info("basalt qwen35moe",
-                      "VRAM plan: free=%.2f GiB, kv=%.2f GiB (%s, ctx=%lld), gdn=%.0f MiB, stage=%.0f MiB",
-                      (double) vram_free / (double) kGiB, (double) kv_bytes / (double) kGiB,
-                      kv_ == KvFormat::Int8 ? "int8" : "fp16", (long long) ctx_,
-                      (double) gdn_bytes / (double) kMiB,
-                      (double) ((uint64_t) stage_experts_ * stage_slot_) / (double) kMiB);
+    if (kv_far_host_bytes > 0) {
+        basalt::log::info("basalt qwen35moe",
+                          "VRAM plan: free=%.2f GiB, kv=%.2f GiB VRAM (%lld/%lld cells, %s) + %.2f GiB RAM, gdn=%.0f MiB",
+                          (double) vram_free / (double) kGiB, (double) kv_vram_bytes / (double) kGiB,
+                          (long long) kv_resident_, (long long) ctx_, kv_ == KvFormat::Int8 ? "int8" : "fp16",
+                          (double) kv_far_host_bytes / (double) kGiB, (double) gdn_bytes / (double) kMiB);
+    } else {
+        basalt::log::info("basalt qwen35moe",
+                          "VRAM plan: free=%.2f GiB, kv=%.2f GiB (%s, ctx=%lld), gdn=%.0f MiB",
+                          (double) vram_free / (double) kGiB, (double) kv_vram_bytes / (double) kGiB,
+                          kv_ == KvFormat::Int8 ? "int8" : "fp16", (long long) ctx_, (double) gdn_bytes / (double) kMiB);
+    }
 
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) TierExperts::kMoePairs * g.n_embd * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -395,13 +437,23 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     spec.route_tail_skip = req.route.tail_skip;
     spec.route_prior = req.route.prior;
     spec.keep_homes = true;
+    spec.lend_segment = 0;
+    spec.admit_uses = 2;
+    spec.claims_per_row = 128;
+    spec.victim_half_life = 256;
+    spec.admit_margin = 2;
+    spec.host_cache_keep = kv_far_host_bytes;
     for (int il = 0; il < g.n_layers; ++il) {
         const auto& el = pack_.experts[(size_t) il];
         spec.layers.push_back({el.gu_type, el.d_type, el.offset, el.blob_bytes, 0.f, 0.f, 0.f, false});
     }
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
-    core::ExpertTier::Reserve res{tier_reserve, tier_reserve, tier_reserve, 256ull * kMiB};
+    core::ExpertTier::Reserve res;
+    res.copies = decode_reserve;
+    res.homes = decode_reserve + 640ull * kMiB;
+    res.beside_homes = decode_reserve;
+    res.modules = 128ull * kMiB;
     if (!tier_->open(res, tier_rows_, reads, err)) return fail(err);
     return {model::Status::Ok, {}};
 }
@@ -410,43 +462,91 @@ model::Result Qwen35MoeModel::attach(const model::LoadRequest& req,
                                      std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const core::OnDevice dev_guard(device_);
     std::string err;
+
+    auto q8_bytes_of = [](const Q8Mat& m) -> uint64_t {
+        return (uint64_t) m.rows * (uint64_t) (m.cols / 32) * 34ull;
+    };
+    uint64_t max_q8_bytes = q8_bytes_of(head_);
+    uint64_t max_layer_bytes = 0;
+    auto track_layer = [&](const LayerWeights& lw) {
+        if (lw.recurrent) {
+            max_layer_bytes = std::max({max_layer_bytes, q8_bytes_of(lw.qkv), q8_bytes_of(lw.gate_z), q8_bytes_of(lw.ssm_out)});
+        } else {
+            max_layer_bytes = std::max({max_layer_bytes, q8_bytes_of(lw.q), q8_bytes_of(lw.k), q8_bytes_of(lw.v), q8_bytes_of(lw.o)});
+        }
+        max_layer_bytes = std::max({max_layer_bytes, q8_bytes_of(lw.shexp_gate), q8_bytes_of(lw.shexp_up), q8_bytes_of(lw.shexp_down)});
+    };
+    for (const auto& lw : layers_) track_layer(lw);
+    if (mtp_.present) {
+        max_layer_bytes = std::max(max_layer_bytes, q8_bytes_of(mtp_.eh_proj));
+        track_layer(mtp_.layer);
+    }
+    max_q8_bytes = std::max(max_q8_bytes, max_layer_bytes);
+
+    void* tmp_dev = nullptr;
+    uint64_t tmp_bytes = 0;
+    if (max_q8_bytes > 0 && cudaMalloc(&tmp_dev, max_q8_bytes) == cudaSuccess) {
+        tmp_bytes = max_q8_bytes;
+    } else {
+        cudaGetLastError();
+        if (max_layer_bytes > 0 && cudaMalloc(&tmp_dev, max_layer_bytes) == cudaSuccess) {
+            tmp_bytes = max_layer_bytes;
+        } else {
+            cudaGetLastError();
+        }
+    }
+
+    auto prep_q8 = [&](Q8Mat& m) -> bool {
+        const uint64_t bytes = q8_bytes_of(m);
+        if (tmp_dev && bytes <= tmp_bytes) {
+            if (cudaMemcpyAsync(tmp_dev, m.codes, bytes, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) return false;
+            kernels::wgemm::q8_planes(tmp_dev, (int) m.rows, (int) m.cols, const_cast<int8_t*>(m.codes), nullptr);
+        } else {
+            if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            std::vector<uint8_t> raw_h(bytes);
+            std::vector<uint8_t> planes_h(bytes);
+            if (cudaMemcpy(raw_h.data(), m.codes, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            const int64_t nb = m.cols / 32;
+            const uint64_t code_bytes = (uint64_t) m.rows * (uint64_t) m.cols;
+            int8_t* dst_codes = reinterpret_cast<int8_t*>(planes_h.data());
+            uint16_t* dst_scales = reinterpret_cast<uint16_t*>(planes_h.data() + code_bytes);
+            for (int64_t r = 0; r < m.rows; ++r) {
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* src = raw_h.data() + ((size_t) r * (size_t) nb + (size_t) b) * 34ull;
+                    std::memcpy(dst_scales + (size_t) r * (size_t) nb + (size_t) b, src, 2);
+                    std::memcpy(dst_codes + (size_t) r * (size_t) m.cols + (size_t) b * 32ull, src + 2, 32);
+                }
+            }
+            if (cudaMemcpy(const_cast<int8_t*>(m.codes), planes_h.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+        prefill::q8::transpose_scales(m.scales, m.rows, m.cols, const_cast<uint16_t*>(m.scales_t), nullptr);
+        return true;
+    };
+
+    bool prep_ok = prep_q8(head_);
+    for (auto& lw : layers_) {
+        if (!prep_ok) break;
+        if (lw.recurrent) {
+            prep_ok = prep_q8(lw.qkv) && prep_q8(lw.gate_z) && prep_q8(lw.ssm_out);
+        } else {
+            prep_ok = prep_q8(lw.q) && prep_q8(lw.k) && prep_q8(lw.v) && prep_q8(lw.o);
+        }
+        if (prep_ok) prep_ok = prep_q8(lw.shexp_gate) && prep_q8(lw.shexp_up) && prep_q8(lw.shexp_down);
+    }
+    if (prep_ok && mtp_.present) {
+        prep_ok = prep_q8(mtp_.eh_proj) && prep_q8(mtp_.layer.q) && prep_q8(mtp_.layer.k) &&
+                  prep_q8(mtp_.layer.v) && prep_q8(mtp_.layer.o) && prep_q8(mtp_.layer.shexp_gate) &&
+                  prep_q8(mtp_.layer.shexp_up) && prep_q8(mtp_.layer.shexp_down);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) prep_ok = false;
+    if (tmp_dev) cudaFree(tmp_dev);
+    if (!prep_ok) {
+        return {model::Status::Error, "qwen35moe: CUDA error converting Q8 planes during attach"};
+    }
+
     if (!tier_->attach(err)) return {model::Status::Error, err};
     experts_ = TierExperts::make(*this, *tier_, tier_rows_, err);
     if (!experts_) return {model::Status::Error, err};
-
-    auto prep_q8 = [&](Q8Mat& m) {
-        kernels::wgemm::q8_planes(m.raw, (int) m.rows, (int) m.cols, const_cast<int8_t*>(m.codes), nullptr);
-        prefill::q8::transpose_scales(m.scales, m.rows, m.cols, const_cast<uint16_t*>(m.scales_t), nullptr);
-    };
-    prep_q8(head_);
-    for (auto& lw : layers_) {
-        if (lw.recurrent) {
-            prep_q8(lw.qkv);
-            prep_q8(lw.gate_z);
-            prep_q8(lw.ssm_out);
-        } else {
-            prep_q8(lw.q);
-            prep_q8(lw.k);
-            prep_q8(lw.v);
-            prep_q8(lw.o);
-        }
-        prep_q8(lw.shexp_gate);
-        prep_q8(lw.shexp_up);
-        prep_q8(lw.shexp_down);
-    }
-    if (mtp_.present) {
-        prep_q8(mtp_.eh_proj);
-        prep_q8(mtp_.layer.q);
-        prep_q8(mtp_.layer.k);
-        prep_q8(mtp_.layer.v);
-        prep_q8(mtp_.layer.o);
-        prep_q8(mtp_.layer.shexp_gate);
-        prep_q8(mtp_.layer.shexp_up);
-        prep_q8(mtp_.layer.shexp_down);
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error during attach"};
-    }
     const int n_sess = std::max(1, req.sessions);
     for (int s = 0; s < n_sess; ++s) {
         auto sess = std::make_unique<Qwen35MoeSession>(*this, s);

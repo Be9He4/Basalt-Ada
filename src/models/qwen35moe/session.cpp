@@ -2,6 +2,7 @@
 #include "models/qwen35moe/session.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -101,7 +102,25 @@ Qwen35MoeSession::Qwen35MoeSession(Qwen35MoeModel& m, int id) : model_(m), id_(i
 Qwen35MoeSession::~Qwen35MoeSession() {
     const core::OnDevice dev_guard(model_.device());
     if (stream_) cudaStreamSynchronize(stream_);
+    if (pf_copy_stream_) cudaStreamSynchronize(pf_copy_stream_);
+    if (kv_stage_stream_) cudaStreamSynchronize(kv_stage_stream_);
     release_prefill_ws();
+    for (int i = 0; i < kStageSlots; ++i) {
+        if (pf_copied_[i]) cudaEventDestroy(pf_copied_[i]);
+        if (pf_used_[i]) cudaEventDestroy(pf_used_[i]);
+    }
+    if (pf_copy_stream_) cudaStreamDestroy(pf_copy_stream_);
+    if (kv_stage_free_) cudaEventDestroy(kv_stage_free_);
+    if (kv_stage_ready_) cudaEventDestroy(kv_stage_ready_);
+    if (kv_stage_stream_) cudaStreamDestroy(kv_stage_stream_);
+    if (pf_bounds_host_) cudaFreeHost(pf_bounds_host_);
+    if (pf_grp_bounds_host_) cudaFreeHost(pf_grp_bounds_host_);
+    for (void* p : k_far_fp16_h_) if (p) cudaFreeHost(p);
+    for (void* p : v_far_fp16_h_) if (p) cudaFreeHost(p);
+    for (void* p : k_far_i8_h_) if (p) cudaFreeHost(p);
+    for (void* p : v_far_i8_h_) if (p) cudaFreeHost(p);
+    for (void* p : ks_far_i8_h_) if (p) cudaFreeHost(p);
+    for (void* p : vs_far_i8_h_) if (p) cudaFreeHost(p);
     for (void* p : dev_owned_) cudaFree(p);
     dev_owned_.clear();
     if (stream_) cudaStreamDestroy(stream_);
@@ -132,36 +151,124 @@ bool Qwen35MoeSession::init(std::string& err) {
                    ? std::min(model_.flags().spec, kMaxSpec)
                    : 1;
 
-    // 1. KV cache (trunk attention layers + optional MTP layer)
+    // 1. KV cache (trunk attention layers + optional MTP layer), near ElasticArray on GPU + optional far pinned RAM
     n_kv_layers_ = model_.n_attn_layers() + (model_.mtp().present ? 1 : 0);
-    const int64_t kv_elems = ctx * g.n_kv * g.head_dim;
+    kv_resident_ = model_.kv_resident();
+    kv_far_cells_ = model_.kv_far_cells();
+    kv_backed_ = 0;
+    const int64_t near_elems = kv_resident_ * g.n_kv * g.head_dim;
+    const int64_t far_elems = kv_far_cells_ * g.n_kv * g.head_dim;
+    const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (model_.kv_format() == KvFormat::Int8) {
+        el_k_.resize((size_t) n_kv_layers_);
+        el_v_.resize((size_t) n_kv_layers_);
+        el_ks_.resize((size_t) n_kv_layers_);
+        el_vs_.resize((size_t) n_kv_layers_);
         k_i8_.resize((size_t) n_kv_layers_);
         v_i8_.resize((size_t) n_kv_layers_);
         ks_i8_.resize((size_t) n_kv_layers_);
         vs_i8_.resize((size_t) n_kv_layers_);
-        const size_t cbytes = kernels::kv_code_bytes((size_t) kv_elems, false);
-        const size_t sbytes = kernels::kv_scale_bytes((size_t) kv_elems, false);
+        const size_t cbytes = kernels::kv_code_bytes((size_t) near_elems, false);
+        const size_t sbytes = kernels::kv_scale_bytes((size_t) near_elems, false);
         for (int i = 0; i < n_kv_layers_; ++i) {
-            if (!(k_i8_[i] = (int8_t*) dev_alloc(cbytes, err, "kv_k8")) ||
-                !(v_i8_[i] = (int8_t*) dev_alloc(cbytes, err, "kv_v8")) ||
-                !(ks_i8_[i] = (uint16_t*) dev_alloc(sbytes, err, "kv_ks")) ||
-                !(vs_i8_[i] = (uint16_t*) dev_alloc(sbytes, err, "kv_vs"))) {
+            el_k_[i] = std::make_unique<core::ElasticArray>();
+            el_v_[i] = std::make_unique<core::ElasticArray>();
+            el_ks_[i] = std::make_unique<core::ElasticArray>();
+            el_vs_[i] = std::make_unique<core::ElasticArray>();
+            if (!el_k_[i]->open(cbytes, err, 1) || !el_v_[i]->open(cbytes, err, 1) ||
+                !el_ks_[i]->open(sbytes, err, 1) || !el_vs_[i]->open(sbytes, err, 1)) {
                 return false;
             }
+            k_i8_[i] = reinterpret_cast<int8_t*>(el_k_[i]->data());
+            v_i8_[i] = reinterpret_cast<int8_t*>(el_v_[i]->data());
+            ks_i8_[i] = reinterpret_cast<uint16_t*>(el_ks_[i]->data());
+            vs_i8_[i] = reinterpret_cast<uint16_t*>(el_vs_[i]->data());
             kv_bytes_total_ += 2 * (cbytes + sbytes);
         }
+        if (kv_far_cells_ > 0) {
+            k_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+            v_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+            ks_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+            vs_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+            k_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            v_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            ks_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            vs_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            const size_t fcbytes = kernels::kv_code_bytes((size_t) far_elems, false);
+            const size_t fsbytes = kernels::kv_scale_bytes((size_t) far_elems, false);
+            for (int i = 0; i < n_kv_layers_; ++i) {
+                if (cudaHostAlloc((void**) &k_far_i8_h_[i], fcbytes, mapped) != cudaSuccess ||
+                    cudaHostAlloc((void**) &v_far_i8_h_[i], fcbytes, mapped) != cudaSuccess ||
+                    cudaHostAlloc((void**) &ks_far_i8_h_[i], fsbytes, mapped) != cudaSuccess ||
+                    cudaHostAlloc((void**) &vs_far_i8_h_[i], fsbytes, mapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &k_far_i8_d_[i], k_far_i8_h_[i], 0) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &v_far_i8_d_[i], v_far_i8_h_[i], 0) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &ks_far_i8_d_[i], ks_far_i8_h_[i], 0) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &vs_far_i8_d_[i], vs_far_i8_h_[i], 0) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "qwen35moe: cannot allocate pinned host RAM for far int8 KV cache";
+                    return false;
+                }
+            }
+        }
     } else {
+        el_k_.resize((size_t) n_kv_layers_);
+        el_v_.resize((size_t) n_kv_layers_);
         k_fp16_.resize((size_t) n_kv_layers_);
         v_fp16_.resize((size_t) n_kv_layers_);
-        const size_t bytes = (size_t) kv_elems * sizeof(uint16_t);
+        const size_t bytes = (size_t) near_elems * sizeof(uint16_t);
         for (int i = 0; i < n_kv_layers_; ++i) {
-            if (!(k_fp16_[i] = (uint16_t*) dev_alloc(bytes, err, "kv_k16")) ||
-                !(v_fp16_[i] = (uint16_t*) dev_alloc(bytes, err, "kv_v16"))) {
-                return false;
-            }
+            el_k_[i] = std::make_unique<core::ElasticArray>();
+            el_v_[i] = std::make_unique<core::ElasticArray>();
+            if (!el_k_[i]->open(bytes, err, 1) || !el_v_[i]->open(bytes, err, 1)) return false;
+            k_fp16_[i] = reinterpret_cast<uint16_t*>(el_k_[i]->data());
+            v_fp16_[i] = reinterpret_cast<uint16_t*>(el_v_[i]->data());
             kv_bytes_total_ += 2 * bytes;
         }
+        if (kv_far_cells_ > 0) {
+            k_far_fp16_h_.assign((size_t) n_kv_layers_, nullptr);
+            v_far_fp16_h_.assign((size_t) n_kv_layers_, nullptr);
+            k_far_fp16_d_.assign((size_t) n_kv_layers_, nullptr);
+            v_far_fp16_d_.assign((size_t) n_kv_layers_, nullptr);
+            const size_t fbytes = (size_t) far_elems * sizeof(uint16_t);
+            for (int i = 0; i < n_kv_layers_; ++i) {
+                if (cudaHostAlloc((void**) &k_far_fp16_h_[i], fbytes, mapped) != cudaSuccess ||
+                    cudaHostAlloc((void**) &v_far_fp16_h_[i], fbytes, mapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &k_far_fp16_d_[i], k_far_fp16_h_[i], 0) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &v_far_fp16_d_[i], v_far_fp16_h_[i], 0) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "qwen35moe: cannot allocate pinned host RAM for far fp16 KV cache";
+                    return false;
+                }
+            }
+        }
+    }
+    if (kv_far_cells_ > 0) {
+        if (cudaStreamCreateWithFlags(&kv_stage_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_stage_free_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_stage_ready_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "qwen35moe: cannot create KV staging stream/events";
+            return false;
+        }
+    }
+    if (cudaStreamCreateWithFlags(&pf_copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "qwen35moe: cannot create prefill copy stream";
+        return false;
+    }
+    for (int i = 0; i < kStageSlots; ++i) {
+        if (cudaEventCreateWithFlags(&pf_copied_[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pf_used_[i], cudaEventDisableTiming) != cudaSuccess) {
+            err = "qwen35moe: cannot create prefill staging events";
+            return false;
+        }
+    }
+    const size_t max_grp_bounds = (size_t) (g.n_expert + 1) +
+                                  (size_t) ((g.n_expert + kMmqGroup - 1) / kMmqGroup) * (size_t) (kMmqGroup + 1);
+    if (cudaHostAlloc((void**) &pf_bounds_host_, (size_t) (g.n_expert + 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &pf_grp_bounds_host_, max_grp_bounds * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        err = "qwen35moe: cannot allocate pinned prefill bounds";
+        return false;
     }
 
     // 2. GDN state + conv history
@@ -306,6 +413,40 @@ void Qwen35MoeSession::reset_if_pos0(int64_t pos) {
     if (gdn_state_ && gdn_state_bytes_ > 0) {
         cudaMemsetAsync(gdn_state_, 0, gdn_state_bytes_, stream_);
     }
+    if (kv_backed_ > 0) {
+        if (stream_) cudaStreamSynchronize(stream_);
+        for (auto& a : el_k_) if (a) a->trim(0);
+        for (auto& a : el_v_) if (a) a->trim(0);
+        for (auto& a : el_ks_) if (a) a->trim(0);
+        for (auto& a : el_vs_) if (a) a->trim(0);
+        kv_backed_ = 0;
+    }
+}
+
+bool Qwen35MoeSession::ensure_kv(int64_t cells, std::string& err) {
+    const int64_t want = std::min(cells, kv_resident_);
+    if (want <= kv_backed_) return true;
+    const Geometry& g = model_.geo();
+    const int64_t elems = want * g.n_kv * g.head_dim;
+    if (model_.kv_format() == KvFormat::Int8) {
+        const uint64_t cb = kernels::kv_code_bytes((size_t) elems, false);
+        const uint64_t sb = kernels::kv_scale_bytes((size_t) elems, false);
+        for (int i = 0; i < n_kv_layers_; ++i) {
+            if (!el_k_[(size_t) i]->ensure(cb, 0, err) ||
+                !el_v_[(size_t) i]->ensure(cb, 0, err) ||
+                !el_ks_[(size_t) i]->ensure(sb, 0, err) ||
+                !el_vs_[(size_t) i]->ensure(sb, 0, err)) {
+                return false;
+            }
+        }
+    } else {
+        const uint64_t b = (uint64_t) elems * sizeof(uint16_t);
+        for (int i = 0; i < n_kv_layers_; ++i) {
+            if (!el_k_[(size_t) i]->ensure(b, 0, err) || !el_v_[(size_t) i]->ensure(b, 0, err)) return false;
+        }
+    }
+    kv_backed_ = want;
+    return true;
 }
 
 kernels::KvInt8 Qwen35MoeSession::kv_int8_layer(int attn_idx) const {
@@ -317,6 +458,71 @@ kernels::KvInt8 Qwen35MoeSession::kv_int8_layer(int attn_idx) const {
         q8.vs = vs_i8_[(size_t) attn_idx];
     }
     return q8;
+}
+
+kernels::KvFar Qwen35MoeSession::kv_far_layer(int attn_idx) const {
+    kernels::KvFar far;
+    if (kv_far_cells_ <= 0) return far;
+    far.at = kv_resident_;
+    if (model_.kv_format() == KvFormat::Int8) {
+        far.q8.k = k_far_i8_d_[(size_t) attn_idx];
+        far.q8.v = v_far_i8_d_[(size_t) attn_idx];
+        far.q8.ks = ks_far_i8_d_[(size_t) attn_idx];
+        far.q8.vs = vs_far_i8_d_[(size_t) attn_idx];
+    } else {
+        far.k = k_far_fp16_d_[(size_t) attn_idx];
+        far.v = v_far_fp16_d_[(size_t) attn_idx];
+    }
+    return far;
+}
+
+kernels::KvFar Qwen35MoeSession::kv_far_host(int attn_idx) const {
+    kernels::KvFar far;
+    if (kv_far_cells_ <= 0) return far;
+    far.at = kv_resident_;
+    if (model_.kv_format() == KvFormat::Int8) {
+        far.q8.k = k_far_i8_h_[(size_t) attn_idx];
+        far.q8.v = v_far_i8_h_[(size_t) attn_idx];
+        far.q8.ks = ks_far_i8_h_[(size_t) attn_idx];
+        far.q8.vs = vs_far_i8_h_[(size_t) attn_idx];
+    } else {
+        far.k = k_far_fp16_h_[(size_t) attn_idx];
+        far.v = v_far_fp16_h_[(size_t) attn_idx];
+    }
+    return far;
+}
+
+void Qwen35MoeSession::stage_kv_rows(const kernels::KvFar& far_host, int64_t r0, int64_t r1, cudaStream_t s) {
+    if (r1 <= r0) return;
+    const Geometry& g = model_.geo();
+    const size_t row = (size_t) g.n_kv * g.head_dim;
+    const size_t o = (size_t) r0 * row;
+    const size_t n = (size_t) (r1 - r0) * row;
+    if (far_host.q8.k) {
+        cudaMemcpyAsync(pf_kv_far_stage_.q8.k + o, far_host.q8.k + o, n, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pf_kv_far_stage_.q8.v + o, far_host.q8.v + o, n, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pf_kv_far_stage_.q8.ks + o / 64, far_host.q8.ks + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pf_kv_far_stage_.q8.vs + o / 64, far_host.q8.vs + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+    } else {
+        cudaMemcpyAsync(pf_kv_far_stage_.k + o, far_host.k + o, n * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pf_kv_far_stage_.v + o, far_host.v + o, n * 2, cudaMemcpyHostToDevice, s);
+    }
+}
+
+void Qwen35MoeSession::stage_kv_prefetch(int attn_idx, int64_t pos) {
+    if (kv_far_cells_ <= 0 || pos <= kv_resident_ || attn_idx < 0 || attn_idx >= model_.n_attn_layers()) return;
+    cudaEventRecord(kv_stage_free_, stream_);
+    cudaStreamWaitEvent(kv_stage_stream_, kv_stage_free_, 0);
+    stage_kv_rows(kv_far_host(attn_idx), 0, pos - kv_resident_, kv_stage_stream_);
+    cudaEventRecord(kv_stage_ready_, kv_stage_stream_);
+}
+
+kernels::KvFar Qwen35MoeSession::stage_kv_far(int attn_idx, int64_t pos, int T) {
+    const kernels::KvFar far = kv_far_layer(attn_idx);
+    if (kv_far_cells_ <= 0 || pos + T <= kv_resident_) return far;
+    if (pos > kv_resident_) cudaStreamWaitEvent(stream_, kv_stage_ready_, 0);
+    stage_kv_rows(kv_far_host(attn_idx), std::max<int64_t>(0, pos - kv_resident_), pos + T - kv_resident_, stream_);
+    return pf_kv_far_stage_;
 }
 
 int Qwen35MoeSession::max_window() const { return max_win_; }
@@ -345,6 +551,7 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
     const int64_t Q = (int64_t) g.n_head * g.head_dim;
 
     std::string err;
+    if (!ensure_kv(pos0 + n_tok, err)) return {model::Status::Error, err};
     if (!model_.experts()->begin_window(stream_, err)) return {model::Status::Error, err};
     if (model_.tier()->route_lossy()) model_.tier()->publish_held(stream_);
 
@@ -360,9 +567,7 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
             float* gate_buf = commit_gate_ + (size_t) g_idx * commit_gb_stride_;
             float* beta_buf = commit_beta_ + (size_t) g_idx * commit_gb_stride_;
 
-            wgemm_q8_2(lw.qkv, qkv_buf, C, lw.gate_z, gdn_o_, V, act_pack_, n_tok, wgemm_ws_, stream_);
-            // Note: dec_gdn_rec_split reads z (lw.gate_z output) in dec_gdn_rec_norm, so keep z in gdn_y_ and o in gdn_o_!
-            cudaMemcpyAsync(gdn_y_, gdn_o_, (size_t) n_tok * V * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+            wgemm_q8_2(lw.qkv, qkv_buf, C, lw.gate_z, gdn_y_, V, act_pack_, n_tok, wgemm_ws_, stream_);
 
             kernels::DecRecArgs a;
             a.state = st;
@@ -380,6 +585,7 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
             a.beta = beta_buf;
             a.o = gdn_o_;
             a.y = nullptr;
+            a.y16 = reinterpret_cast<uint16_t*>(act_pack_);
             a.yq = yq_scratch_;
             a.C = (int) C;
             a.n_embd = (int) g.n_embd;
@@ -411,13 +617,11 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
                 kernels::gdn_commit_layers(cl, stream_, 32, max_win_);
             }
 
-            kernels::wgemm::pack(gdn_o_, V, V, n_tok, act_pack_, stream_);
-            // Wait: dec_gdn_rec_norm wrote q8_1 into yq_scratch_, so native_mmvq / native_q8_0_mmvq is exact and avoids re-packing!
-            kernels::native_q8_0_mmvq(lw.ssm_out.raw, yq_scratch_, gdn_y_, (int) V, (int) g.n_embd, n_tok, stream_);
-            kernels::add_scaled(x_, gdn_y_, nullptr, (int64_t) n_tok * g.n_embd, stream_);
+            wgemm_q8(lw.ssm_out, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
         } else {
             const int a_idx = model_.attn_slot(il);
             const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
+            const kernels::KvFar far_kv = kv_far_layer(a_idx);
             const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
             const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
 
@@ -425,11 +629,11 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
                        (int64_t) g.n_kv * g.head_dim, act_pack_, n_tok, wgemm_ws_, stream_);
             kernels::attn_qk_prepare(q_full_, k_proj_, v_proj_, lw.q_norm, lw.k_norm, g.eps, rope, pos_dev_, n_tok,
                                      g.n_head, g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache),
-                                     const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8);
+                                     const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8,
+                                     far_kv);
             kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, gqa_scratch_,
-                                     model_.context(), attn_out_, stream_, nullptr, q8);
-            kernels::attn_gate(attn_out_, q_full_, attn_gated_, n_tok, g.n_head, stream_);
-            kernels::wgemm::pack(attn_gated_, Q, Q, n_tok, act_pack_, stream_);
+                                     model_.context(), nullptr, stream_, nullptr, q8, q_full_,
+                                     reinterpret_cast<uint16_t*>(act_pack_), far_kv);
             wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
         }
 
@@ -478,6 +682,7 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
     }
 
     model_.experts()->end_window(n_tok, stream_);
+    model_.experts()->issue_copies();
 
     if (model_.mtp().present && h_win_) {
         cudaMemcpyAsync(h_win_, x_, (size_t) n_tok * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
@@ -590,20 +795,22 @@ model::Result Qwen35MoeSession::forward_mtp_tokens(const int32_t* tokens_dev, co
     }
     cudaMemcpyAsync(pos_dev_, pos3.data(), (size_t) n_tok * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
+    std::string err;
+    if (!ensure_kv(pos0 + n_tok, err)) return {model::Status::Error, err};
+
     kernels::wgemm::norm_pack(x_, lw.attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
     const int a_idx = model_.n_attn_layers();
     const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
+    const kernels::KvFar far_kv = kv_far_layer(a_idx);
     const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
     const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
 
     wgemm_q8_3(lw.q, q_full_, 2 * Q, lw.k, k_proj_, KV, lw.v, v_proj_, KV, act_pack_, n_tok, wgemm_ws_, stream_);
     kernels::attn_qk_prepare(q_full_, k_proj_, v_proj_, lw.q_norm, lw.k_norm, g.eps, rope, pos_dev_, n_tok, g.n_head,
                              g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache), const_cast<uint16_t*>(v_cache), pos0,
-                             stream_, g.head_dim, true, 0, nullptr, q8);
+                             stream_, g.head_dim, true, 0, nullptr, q8, far_kv);
     kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, gqa_scratch_, model_.context(),
-                             attn_out_, stream_, nullptr, q8);
-    kernels::attn_gate(attn_out_, q_full_, attn_gated_, n_tok, g.n_head, stream_);
-    kernels::wgemm::pack(attn_gated_, Q, Q, n_tok, act_pack_, stream_);
+                             nullptr, stream_, nullptr, q8, q_full_, reinterpret_cast<uint16_t*>(act_pack_), far_kv);
     wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
 
     // Layer 40 MoE (all 256 experts on GPU!) + shared expert
@@ -756,84 +963,171 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
     const int64_t V = g.gdn_value_dim();
     const int64_t Q = (int64_t) g.n_head * g.head_dim;
     const int64_t KV = (int64_t) g.n_kv * g.head_dim;
-    const int64_t max_pairs = chunk_len * g.n_used;
 
-    auto palloc = [&](size_t bytes, const char* tag) -> void* {
-        if (bytes == 0) return nullptr;
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            err = std::string("qwen35moe: out of device memory for prefill ") + tag;
-            return nullptr;
-        }
-        pf_owned_.push_back(p);
-        return p;
-    };
-
-    const size_t q8_act_bytes = prefill::q8::act_bytes(chunk_len, std::max<int64_t>({g.n_embd, V, Q, g.n_ff_shexp}));
-    const size_t xq_bytes = prefill::mmq::q8_bytes(max_pairs, g.n_embd);
-    const size_t hq_bytes = prefill::mmq::q8_bytes(max_pairs, g.n_ff_exp);
-    const size_t sort_scr = kernels::moe_sort_scratch((int) max_pairs, g.n_expert);
-    const size_t gdn_w = kernels::gdn_work_bytes(chunk_len, g.gdn_v_heads);
-
-    uint64_t max_stride = 0, max_pad = 0;
+    uint64_t max_stride = 0, max_pad = 0, max_gu_slot = 0, max_dn_slot = 0;
     for (int il = 0; il < g.n_layers; ++il) {
         max_stride = std::max<uint64_t>(max_stride, model_.layer(il).expert_stride);
         max_pad = std::max<uint64_t>(max_pad, prefill::mmq::read_past_bytes(model_.layer(il).gu_type, g.n_embd));
         max_pad = std::max<uint64_t>(max_pad, prefill::mmq::read_past_bytes(model_.layer(il).d_type, g.n_ff_exp));
+        max_gu_slot = std::max<uint64_t>(max_gu_slot, prefill::mmq::gu_slot_bytes(model_.layer(il).gu_type,
+                                                                                 model_.layer(il).gu_type, g.n_ff_exp, g.n_embd));
+        max_dn_slot = std::max<uint64_t>(max_dn_slot, prefill::mmq::matrix_bytes(model_.layer(il).d_type, g.n_embd, g.n_ff_exp));
     }
-    const size_t stage_bytes = (size_t) model_.stage_experts() * max_stride + max_pad;
+    const size_t stage_bytes = (size_t) kStageSlots * max_stride + max_pad;
+    const size_t grp_gu_bytes = (size_t) kMmqGroup * max_gu_slot + max_pad;
+    const size_t grp_d_bytes = (size_t) kMmqGroup * max_dn_slot + max_pad;
+    const size_t grp_bounds_bytes = ((size_t) (g.n_expert + 1) +
+                                     (size_t) ((g.n_expert + kMmqGroup - 1) / kMmqGroup) * (size_t) (kMmqGroup + 1)) *
+                                    sizeof(int32_t);
+    size_t kv_far_stage_bytes = 0;
+    if (kv_far_cells_ > 0) {
+        const size_t elems = (size_t) kv_far_cells_ * (size_t) g.n_kv * (size_t) g.head_dim;
+        kv_far_stage_bytes = model_.kv_format() == KvFormat::Int8
+                                 ? 2 * (kernels::kv_code_bytes(elems, false) + kernels::kv_scale_bytes(elems, false))
+                                 : 2 * elems * sizeof(uint16_t);
+    }
 
-    if (!(pf_tok_dev_ = (int32_t*) palloc((size_t) chunk_len * sizeof(int32_t), "tok")) ||
-        !(pf_pos_dev_ = (int32_t*) palloc((size_t) chunk_len * 3 * sizeof(int32_t), "pos")) ||
-        !(pf_x_ = (float*) palloc((size_t) chunk_len * g.n_embd * sizeof(float), "x")) ||
-        !(pf_x_norm_ = (float*) palloc((size_t) chunk_len * g.n_embd * sizeof(float), "x_norm")) ||
-        !(pf_q8_act_ = palloc(q8_act_bytes, "q8_act")) ||
-        !(pf_q_full_ = (float*) palloc((size_t) chunk_len * 2 * Q * sizeof(float), "q_full")) ||
-        !(pf_k_ = (float*) palloc((size_t) chunk_len * KV * sizeof(float), "k")) ||
-        !(pf_v_ = (float*) palloc((size_t) chunk_len * KV * sizeof(float), "v")) ||
-        !(pf_q_rot_ = (float*) palloc((size_t) chunk_len * Q * sizeof(float), "q_rot")) ||
-        !(pf_attn_out_ = (float*) palloc((size_t) chunk_len * Q * sizeof(float), "attn_out")) ||
-        !(pf_attn_gated_ = (float*) palloc((size_t) chunk_len * Q * sizeof(float), "attn_gated")) ||
-        !(pf_gdn_qkv_ = (float*) palloc((size_t) chunk_len * C * sizeof(float), "gdn_qkv")) ||
-        !(pf_gdn_h_ = (float*) palloc((size_t) chunk_len * C * sizeof(float), "gdn_h")) ||
-        !(pf_gdn_z_ = (float*) palloc((size_t) chunk_len * V * sizeof(float), "gdn_z")) ||
-        !(pf_gdn_ab_ = (float*) palloc((size_t) chunk_len * 2 * g.gdn_v_heads * sizeof(float), "gdn_ab")) ||
-        !(pf_gdn_gate_ = (float*) palloc((size_t) chunk_len * g.gdn_v_heads * sizeof(float), "gdn_gate")) ||
-        !(pf_gdn_beta_ = (float*) palloc((size_t) chunk_len * g.gdn_v_heads * sizeof(float), "gdn_beta")) ||
-        !(pf_gdn_work_ = palloc(gdn_w, "gdn_work")) ||
-        !(pf_gdn_y_ = (float*) palloc((size_t) chunk_len * V * sizeof(float), "gdn_y")) ||
-        !(pf_gdn_yn_ = (float*) palloc((size_t) chunk_len * V * sizeof(float), "gdn_yn")) ||
-        !(pf_router_logits_ = (float*) palloc((size_t) chunk_len * g.n_expert * sizeof(float), "router_logits")) ||
-        !(pf_router_ids_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "router_ids")) ||
-        !(pf_router_weights_ = (float*) palloc((size_t) max_pairs * sizeof(float), "router_weights")) ||
-        !(pf_sort_scratch_ = palloc(sort_scr, "sort_scratch")) ||
-        !(pf_bounds_ = (int32_t*) palloc((size_t) (g.n_expert + 1) * sizeof(int32_t), "bounds")) ||
-        !(pf_sort_tok_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_tok")) ||
-        !(pf_sort_dst_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_dst")) ||
-        !(pf_sort_exp_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_exp")) ||
-        !(pf_id_map_dev_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "id_map")) ||
-        !(pf_xq_ = palloc(xq_bytes, "xq")) ||
-        !(pf_moe_gu_ = (float*) palloc((size_t) max_pairs * 2 * g.n_ff_exp * sizeof(float), "moe_gu")) ||
-        !(pf_moe_h_ = (float*) palloc((size_t) max_pairs * g.n_ff_exp * sizeof(float), "moe_h")) ||
-        !(pf_moe_hq_ = palloc(hq_bytes, "moe_hq")) ||
-        !(pf_moe_out_ = (float*) palloc((size_t) max_pairs * g.n_embd * sizeof(float), "moe_out")) ||
-        !(pf_shexp_gate_ = (float*) palloc((size_t) chunk_len * sizeof(float), "shexp_gate")) ||
-        !(pf_shexp_g_ = (float*) palloc((size_t) chunk_len * g.n_ff_shexp * sizeof(float), "shexp_g")) ||
-        !(pf_shexp_u_ = (float*) palloc((size_t) chunk_len * g.n_ff_shexp * sizeof(float), "shexp_u")) ||
-        !(pf_shexp_h_ = (float*) palloc((size_t) chunk_len * g.n_ff_shexp * sizeof(float), "shexp_h")) ||
-        !(pf_shexp_out_ = (float*) palloc((size_t) chunk_len * g.n_embd * sizeof(float), "shexp_out")) ||
-        !(pf_stage_dev_ = (uint8_t*) palloc(stage_bytes, "stage"))) {
-        release_prefill_ws();
-        return false;
+    auto try_alloc_chunk = [&](int64_t len) -> bool {
+        const int64_t max_pairs = len * g.n_used;
+        const size_t q8_act_bytes = prefill::q8::act_bytes(len, std::max<int64_t>({g.n_embd, V, Q, g.n_ff_shexp}));
+        const size_t xq_bytes = prefill::mmq::q8_bytes(max_pairs, g.n_embd);
+        const size_t hq_bytes = prefill::mmq::q8_bytes(max_pairs, g.n_ff_exp);
+        const size_t sort_scr = kernels::moe_sort_scratch((int) max_pairs, g.n_expert);
+        const size_t gdn_w = kernels::gdn_work_bytes(len, g.gdn_v_heads);
+        const size_t gqa_split_f = model_.kv_format() == KvFormat::Int8
+                                       ? kernels::gqa_prompt_split_floats(len, g.n_head, 16)
+                                       : 0;
+
+        const size_t est =
+            (size_t) len * (sizeof(int32_t) * 4 + (size_t) (g.n_embd * 3 + 2 * Q + 2 * KV + 3 * Q + 2 * C + 3 * V +
+                                                             4 * g.gdn_v_heads + g.n_expert + 1 + 3 * g.n_ff_shexp) *
+                                                     sizeof(float)) +
+            (size_t) max_pairs * (sizeof(int32_t) * 5 + (size_t) (1 + 3 * g.n_ff_exp + g.n_embd) * sizeof(float)) +
+            q8_act_bytes + xq_bytes + hq_bytes + sort_scr + gdn_w + gqa_split_f * sizeof(float) +
+            stage_bytes + grp_gu_bytes + grp_d_bytes + grp_bounds_bytes + kv_far_stage_bytes;
+
+        if (model_.tier() && !pf_tier_lent_) {
+            size_t free_b = 0, total_b = 0;
+            core::gpu_mem_info(&free_b, &total_b);
+            const uint64_t floor = model_.tier()->free_floor();
+            const uint64_t want = (uint64_t) est + 64ull * (1ull << 20);
+            if (free_b < want + floor) {
+                model_.tier()->settle();
+                const int64_t before = model_.tier()->slots();
+                model_.tier()->shrink();
+                if (model_.tier()->partial_lend()) {
+                    size_t free_after = 0, total_after = 0;
+                    core::gpu_mem_info(&free_after, &total_after);
+                    if (free_after < want + floor && !model_.tier()->lend((want + floor) - free_after)) {
+                        model_.tier()->lend_all();
+                    }
+                }
+                pf_tier_lent_ = true;
+                basalt::log::info("basalt qwen35moe",
+                                  "prefill: borrowed VRAM from expert tier (%lld -> %lld slots, need %.0f MiB for chunk=%lld)",
+                                  (long long) before, (long long) model_.tier()->slots(),
+                                  (double) est / (double) (1ull << 20), (long long) len);
+            }
+        }
+
+        auto palloc = [&](size_t bytes, const char* tag) -> void* {
+            if (bytes == 0) return nullptr;
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                err = std::string("qwen35moe: out of device memory for prefill ") + tag;
+                return nullptr;
+            }
+            pf_owned_.push_back(p);
+            return p;
+        };
+
+        if (!(pf_tok_dev_ = (int32_t*) palloc((size_t) len * sizeof(int32_t), "tok")) ||
+            !(pf_pos_dev_ = (int32_t*) palloc((size_t) len * 3 * sizeof(int32_t), "pos")) ||
+            !(pf_x_ = (float*) palloc((size_t) len * g.n_embd * sizeof(float), "x")) ||
+            !(pf_x_norm_ = (float*) palloc((size_t) len * g.n_embd * sizeof(float), "x_norm")) ||
+            !(pf_q8_act_ = palloc(q8_act_bytes, "q8_act")) ||
+            !(pf_q_full_ = (float*) palloc((size_t) len * 2 * Q * sizeof(float), "q_full")) ||
+            !(pf_k_ = (float*) palloc((size_t) len * KV * sizeof(float), "k")) ||
+            !(pf_v_ = (float*) palloc((size_t) len * KV * sizeof(float), "v")) ||
+            !(pf_q_rot_ = (float*) palloc((size_t) len * Q * sizeof(float), "q_rot")) ||
+            !(pf_attn_out_ = (float*) palloc((size_t) len * Q * sizeof(float), "attn_out")) ||
+            !(pf_attn_gated_ = (float*) palloc((size_t) len * Q * sizeof(float), "attn_gated")) ||
+            (gqa_split_f > 0 && !(pf_gqa_split_ = (float*) palloc(gqa_split_f * sizeof(float), "gqa_split"))) ||
+            !(pf_gdn_qkv_ = (float*) palloc((size_t) len * C * sizeof(float), "gdn_qkv")) ||
+            !(pf_gdn_h_ = (float*) palloc((size_t) len * C * sizeof(float), "gdn_h")) ||
+            !(pf_gdn_z_ = (float*) palloc((size_t) len * V * sizeof(float), "gdn_z")) ||
+            !(pf_gdn_ab_ = (float*) palloc((size_t) len * 2 * g.gdn_v_heads * sizeof(float), "gdn_ab")) ||
+            !(pf_gdn_gate_ = (float*) palloc((size_t) len * g.gdn_v_heads * sizeof(float), "gdn_gate")) ||
+            !(pf_gdn_beta_ = (float*) palloc((size_t) len * g.gdn_v_heads * sizeof(float), "gdn_beta")) ||
+            !(pf_gdn_work_ = palloc(gdn_w, "gdn_work")) ||
+            !(pf_gdn_y_ = (float*) palloc((size_t) len * V * sizeof(float), "gdn_y")) ||
+            !(pf_gdn_yn_ = (float*) palloc((size_t) len * V * sizeof(float), "gdn_yn")) ||
+            !(pf_router_logits_ = (float*) palloc((size_t) len * g.n_expert * sizeof(float), "router_logits")) ||
+            !(pf_router_ids_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "router_ids")) ||
+            !(pf_router_weights_ = (float*) palloc((size_t) max_pairs * sizeof(float), "router_weights")) ||
+            !(pf_sort_scratch_ = palloc(sort_scr, "sort_scratch")) ||
+            !(pf_bounds_ = (int32_t*) palloc((size_t) (g.n_expert + 1) * sizeof(int32_t), "bounds")) ||
+            !(pf_sort_tok_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_tok")) ||
+            !(pf_sort_dst_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_dst")) ||
+            !(pf_sort_exp_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "sort_exp")) ||
+            !(pf_grp_bounds_dev_ = (int32_t*) palloc(grp_bounds_bytes, "grp_bounds")) ||
+            !(pf_id_map_dev_ = (int32_t*) palloc((size_t) max_pairs * sizeof(int32_t), "id_map")) ||
+            !(pf_xq_ = palloc(xq_bytes, "xq")) ||
+            !(pf_moe_gu_ = (float*) palloc((size_t) max_pairs * 2 * g.n_ff_exp * sizeof(float), "moe_gu")) ||
+            !(pf_moe_h_ = (float*) palloc((size_t) max_pairs * g.n_ff_exp * sizeof(float), "moe_h")) ||
+            !(pf_moe_hq_ = palloc(hq_bytes, "moe_hq")) ||
+            !(pf_moe_out_ = (float*) palloc((size_t) max_pairs * g.n_embd * sizeof(float), "moe_out")) ||
+            !(pf_shexp_gate_ = (float*) palloc((size_t) len * sizeof(float), "shexp_gate")) ||
+            !(pf_shexp_g_ = (float*) palloc((size_t) len * g.n_ff_shexp * sizeof(float), "shexp_g")) ||
+            !(pf_shexp_u_ = (float*) palloc((size_t) len * g.n_ff_shexp * sizeof(float), "shexp_u")) ||
+            !(pf_shexp_h_ = (float*) palloc((size_t) len * g.n_ff_shexp * sizeof(float), "shexp_h")) ||
+            !(pf_shexp_out_ = (float*) palloc((size_t) len * g.n_embd * sizeof(float), "shexp_out")) ||
+            !(pf_stage_dev_ = (uint8_t*) palloc(stage_bytes, "stage")) ||
+            !(pf_grp_gu_ = (uint8_t*) palloc(grp_gu_bytes, "grp_gu")) ||
+            !(pf_grp_d_ = (uint8_t*) palloc(grp_d_bytes, "grp_d"))) {
+            release_prefill_ws();
+            return false;
+        }
+        pf_gqa_split_floats_ = gqa_split_f;
+        pf_kv_far_stage_ = {};
+        if (kv_far_cells_ > 0) {
+            pf_kv_far_stage_.at = kv_resident_;
+            const size_t elems = (size_t) kv_far_cells_ * (size_t) g.n_kv * (size_t) g.head_dim;
+            if (model_.kv_format() == KvFormat::Int8) {
+                const size_t cb = kernels::kv_code_bytes(elems, false);
+                const size_t sb = kernels::kv_scale_bytes(elems, false);
+                if (!(pf_kv_far_stage_.q8.k = (int8_t*) palloc(cb, "kv_far_k8")) ||
+                    !(pf_kv_far_stage_.q8.v = (int8_t*) palloc(cb, "kv_far_v8")) ||
+                    !(pf_kv_far_stage_.q8.ks = (uint16_t*) palloc(sb, "kv_far_ks")) ||
+                    !(pf_kv_far_stage_.q8.vs = (uint16_t*) palloc(sb, "kv_far_vs"))) {
+                    release_prefill_ws();
+                    return false;
+                }
+            } else {
+                const size_t fb = elems * sizeof(uint16_t);
+                if (!(pf_kv_far_stage_.k = (uint16_t*) palloc(fb, "kv_far_k16")) ||
+                    !(pf_kv_far_stage_.v = (uint16_t*) palloc(fb, "kv_far_v16"))) {
+                    release_prefill_ws();
+                    return false;
+                }
+            }
+        }
+        pf_cap_ = len;
+        return true;
+    };
+
+    int64_t try_len = chunk_len;
+    while (!try_alloc_chunk(try_len)) {
+        if (try_len <= 256) return false;
+        try_len = std::max<int64_t>(256, try_len / 2);
     }
 
     cudaMemsetAsync(pf_stage_dev_, 0, stage_bytes, stream_);
-    pf_id_map_host_.resize((size_t) max_pairs);
+    pf_id_map_host_.resize((size_t) (pf_cap_ * g.n_used));
     std::iota(pf_id_map_host_.begin(), pf_id_map_host_.end(), 0);
-    cudaMemcpyAsync(pf_id_map_dev_, pf_id_map_host_.data(), (size_t) max_pairs * sizeof(int32_t),
+    cudaMemcpyAsync(pf_id_map_dev_, pf_id_map_host_.data(), (size_t) (pf_cap_ * g.n_used) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream_);
-    pf_bounds_host_.resize((size_t) g.n_expert + 1);
     if (!mmq_ctx_) {
         mmq_ctx_ = std::make_unique<prefill::mmq::Context>();
         for (int il = 0; il < g.n_layers; ++il) {
@@ -841,7 +1135,6 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
             prefill::mmq::load(model_.layer(il).d_type, g.n_embd);
         }
     }
-    pf_cap_ = chunk_len;
     return cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
@@ -849,12 +1142,31 @@ void Qwen35MoeSession::release_prefill_ws() {
     if (pf_owned_.empty()) return;
     const core::OnDevice dev_guard(model_.device());
     if (stream_) cudaStreamSynchronize(stream_);
+    if (pf_copy_stream_) cudaStreamSynchronize(pf_copy_stream_);
+    if (kv_stage_stream_) cudaStreamSynchronize(kv_stage_stream_);
     for (void* p : pf_owned_) cudaFree(p);
     pf_owned_.clear();
+    pf_kv_far_stage_ = {};
+    pf_gqa_split_ = nullptr;
+    pf_gqa_split_floats_ = 0;
     pf_cap_ = 0;
 }
 
-void Qwen35MoeSession::end_prompt() { release_prefill_ws(); }
+void Qwen35MoeSession::end_prompt() {
+    release_prefill_ws();
+    if (pf_tier_lent_ && model_.tier()) {
+        pf_tier_lent_ = false;
+        const core::OnDevice dev_guard(model_.device());
+        const int64_t before = model_.tier()->slots();
+        std::string rerr;
+        if (!model_.tier()->reclaim(rerr, /*restore=*/true)) {
+            basalt::log::warn("basalt qwen35moe", "prefill reclaim: %s", rerr.c_str());
+        }
+        model_.tier()->grow();
+        basalt::log::info("basalt qwen35moe", "prefill: yielded VRAM back to expert tier (%lld -> %lld slots)",
+                          (long long) before, (long long) model_.tier()->slots());
+    }
+}
 
 model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host, const float* emb_rows_host,
                                                      int n_tok, int64_t pos0, const int32_t* mrope_pos_host) {
@@ -863,6 +1175,7 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
     const kernels::RopeSpec rope = make_rope_spec(g);
 
     std::string err;
+    if (!ensure_kv(pos0 + n_tok, err)) return {model::Status::Error, err};
     if (!ensure_prefill_ws(n_tok, err)) return {model::Status::Error, err};
     if (model_.experts() && !model_.experts()->prompt_begin(stream_, err)) return {model::Status::Error, err};
 
@@ -894,6 +1207,20 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
     const int64_t Q = (int64_t) g.n_head * g.head_dim;
     const int64_t KV = (int64_t) g.n_kv * g.head_dim;
 
+    uint64_t max_stride = 0, max_pad = 0;
+    for (int il = 0; il < g.n_layers; ++il) {
+        max_stride = std::max<uint64_t>(max_stride, model_.layer(il).expert_stride);
+        max_pad = std::max<uint64_t>(max_pad, prefill::mmq::read_past_bytes(model_.layer(il).gu_type, g.n_embd));
+        max_pad = std::max<uint64_t>(max_pad, prefill::mmq::read_past_bytes(model_.layer(il).d_type, g.n_ff_exp));
+    }
+    int stage_next = 0;
+    bool stage_live[kStageSlots] = {};
+    int used_of[kStageSlots] = {};
+    std::vector<int32_t> order;
+    std::vector<int> stage_of;
+
+    if (kv_far_cells_ > 0 && model_.n_attn_layers() > 0) stage_kv_prefetch(0, pos0);
+
     for (int il = 0; il < g.n_layers; ++il) {
         const LayerWeights& lw = model_.layer(il);
         kernels::rms_norm_rows(pf_x_, lw.attn_norm, n_tok, (int) g.n_embd, g.eps, pf_x_norm_, stream_);
@@ -922,6 +1249,7 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
         } else {
             const int a_idx = model_.attn_slot(il);
             const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
+            const kernels::KvFar far_kv = kv_far_layer(a_idx);
             const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
             const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
 
@@ -933,9 +1261,12 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
             prefill::q8::gemm_segmented(seg, 3, g.n_embd, pf_q8_act_, n_tok, prefill::q8::Epilogue::Store, stream_);
             kernels::attn_qk_prepare(pf_q_full_, pf_k_, pf_v_, lw.q_norm, lw.k_norm, g.eps, rope, pf_pos_dev_, n_tok,
                                      g.n_head, g.n_kv, pf_q_rot_, const_cast<uint16_t*>(k_cache),
-                                     const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8);
+                                     const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8,
+                                     far_kv);
+            const kernels::KvFar read_far = stage_kv_far(a_idx, pos0, n_tok);
             kernels::gqa_prompt_attn(pf_q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, pf_attn_out_, stream_,
-                                     q8);
+                                     q8, pf_gqa_split_, pf_gqa_split_floats_, read_far);
+            if (kv_far_cells_ > 0) stage_kv_prefetch(a_idx + 1, pos0);
             kernels::attn_gate(pf_attn_out_, pf_q_full_, pf_attn_gated_, n_tok, g.n_head, stream_);
             prefill::q8::quantize(pf_attn_gated_, n_tok, Q, Q, pf_q8_act_, stream_);
             prefill::q8::gemm(lw.o.codes, lw.o.scales_t, g.n_embd, Q, pf_q8_act_, n_tok, pf_x_, g.n_embd,
@@ -967,11 +1298,11 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
         prefill::q8::gemm(lw.shexp_down.codes, lw.shexp_down.scales_t, g.n_embd, g.n_ff_shexp, pf_q8_act_, n_tok,
                           pf_shexp_out_, g.n_embd, prefill::q8::Epilogue::Store, stream_);
 
-        // Routed experts via MMQ
+        // Routed experts via pipelined batched MMQ (kMmqGroup = 16 experts per launch, single H2D copy)
         const int total_pairs = n_tok * g.n_used;
         kernels::moe_sort(pf_router_ids_, n_tok, g.n_used, g.n_expert, pf_sort_scratch_, pf_bounds_, pf_sort_tok_,
                           pf_sort_dst_, pf_sort_exp_, stream_);
-        cudaMemcpyAsync(pf_bounds_host_.data(), pf_bounds_, (size_t) (g.n_expert + 1) * sizeof(int32_t),
+        cudaMemcpyAsync(pf_bounds_host_, pf_bounds_, (size_t) (g.n_expert + 1) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, stream_);
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             return {model::Status::Error, "qwen35moe: CUDA error in prefill moe_sort"};
@@ -979,87 +1310,142 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
 
         prefill::mmq::quantize(pf_x_norm_, pf_sort_tok_, pf_xq_, lw.gu_type, g.n_embd, g.n_embd, total_pairs, stream_);
 
+        order.clear();
+        order.reserve((size_t) g.n_expert);
+        for (int e = 0; e < g.n_expert; ++e) {
+            if (pf_bounds_host_[e + 1] > pf_bounds_host_[e]) order.push_back(e);
+        }
+        const size_t n_act = order.size();
+        const size_t ng = (n_act + kMmqGroup - 1) / kMmqGroup;
+        for (size_t j = 0; j < n_act; ++j) pf_grp_bounds_host_[j] = pf_bounds_host_[order[j]];
+        pf_grp_bounds_host_[n_act] = total_pairs;
+        for (size_t grp = 0; grp < ng; ++grp) {
+            for (size_t i = 0; i <= kMmqGroup; ++i) {
+                pf_grp_bounds_host_[n_act + 1 + grp * (kMmqGroup + 1) + i] =
+                    pf_grp_bounds_host_[std::min(n_act, grp * kMmqGroup + i)] - pf_grp_bounds_host_[grp * kMmqGroup];
+            }
+        }
+        const size_t grp_b_count = n_act + 1 + ng * (kMmqGroup + 1);
+        cudaMemcpyAsync(pf_grp_bounds_dev_, pf_grp_bounds_host_, grp_b_count * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_);
+
+        stage_of.assign(n_act, -1);
+        auto stage_one = [&](size_t j) -> bool {
+            const int e = order[j];
+            if (model_.tier()->locate(il, e).dev != nullptr) return true;
+            const uint8_t* hblob = model_.tier()->host_blob(il, e);
+            if (!hblob) {
+                err = "qwen35moe: missing expert blob in prefill (il=" + std::to_string(il) +
+                      " e=" + std::to_string(e) + " n_act=" + std::to_string(n_act) + ")";
+                return false;
+            }
+            const int sl = stage_next;
+            stage_next = (stage_next + 1) % kStageSlots;
+            if (stage_live[sl]) cudaStreamWaitEvent(pf_copy_stream_, pf_used_[used_of[sl]], 0);
+            cudaMemcpyAsync(pf_stage_dev_ + (size_t) sl * max_stride, hblob, lw.blob_bytes, cudaMemcpyHostToDevice,
+                            pf_copy_stream_);
+            cudaEventRecord(pf_copied_[sl], pf_copy_stream_);
+            stage_live[sl] = true;
+            stage_of[j] = sl;
+            return true;
+        };
+
+        const size_t lookahead = (size_t) (kStageSlots - kMmqGroup - 1);
+        size_t staged = 0;
         const auto nl = kernels::native_expert_layout(lw.gu_type, lw.d_type, g.n_embd, g.n_ff_exp);
-        std::vector<uint64_t> tab_host((size_t) g.n_expert);
-        cudaMemcpyAsync(tab_host.data(), model_.experts()->tab(il), (size_t) g.n_expert * sizeof(uint64_t),
-                        cudaMemcpyDeviceToHost, stream_);
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-            return {model::Status::Error, "qwen35moe: CUDA error copying expert table"};
-        }
-        int stage_idx = 0;
+        const size_t gu_stride = prefill::mmq::gu_slot_bytes(lw.gu_type, lw.gu_type, g.n_ff_exp, g.n_embd);
+        const size_t d_stride = prefill::mmq::matrix_bytes(lw.d_type, g.n_embd, g.n_ff_exp);
+        const size_t gate_bytes = nl.up_off;
+        const size_t up_bytes = nl.down_off - nl.up_off;
+        const size_t d_bytes = nl.bytes - nl.down_off;
 
-        // Pass 1: gate + up
-        for (int e = 0; e < g.n_expert; ++e) {
-            const int cnt = pf_bounds_host_[(size_t) e + 1] - pf_bounds_host_[(size_t) e];
-            if (cnt <= 0) continue;
-            const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(tab_host[(size_t) e]);
-            if (!w_ptr) {
-                const uint8_t* hblob = model_.tier()->host_blob(il, e);
-                if (!hblob) return {model::Status::Error, "qwen35moe: missing expert blob in prefill"};
-                uint8_t* dst = pf_stage_dev_ + (size_t) stage_idx * lw.expert_stride;
-                cudaMemcpyAsync(dst, hblob, lw.blob_bytes, cudaMemcpyHostToDevice, stream_);
-                w_ptr = dst;
-                stage_idx = (stage_idx + 1) % model_.stage_experts();
+        for (size_t grp = 0; grp < ng; ++grp) {
+            const size_t j0 = grp * kMmqGroup;
+            const size_t j1 = std::min(n_act, j0 + kMmqGroup);
+            const int ngx = (int) (j1 - j0);
+            while (staged < n_act && staged <= (j1 - 1) + lookahead) {
+                if (!stage_one(staged++)) return {model::Status::Error, err};
             }
-            prefill::mmq::Product p;
-            p.w = w_ptr;
-            p.type = lw.gu_type;
-            p.w_rows = 2 * g.n_ff_exp;
-            p.w_cols = g.n_embd;
-            p.expert_bytes = lw.expert_stride;
-            p.n = 1;
-            p.xq = pf_xq_;
-            p.bounds = pf_bounds_ + e;
-            p.ids = pf_id_map_dev_;
-            p.total_rows = total_pairs;
-            p.max_rows = cnt;
-            p.dst = pf_moe_gu_;
-            p.ld_dst = 2 * g.n_ff_exp;
-            if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
-                return {model::Status::Error,
-                        "qwen35moe: CUDA error before mmq gu il=" + std::to_string(il) + " e=" + std::to_string(e) +
-                            " type=" + std::to_string(lw.gu_type) + ": " + cudaGetErrorString(ce)};
-            }
-            mmq_ctx_->run(p, stream_);
-        }
 
-        kernels::swiglu_scaled(pf_moe_gu_, pf_moe_gu_ + g.n_ff_exp, nullptr, nullptr, pf_moe_h_, total_pairs,
-                               g.n_ff_exp, 2 * g.n_ff_exp, stream_);
-        prefill::mmq::quantize(pf_moe_h_, nullptr, pf_moe_hq_, lw.d_type, g.n_ff_exp, g.n_ff_exp, total_pairs, stream_);
+            prefill::mmq::GatherGroup gg;
+            gg.first = 0;
+            gg.n = ngx;
+            int gg_slots[kMmqGroup];
+            int gg_nslots = 0;
+            for (int q = 0; q < ngx; ++q) {
+                const size_t j = j0 + (size_t) q;
+                const int sl = stage_of[j];
+                if (sl < 0) {
+                    gg.blob[q] = model_.tier()->locate(il, order[j]).dev;
+                } else {
+                    gg.blob[q] = pf_stage_dev_ + (size_t) sl * max_stride;
+                    gg_slots[gg_nslots++] = sl;
+                }
+            }
+            if (gg_nslots > 0) {
+                cudaStreamWaitEvent(stream_, pf_copied_[gg_slots[gg_nslots - 1]], 0);
+            }
+            if (!prefill::mmq::gather_native_group(gg, nl.up_off, gate_bytes, nl.down_off, d_bytes, pf_grp_gu_,
+                                                   gu_stride, pf_grp_d_, d_stride, stream_, 0, nullptr, up_bytes)) {
+                for (int q = 0; q < ngx; ++q) {
+                    const uint8_t* b = gg.blob[q];
+                    prefill::mmq::gather_native(b, b + nl.up_off, gate_bytes, b + nl.down_off, d_bytes,
+                                                pf_grp_gu_ + (size_t) q * gu_stride,
+                                                pf_grp_d_ + (size_t) q * d_stride, stream_, nullptr, nullptr, up_bytes);
+                }
+            }
+            if (gg_nslots > 0) {
+                const int rel = gg_slots[gg_nslots - 1];
+                cudaEventRecord(pf_used_[rel], stream_);
+                for (int i = 0; i < gg_nslots; ++i) used_of[gg_slots[i]] = rel;
+            }
 
-        // Pass 2: down
-        stage_idx = 0;
-        for (int e = 0; e < g.n_expert; ++e) {
-            const int cnt = pf_bounds_host_[(size_t) e + 1] - pf_bounds_host_[(size_t) e];
-            if (cnt <= 0) continue;
-            const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(tab_host[(size_t) e]);
-            if (!w_ptr) {
-                const uint8_t* hblob = model_.tier()->host_blob(il, e);
-                uint8_t* dst = pf_stage_dev_ + (size_t) stage_idx * lw.expert_stride;
-                cudaMemcpyAsync(dst, hblob, lw.blob_bytes, cudaMemcpyHostToDevice, stream_);
-                w_ptr = dst;
-                stage_idx = (stage_idx + 1) % model_.stage_experts();
+            cudaMemsetAsync(pf_grp_gu_ + (size_t) ngx * gu_stride, 0, max_pad, stream_);
+            cudaMemsetAsync(pf_grp_d_ + (size_t) ngx * d_stride, 0, max_pad, stream_);
+
+            const int32_t r0 = pf_grp_bounds_host_[j0];
+            const int32_t nr = pf_grp_bounds_host_[j1] - r0;
+            int64_t maxr = 0;
+            for (size_t j = j0; j < j1; ++j) {
+                maxr = std::max<int64_t>(maxr, pf_grp_bounds_host_[j + 1] - pf_grp_bounds_host_[j]);
             }
-            prefill::mmq::Product p;
-            p.w = w_ptr + nl.down_off;
-            p.type = lw.d_type;
-            p.w_rows = g.n_embd;
-            p.w_cols = g.n_ff_exp;
-            p.expert_bytes = lw.expert_stride;
-            p.n = 1;
-            p.xq = pf_moe_hq_;
-            p.bounds = pf_bounds_ + e;
-            p.ids = pf_sort_dst_;
-            p.total_rows = total_pairs;
-            p.max_rows = cnt;
-            p.dst = pf_moe_out_;
-            p.ld_dst = g.n_embd;
-            if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
-                return {model::Status::Error,
-                        "qwen35moe: CUDA error before mmq down il=" + std::to_string(il) + " e=" + std::to_string(e) +
-                            " type=" + std::to_string(lw.d_type) + ": " + cudaGetErrorString(ce)};
-            }
-            mmq_ctx_->run(p, stream_);
+
+            prefill::mmq::Product gu;
+            gu.w = pf_grp_gu_;
+            gu.type = lw.gu_type;
+            gu.w_rows = 2 * g.n_ff_exp;
+            gu.w_cols = g.n_embd;
+            gu.expert_bytes = gu_stride;
+            gu.n = ngx;
+            gu.xq = pf_xq_;
+            gu.bounds = pf_grp_bounds_dev_ + j0;
+            gu.ids = pf_id_map_dev_;
+            gu.total_rows = total_pairs;
+            gu.max_rows = maxr;
+            gu.dst = pf_moe_gu_;
+            gu.ld_dst = 2 * g.n_ff_exp;
+            mmq_ctx_->run(gu, stream_);
+
+            kernels::swiglu_scaled(pf_moe_gu_ + (size_t) r0 * 2 * g.n_ff_exp,
+                                   pf_moe_gu_ + (size_t) r0 * 2 * g.n_ff_exp + g.n_ff_exp, nullptr, nullptr, pf_moe_h_,
+                                   nr, g.n_ff_exp, 2 * g.n_ff_exp, stream_);
+            prefill::mmq::quantize(pf_moe_h_, nullptr, pf_moe_hq_, lw.d_type, g.n_ff_exp, g.n_ff_exp, nr, stream_);
+
+            prefill::mmq::Product dn;
+            dn.w = pf_grp_d_;
+            dn.type = lw.d_type;
+            dn.w_rows = g.n_embd;
+            dn.w_cols = g.n_ff_exp;
+            dn.expert_bytes = d_stride;
+            dn.n = ngx;
+            dn.xq = pf_moe_hq_;
+            dn.bounds = pf_grp_bounds_dev_ + (n_act + 1) + grp * (kMmqGroup + 1);
+            dn.ids = pf_sort_dst_ + r0;
+            dn.total_rows = nr;
+            dn.max_rows = maxr;
+            dn.dst = pf_moe_out_;
+            dn.ld_dst = g.n_embd;
+            mmq_ctx_->run(dn, stream_);
         }
 
         launch_moe_reduce_add(pf_moe_out_, pf_router_weights_, n_tok, g.n_used, (int) g.n_embd, pf_shexp_out_,
@@ -1099,7 +1485,10 @@ model::Result Qwen35MoeSession::prefill_chunk(const model::PrefillRequest& r) {
         return {model::Status::Refused, "qwen35moe: context length exceeded"};
     }
     reset_if_pos0(r.pos);
-    const int step = std::min<int>(kChunk, 512);
+    std::string err;
+    if (!ensure_kv(r.pos + r.n_tokens, err)) return {model::Status::Error, err};
+    if (!ensure_prefill_ws(std::min<int64_t>(kChunk, r.n_tokens), err)) return {model::Status::Error, err};
+    const int step = std::max(1, (int) pf_cap_);
     int done = 0;
     while (done < r.n_tokens) {
         if (r.stop && r.stop()) break;
@@ -1145,7 +1534,9 @@ model::Result Qwen35MoeSession::encode_image(const uint8_t* data, size_t bytes, 
             return {model::Status::Error, err};
         }
         if (!model_.cuda_encoder()->encode(patches, canvas, rows)) {
-            return {model::Status::Error, "qwen35moe: CUDA vision encode: " + model_.cuda_encoder()->last_error()};
+            const std::string e = model_.cuda_encoder()->last_error();
+            model_.vision_detach();
+            return {model::Status::Error, "qwen35moe: CUDA vision encode: " + e};
         }
     }
     return {};
@@ -1165,7 +1556,9 @@ model::Result Qwen35MoeSession::encode_patches(const std::vector<float>& patches
     } else {
         if (!model_.vision_attach(n_rows, err)) return {model::Status::Error, err};
         if (!model_.cuda_encoder()->encode(patches, {w, h}, rows)) {
-            return {model::Status::Error, "qwen35moe: CUDA vision encode: " + model_.cuda_encoder()->last_error()};
+            const std::string e = model_.cuda_encoder()->last_error();
+            model_.vision_detach();
+            return {model::Status::Error, "qwen35moe: CUDA vision encode: " + e};
         }
     }
     return {};
@@ -1179,11 +1572,14 @@ model::Result Qwen35MoeSession::prefill_embeddings(const float* rows, int n_rows
         return {model::Status::Refused, "qwen35moe: context length exceeded"};
     }
     reset_if_pos0(pos);
+    std::string err;
+    if (!ensure_kv(pos + n_rows, err)) return {model::Status::Error, err};
+    if (!ensure_prefill_ws(std::min<int64_t>(kChunk, n_rows), err)) return {model::Status::Error, err};
     const Geometry& g = model_.geo();
     const int64_t p = pos + rope_delta_;
     const int nx = grid.nx > 0 ? grid.nx : 0, ny = grid.ny > 0 ? grid.ny : 0;
     const bool is_grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
-    const int step = std::min<int>(kChunk, 512);
+    const int step = std::max(1, (int) pf_cap_);
     std::vector<int32_t> pos3;
     for (int at = 0; at < n_rows;) {
         const int n = std::min(step, n_rows - at);
@@ -1310,14 +1706,26 @@ model::Result Qwen35MoeSession::save_cells(std::vector<core::ConversationKv>& kv
     const core::OnDevice dev_guard(model_.device());
     const Geometry& g = model_.geo();
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
+    const int64_t near_n = std::min(positions, kv_resident_);
+    const int64_t far_n = positions > kv_resident_ ? positions - kv_resident_ : 0;
     kv.resize((size_t) n_kv_layers_);
-    auto d2h = [&](core::ConversationBuffer& buf, const void* dev, size_t bytes) {
-        buf.resize(bytes);
-        const uint8_t* src = static_cast<const uint8_t*>(dev);
-        buf.visit(0, bytes, [&](uint8_t* p, size_t n, size_t at) {
-            cudaMemcpyAsync(p, src + at, n, cudaMemcpyDeviceToHost, stream_);
-            return true;
-        });
+    auto d2h = [&](core::ConversationBuffer& buf, const void* near_dev, size_t near_b,
+                   const void* far_host, size_t far_b) {
+        buf.resize(near_b + far_b);
+        if (near_b > 0) {
+            const uint8_t* src = static_cast<const uint8_t*>(near_dev);
+            buf.visit(0, near_b, [&](uint8_t* p, size_t n, size_t at) {
+                cudaMemcpyAsync(p, src + at, n, cudaMemcpyDeviceToHost, stream_);
+                return true;
+            });
+        }
+        if (far_b > 0) {
+            const uint8_t* src = static_cast<const uint8_t*>(far_host);
+            buf.visit(near_b, far_b, [&](uint8_t* p, size_t n, size_t at) {
+                std::memcpy(p, src + at, n);
+                return true;
+            });
+        }
     };
     for (int i = 0; i < n_kv_layers_; ++i) {
         auto& dst = kv[(size_t) i];
@@ -1326,16 +1734,19 @@ model::Result Qwen35MoeSession::save_cells(std::vector<core::ConversationKv>& kv
         dst.head_dim = g.head_dim;
         dst.page_size = 1;
         if (model_.kv_format() == KvFormat::Int8) {
-            const size_t cb = kernels::kv_code_bytes((size_t) positions * row_elems, false);
-            const size_t sb = kernels::kv_scale_bytes((size_t) positions * row_elems, false);
-            d2h(dst.k, k_i8_[(size_t) i], cb);
-            d2h(dst.k_scale, ks_i8_[(size_t) i], sb);
-            d2h(dst.v, v_i8_[(size_t) i], cb);
-            d2h(dst.v_scale, vs_i8_[(size_t) i], sb);
+            const size_t ncb = kernels::kv_code_bytes((size_t) near_n * row_elems, false);
+            const size_t nsb = kernels::kv_scale_bytes((size_t) near_n * row_elems, false);
+            const size_t fcb = kernels::kv_code_bytes((size_t) far_n * row_elems, false);
+            const size_t fsb = kernels::kv_scale_bytes((size_t) far_n * row_elems, false);
+            d2h(dst.k, k_i8_[(size_t) i], ncb, far_n > 0 ? k_far_i8_h_[(size_t) i] : nullptr, fcb);
+            d2h(dst.k_scale, ks_i8_[(size_t) i], nsb, far_n > 0 ? ks_far_i8_h_[(size_t) i] : nullptr, fsb);
+            d2h(dst.v, v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb);
+            d2h(dst.v_scale, vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb);
         } else {
-            const size_t b = (size_t) positions * row_elems * sizeof(uint16_t);
-            d2h(dst.k, k_fp16_[(size_t) i], b);
-            d2h(dst.v, v_fp16_[(size_t) i], b);
+            const size_t nb = (size_t) near_n * row_elems * sizeof(uint16_t);
+            const size_t fb = (size_t) far_n * row_elems * sizeof(uint16_t);
+            d2h(dst.k, k_fp16_[(size_t) i], nb, far_n > 0 ? k_far_fp16_h_[(size_t) i] : nullptr, fb);
+            d2h(dst.v, v_fp16_[(size_t) i], nb, far_n > 0 ? v_far_fp16_h_[(size_t) i] : nullptr, fb);
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -1349,28 +1760,44 @@ model::Result Qwen35MoeSession::restore_cells(const std::vector<core::Conversati
         return {model::Status::Error, "qwen35moe: restore_cells layer count mismatch"};
     }
     const core::OnDevice dev_guard(model_.device());
+    std::string err;
+    if (!ensure_kv(positions, err)) return {model::Status::Error, err};
     const Geometry& g = model_.geo();
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
-    auto h2d = [&](void* dev, const core::ConversationBuffer& buf, size_t bytes) {
-        uint8_t* dst = static_cast<uint8_t*>(dev);
-        buf.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-            cudaMemcpyAsync(dst + at, p, n, cudaMemcpyHostToDevice, stream_);
-            return true;
-        });
+    const int64_t near_n = std::min(positions, kv_resident_);
+    const int64_t far_n = positions > kv_resident_ ? positions - kv_resident_ : 0;
+    auto h2d = [&](void* near_dev, size_t near_b, void* far_host, size_t far_b, const core::ConversationBuffer& buf) {
+        if (near_b > 0) {
+            uint8_t* dst = static_cast<uint8_t*>(near_dev);
+            buf.visit(0, near_b, [&](const uint8_t* p, size_t n, size_t at) {
+                cudaMemcpyAsync(dst + at, p, n, cudaMemcpyHostToDevice, stream_);
+                return true;
+            });
+        }
+        if (far_b > 0) {
+            uint8_t* dst = static_cast<uint8_t*>(far_host);
+            buf.visit(near_b, far_b, [&](const uint8_t* p, size_t n, size_t at) {
+                std::memcpy(dst + at, p, n);
+                return true;
+            });
+        }
     };
     for (int i = 0; i < n_kv_layers_; ++i) {
         const auto& src = kv[(size_t) i];
         if (model_.kv_format() == KvFormat::Int8) {
-            const size_t cb = kernels::kv_code_bytes((size_t) positions * row_elems, false);
-            const size_t sb = kernels::kv_scale_bytes((size_t) positions * row_elems, false);
-            h2d(k_i8_[(size_t) i], src.k, cb);
-            h2d(ks_i8_[(size_t) i], src.k_scale, sb);
-            h2d(v_i8_[(size_t) i], src.v, cb);
-            h2d(vs_i8_[(size_t) i], src.v_scale, sb);
+            const size_t ncb = kernels::kv_code_bytes((size_t) near_n * row_elems, false);
+            const size_t nsb = kernels::kv_scale_bytes((size_t) near_n * row_elems, false);
+            const size_t fcb = kernels::kv_code_bytes((size_t) far_n * row_elems, false);
+            const size_t fsb = kernels::kv_scale_bytes((size_t) far_n * row_elems, false);
+            h2d(k_i8_[(size_t) i], ncb, far_n > 0 ? k_far_i8_h_[(size_t) i] : nullptr, fcb, src.k);
+            h2d(ks_i8_[(size_t) i], nsb, far_n > 0 ? ks_far_i8_h_[(size_t) i] : nullptr, fsb, src.k_scale);
+            h2d(v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb, src.v);
+            h2d(vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb, src.v_scale);
         } else {
-            const size_t b = (size_t) positions * row_elems * sizeof(uint16_t);
-            h2d(k_fp16_[(size_t) i], src.k, b);
-            h2d(v_fp16_[(size_t) i], src.v, b);
+            const size_t nb = (size_t) near_n * row_elems * sizeof(uint16_t);
+            const size_t fb = (size_t) far_n * row_elems * sizeof(uint16_t);
+            h2d(k_fp16_[(size_t) i], nb, far_n > 0 ? k_far_fp16_h_[(size_t) i] : nullptr, fb, src.k);
+            h2d(v_fp16_[(size_t) i], nb, far_n > 0 ? v_far_fp16_h_[(size_t) i] : nullptr, fb, src.v);
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -1403,8 +1830,9 @@ std::vector<model::ModelSession::CardExperts> Qwen35MoeSession::experts_by_card(
 std::string Qwen35MoeSession::info_words() const {
     std::ostringstream ss;
     ss << "kv=" << (model_.kv_format() == KvFormat::Int8 ? "int8" : "fp16")
-       << " ctx=" << model_.context()
-       << " mtp=" << (model_.mtp().present ? 1 : 0)
+       << " ctx=" << model_.context();
+    if (kv_far_cells_ > 0) ss << " kv_res=" << kv_resident_;
+    ss << " mtp=" << (model_.mtp().present ? 1 : 0)
        << " spec=" << max_win_;
     return ss.str();
 }
