@@ -91,8 +91,17 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<void*> dev_owned_;
 
-    // Attention KV caches: n_attn_ trunk layers + (mtp_.present ? 1 : 0)
+    // Attention KV caches: n_attn_ trunk layers (+ fixed VRAM sliding window for MTP layer 40)
+    static constexpr int64_t kMtpCap = 4096;
+    static constexpr int64_t kMtpKeep = 2048;
     int n_kv_layers_ = 0;
+    uint16_t* mtp_k_fp16_ = nullptr;
+    uint16_t* mtp_v_fp16_ = nullptr;
+    int8_t* mtp_k_i8_ = nullptr;
+    int8_t* mtp_v_i8_ = nullptr;
+    uint16_t* mtp_ks_i8_ = nullptr;
+    uint16_t* mtp_vs_i8_ = nullptr;
+    int64_t mtp_kv_lo_ = -1;
     int64_t kv_resident_ = 0;
     int64_t kv_far_cells_ = 0;
     int64_t kv_backed_ = 0;

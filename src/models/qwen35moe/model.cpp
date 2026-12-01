@@ -388,16 +388,18 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     const int n_sess = std::max(1, req.sessions);
     kv_resident_ = (req.kv_resident > 0) ? std::min<int64_t>(req.kv_resident, ctx_) : ctx_;
     zha_ = req.zha && kv_ == KvFormat::Int8 && kv_resident_ < ctx_;
-    const uint64_t kv_per_tok = kv_bytes_per_token(g, n_attn_, mtp_.present, kv_);
+    const uint64_t kv_per_tok = kv_bytes_per_token(g, n_attn_, false, kv_);
     const uint64_t kv_vram_bytes = (uint64_t) n_sess * (uint64_t) kv_resident_ * kv_per_tok;
     const uint64_t kv_far_host_bytes = (uint64_t) n_sess * (uint64_t) (ctx_ - kv_resident_) * kv_per_tok;
+    const uint64_t mtp_kv_bytes =
+        mtp_.present ? (uint64_t) n_sess * 4096ull * kv_bytes_per_token(g, 1, false, kv_) : 0;
     const int zha_max_win = (req.spec >= 2) ? std::min(req.spec + 1, 5) : 1;
     const uint64_t zha_vram =
         zha_ ? (uint64_t) n_sess * zha_vram_bytes(ctx_ - kv_resident_, n_attn_, g.n_head, g.n_kv, zha_max_win) : 0;
     const uint64_t gdn_bytes = (uint64_t) n_sess * (uint64_t) n_gdn_ *
                                ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state +
                                 (uint64_t) g.gdn_conv_channels() * 3ull) * sizeof(float);
-    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + zha_vram + 224ull * kMiB;
+    const uint64_t decode_reserve = kv_vram_bytes + mtp_kv_bytes + gdn_bytes + zha_vram + 224ull * kMiB;
 
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto& el : pack_.experts) {

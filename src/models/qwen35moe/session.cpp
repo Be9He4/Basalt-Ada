@@ -152,8 +152,8 @@ bool Qwen35MoeSession::init(std::string& err) {
                    ? std::min(model_.flags().spec, kMaxSpec)
                    : 1;
 
-    // 1. KV cache (trunk attention layers + optional MTP layer), near ElasticArray on GPU + optional far pinned RAM
-    n_kv_layers_ = model_.n_attn_layers() + (model_.mtp().present ? 1 : 0);
+    // 1. KV cache (trunk attention layers only; MTP uses a fixed VRAM sliding window below)
+    n_kv_layers_ = model_.n_attn_layers();
     kv_resident_ = model_.kv_resident();
     kv_far_cells_ = model_.kv_far_cells();
     kv_backed_ = 0;
@@ -286,6 +286,26 @@ bool Qwen35MoeSession::init(std::string& err) {
                 }
             }
         }
+    }
+    if (model_.mtp().present) {
+        const size_t mtp_elems = (size_t) kMtpCap * g.n_kv * g.head_dim;
+        if (model_.kv_format() == KvFormat::Int8) {
+            const size_t mc = kernels::kv_code_bytes(mtp_elems, false);
+            const size_t ms = kernels::kv_scale_bytes(mtp_elems, false);
+            mtp_k_i8_ = reinterpret_cast<int8_t*>(dev_alloc(mc, err, "mtp k_i8"));
+            mtp_v_i8_ = reinterpret_cast<int8_t*>(dev_alloc(mc, err, "mtp v_i8"));
+            mtp_ks_i8_ = reinterpret_cast<uint16_t*>(dev_alloc(ms, err, "mtp ks_i8"));
+            mtp_vs_i8_ = reinterpret_cast<uint16_t*>(dev_alloc(ms, err, "mtp vs_i8"));
+            if (!mtp_k_i8_ || !mtp_v_i8_ || !mtp_ks_i8_ || !mtp_vs_i8_) return false;
+            kv_bytes_total_ += 2 * (mc + ms);
+        } else {
+            const size_t mb = mtp_elems * sizeof(uint16_t);
+            mtp_k_fp16_ = reinterpret_cast<uint16_t*>(dev_alloc(mb, err, "mtp k_fp16"));
+            mtp_v_fp16_ = reinterpret_cast<uint16_t*>(dev_alloc(mb, err, "mtp v_fp16"));
+            if (!mtp_k_fp16_ || !mtp_v_fp16_) return false;
+            kv_bytes_total_ += 2 * mb;
+        }
+        mtp_kv_lo_ = -1;
     }
     if (kv_far_cells_ > 0) {
         if (cudaStreamCreateWithFlags(&kv_stage_stream_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -455,6 +475,7 @@ void Qwen35MoeSession::reset_if_pos0(int64_t pos) {
     rope_delta_ = 0;
     h_last_valid_ = false;
     h_last_pos_ = -1;
+    mtp_kv_lo_ = -1;
     if (gdn_state_ && gdn_state_bytes_ > 0) {
         cudaMemsetAsync(gdn_state_, 0, gdn_state_bytes_, stream_);
     }
@@ -466,6 +487,7 @@ void Qwen35MoeSession::reset_if_pos0(int64_t pos) {
         for (auto& a : el_vs_) if (a) a->trim(0);
         kv_backed_ = 0;
     }
+    mtp_kv_lo_ = -1;
     if (zha_active()) {
         const Geometry& g = model_.geo();
         for (auto& zl : zha_layers_) {
@@ -930,21 +952,48 @@ model::Result Qwen35MoeSession::forward_mtp_tokens(const int32_t* tokens_dev, co
     }
     cudaMemcpyAsync(pos_dev_, pos3.data(), (size_t) n_tok * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-    std::string err;
-    if (!ensure_kv(pos0 + n_tok, err)) return {model::Status::Error, err};
+    // Layer 40 attention uses a fixed VRAM-only sliding window [0, kMtpCap).
+    const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
+    if (mtp_kv_lo_ < 0 || pos0 < mtp_kv_lo_) {
+        mtp_kv_lo_ = pos0;
+    } else if (pos0 - mtp_kv_lo_ + n_tok > kMtpCap) {
+        const int64_t drop = kMtpCap - kMtpKeep;
+        if (model_.kv_format() == KvFormat::Int8) {
+            const size_t c_keep = kernels::kv_code_bytes((size_t) kMtpKeep * row_elems, false);
+            const size_t s_keep = kernels::kv_scale_bytes((size_t) kMtpKeep * row_elems, false);
+            const size_t c_off = kernels::kv_code_bytes((size_t) drop * row_elems, false);
+            const size_t s_off = kernels::kv_scale_bytes((size_t) drop * row_elems, false);
+            cudaMemcpyAsync(mtp_k_i8_, mtp_k_i8_ + c_off, c_keep, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(mtp_v_i8_, mtp_v_i8_ + c_off, c_keep, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(mtp_ks_i8_, mtp_ks_i8_ + s_off / 2, s_keep, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(mtp_vs_i8_, mtp_vs_i8_ + s_off / 2, s_keep, cudaMemcpyDeviceToDevice, stream_);
+        } else {
+            const size_t keep_b = (size_t) kMtpKeep * row_elems * sizeof(uint16_t);
+            const size_t off_e = (size_t) drop * row_elems;
+            cudaMemcpyAsync(mtp_k_fp16_, mtp_k_fp16_ + off_e, keep_b, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(mtp_v_fp16_, mtp_v_fp16_ + off_e, keep_b, cudaMemcpyDeviceToDevice, stream_);
+        }
+        mtp_kv_lo_ += drop;
+    }
+    const int64_t rel_pos = pos0 - mtp_kv_lo_;
 
     kernels::wgemm::norm_pack(x_, lw.attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
-    const int a_idx = model_.n_attn_layers();
-    const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
-    const kernels::KvFar far_kv = kv_far_layer(a_idx);
-    const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
-    const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
+    kernels::KvInt8 q8{};
+    if (model_.kv_format() == KvFormat::Int8) {
+        q8.k = mtp_k_i8_;
+        q8.v = mtp_v_i8_;
+        q8.ks = mtp_ks_i8_;
+        q8.vs = mtp_vs_i8_;
+    }
+    const kernels::KvFar far_kv{};
+    const uint16_t* k_cache = q8.k ? nullptr : mtp_k_fp16_;
+    const uint16_t* v_cache = q8.v ? nullptr : mtp_v_fp16_;
 
     wgemm_q8_3(lw.q, q_full_, 2 * Q, lw.k, k_proj_, KV, lw.v, v_proj_, KV, act_pack_, n_tok, wgemm_ws_, stream_);
     kernels::attn_qk_prepare(q_full_, k_proj_, v_proj_, lw.q_norm, lw.k_norm, g.eps, rope, pos_dev_, n_tok, g.n_head,
-                             g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache), const_cast<uint16_t*>(v_cache), pos0,
+                             g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache), const_cast<uint16_t*>(v_cache), rel_pos,
                              stream_, g.head_dim, true, 0, nullptr, q8, far_kv);
-    kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, gqa_scratch_, model_.context(),
+    kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, rel_pos, n_tok, gqa_scratch_, kMtpCap,
                              nullptr, stream_, nullptr, q8, q_full_, reinterpret_cast<uint16_t*>(act_pack_), far_kv);
     wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
 
@@ -1980,6 +2029,7 @@ model::Result Qwen35MoeSession::restore_cells(const std::vector<core::Conversati
             h2d(v_fp16_[(size_t) i], nb, far_n > 0 ? v_far_fp16_h_[(size_t) i] : nullptr, fb, src.v);
         }
     }
+    mtp_kv_lo_ = -1;
     if (zha_active()) {
         const int done_pages = (int) (far_n / kZhaPage);
         for (int i = 0; i < model_.n_attn_layers(); ++i) {
