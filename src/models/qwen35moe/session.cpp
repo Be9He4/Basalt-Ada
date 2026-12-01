@@ -122,6 +122,7 @@ Qwen35MoeSession::~Qwen35MoeSession() {
     for (void* p : v_far_i8_h_) if (p) cudaFreeHost(p);
     for (void* p : ks_far_i8_h_) if (p) cudaFreeHost(p);
     for (void* p : vs_far_i8_h_) if (p) cudaFreeHost(p);
+    for (void* p : v_far_q4_h_) if (p) cudaFreeHost(p);
     for (void* p : dev_owned_) cudaFree(p);
     dev_owned_.clear();
     if (stream_) cudaStreamDestroy(stream_);
@@ -160,54 +161,66 @@ bool Qwen35MoeSession::init(std::string& err) {
     const int64_t near_elems = kv_resident_ * g.n_kv * g.head_dim;
     const int64_t far_elems = kv_far_cells_ * g.n_kv * g.head_dim;
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
+        const bool k8v4 = (model_.kv_format() == KvFormat::K8V4);
         el_k_.resize((size_t) n_kv_layers_);
         el_v_.resize((size_t) n_kv_layers_);
         el_ks_.resize((size_t) n_kv_layers_);
-        el_vs_.resize((size_t) n_kv_layers_);
+        if (!k8v4) el_vs_.resize((size_t) n_kv_layers_);
         k_i8_.resize((size_t) n_kv_layers_);
-        v_i8_.resize((size_t) n_kv_layers_);
+        if (!k8v4) v_i8_.resize((size_t) n_kv_layers_);
+        else v_q4_.resize((size_t) n_kv_layers_);
         ks_i8_.resize((size_t) n_kv_layers_);
-        vs_i8_.resize((size_t) n_kv_layers_);
+        if (!k8v4) vs_i8_.resize((size_t) n_kv_layers_);
         const size_t cbytes = kernels::kv_code_bytes((size_t) near_elems, false);
         const size_t sbytes = kernels::kv_scale_bytes((size_t) near_elems, false);
+        const size_t vq4_bytes = (size_t) kv_resident_ * (size_t) g.n_kv * kQ4RowBytes;
         for (int i = 0; i < n_kv_layers_; ++i) {
             el_k_[i] = std::make_unique<core::ElasticArray>();
             el_v_[i] = std::make_unique<core::ElasticArray>();
             el_ks_[i] = std::make_unique<core::ElasticArray>();
-            el_vs_[i] = std::make_unique<core::ElasticArray>();
-            if (!el_k_[i]->open(cbytes, err, 1) || !el_v_[i]->open(cbytes, err, 1) ||
-                !el_ks_[i]->open(sbytes, err, 1) || !el_vs_[i]->open(sbytes, err, 1)) {
+            if (!k8v4) el_vs_[i] = std::make_unique<core::ElasticArray>();
+            if (!el_k_[i]->open(cbytes, err, 1) || !el_v_[i]->open(k8v4 ? vq4_bytes : cbytes, err, 1) ||
+                !el_ks_[i]->open(sbytes, err, 1) || (!k8v4 && !el_vs_[i]->open(sbytes, err, 1))) {
                 return false;
             }
             k_i8_[i] = reinterpret_cast<int8_t*>(el_k_[i]->data());
-            v_i8_[i] = reinterpret_cast<int8_t*>(el_v_[i]->data());
+            if (!k8v4) v_i8_[i] = reinterpret_cast<int8_t*>(el_v_[i]->data());
+            else v_q4_[i] = reinterpret_cast<uint8_t*>(el_v_[i]->data());
             ks_i8_[i] = reinterpret_cast<uint16_t*>(el_ks_[i]->data());
-            vs_i8_[i] = reinterpret_cast<uint16_t*>(el_vs_[i]->data());
-            kv_bytes_total_ += 2 * (cbytes + sbytes);
+            if (!k8v4) vs_i8_[i] = reinterpret_cast<uint16_t*>(el_vs_[i]->data());
+            kv_bytes_total_ += cbytes + sbytes + (k8v4 ? vq4_bytes : (cbytes + sbytes));
         }
         if (kv_far_cells_ > 0) {
             k_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
-            v_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
             ks_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
-            vs_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
             k_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
-            v_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
             ks_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
-            vs_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            if (!k8v4) {
+                v_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+                vs_far_i8_h_.assign((size_t) n_kv_layers_, nullptr);
+                v_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+                vs_far_i8_d_.assign((size_t) n_kv_layers_, nullptr);
+            } else {
+                v_far_q4_h_.assign((size_t) n_kv_layers_, nullptr);
+                v_far_q4_d_.assign((size_t) n_kv_layers_, nullptr);
+            }
             const size_t fcbytes = kernels::kv_code_bytes((size_t) far_elems, false);
             const size_t fsbytes = kernels::kv_scale_bytes((size_t) far_elems, false);
+            const size_t fvq4_bytes = (size_t) kv_far_cells_ * (size_t) g.n_kv * kQ4RowBytes;
             for (int i = 0; i < n_kv_layers_; ++i) {
                 if (cudaHostAlloc((void**) &k_far_i8_h_[i], fcbytes, mapped) != cudaSuccess ||
-                    cudaHostAlloc((void**) &v_far_i8_h_[i], fcbytes, mapped) != cudaSuccess ||
                     cudaHostAlloc((void**) &ks_far_i8_h_[i], fsbytes, mapped) != cudaSuccess ||
-                    cudaHostAlloc((void**) &vs_far_i8_h_[i], fsbytes, mapped) != cudaSuccess ||
                     cudaHostGetDevicePointer((void**) &k_far_i8_d_[i], k_far_i8_h_[i], 0) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &v_far_i8_d_[i], v_far_i8_h_[i], 0) != cudaSuccess ||
                     cudaHostGetDevicePointer((void**) &ks_far_i8_d_[i], ks_far_i8_h_[i], 0) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &vs_far_i8_d_[i], vs_far_i8_h_[i], 0) != cudaSuccess) {
+                    (!k8v4 && (cudaHostAlloc((void**) &v_far_i8_h_[i], fcbytes, mapped) != cudaSuccess ||
+                               cudaHostAlloc((void**) &vs_far_i8_h_[i], fsbytes, mapped) != cudaSuccess ||
+                               cudaHostGetDevicePointer((void**) &v_far_i8_d_[i], v_far_i8_h_[i], 0) != cudaSuccess ||
+                               cudaHostGetDevicePointer((void**) &vs_far_i8_d_[i], vs_far_i8_h_[i], 0) != cudaSuccess)) ||
+                    (k8v4 && (cudaHostAlloc((void**) &v_far_q4_h_[i], fvq4_bytes, mapped) != cudaSuccess ||
+                              cudaHostGetDevicePointer((void**) &v_far_q4_d_[i], v_far_q4_h_[i], 0) != cudaSuccess))) {
                     cudaGetLastError();
-                    err = "qwen35moe: cannot allocate pinned host RAM for far int8 KV cache";
+                    err = "qwen35moe: cannot allocate pinned host RAM for far KV cache";
                     return false;
                 }
             }
@@ -219,20 +232,26 @@ bool Qwen35MoeSession::init(std::string& err) {
                 const size_t pool_elems = (size_t) g.n_kv * (size_t) kZhaPoolPages * kZhaPage * kZhaHeadDim;
                 const size_t p_cbytes = kernels::kv_code_bytes(pool_elems, false);
                 const size_t p_sbytes = kernels::kv_scale_bytes(pool_elems, false);
+                const size_t p_vq4_bytes = (size_t) g.n_kv * (size_t) kZhaPoolPages * kZhaPage * kQ4RowBytes;
                 for (int i = 0; i < n_trunk; ++i) {
                     ZhaLayer& zl = zha_layers_[(size_t) i];
                     zl.k_min = reinterpret_cast<uint16_t*>(dev_alloc(sum_bytes, err, "zha k_min"));
                     zl.k_max = reinterpret_cast<uint16_t*>(dev_alloc(sum_bytes, err, "zha k_max"));
                     zl.pool.k = reinterpret_cast<int8_t*>(dev_alloc(p_cbytes, err, "zha pool k"));
-                    zl.pool.v = reinterpret_cast<int8_t*>(dev_alloc(p_cbytes, err, "zha pool v"));
                     zl.pool.ks = reinterpret_cast<uint16_t*>(dev_alloc(p_sbytes, err, "zha pool ks"));
-                    zl.pool.vs = reinterpret_cast<uint16_t*>(dev_alloc(p_sbytes, err, "zha pool vs"));
+                    if (!k8v4) {
+                        zl.pool.v = reinterpret_cast<int8_t*>(dev_alloc(p_cbytes, err, "zha pool v"));
+                        zl.pool.vs = reinterpret_cast<uint16_t*>(dev_alloc(p_sbytes, err, "zha pool vs"));
+                    } else {
+                        zl.pool_vq4 = reinterpret_cast<uint8_t*>(dev_alloc(p_vq4_bytes, err, "zha pool vq4"));
+                    }
                     zl.owner = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha owner"));
                     zl.stamp = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha stamp"));
                     zl.pmap = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * (size_t) zha_max_far_pages_ * sizeof(int32_t), err, "zha pmap"));
                     zl.clock_dev = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * sizeof(int32_t), err, "zha clock"));
                     zl.built_dev = reinterpret_cast<int32_t*>(dev_alloc(sizeof(int32_t), err, "zha built"));
-                    if (!zl.k_min || !zl.k_max || !zl.pool.k || !zl.pool.v || !zl.pool.ks || !zl.pool.vs ||
+                    if (!zl.k_min || !zl.k_max || !zl.pool.k || !zl.pool.ks ||
+                        (!k8v4 && (!zl.pool.v || !zl.pool.vs)) || (k8v4 && !zl.pool_vq4) ||
                         !zl.owner || !zl.stamp || !zl.pmap || !zl.clock_dev || !zl.built_dev) {
                         return false;
                     }
@@ -254,6 +273,12 @@ bool Qwen35MoeSession::init(std::string& err) {
                     return false;
                 }
             }
+        }
+        if (k8v4 && !zha_work_.part) {
+            zha_work_.part = reinterpret_cast<float*>(
+                dev_alloc((size_t) max_win_ * g.n_head * kZhaSplits * (kZhaHeadDim + 2) * sizeof(float), err,
+                          "k8v4 part"));
+            if (!zha_work_.part) return false;
         }
     } else {
         el_k_.resize((size_t) n_kv_layers_);
@@ -502,14 +527,16 @@ bool Qwen35MoeSession::ensure_kv(int64_t cells, std::string& err) {
     if (want <= kv_backed_) return true;
     const Geometry& g = model_.geo();
     const int64_t elems = want * g.n_kv * g.head_dim;
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
+        const bool k8v4 = (model_.kv_format() == KvFormat::K8V4);
         const uint64_t cb = kernels::kv_code_bytes((size_t) elems, false);
         const uint64_t sb = kernels::kv_scale_bytes((size_t) elems, false);
+        const uint64_t vb = k8v4 ? ((uint64_t) want * (uint64_t) g.n_kv * kQ4RowBytes) : cb;
         for (int i = 0; i < n_kv_layers_; ++i) {
             if (!el_k_[(size_t) i]->ensure(cb, 0, err) ||
-                !el_v_[(size_t) i]->ensure(cb, 0, err) ||
+                !el_v_[(size_t) i]->ensure(vb, 0, err) ||
                 !el_ks_[(size_t) i]->ensure(sb, 0, err) ||
-                !el_vs_[(size_t) i]->ensure(sb, 0, err)) {
+                (!k8v4 && !el_vs_[(size_t) i]->ensure(sb, 0, err))) {
                 return false;
             }
         }
@@ -525,11 +552,13 @@ bool Qwen35MoeSession::ensure_kv(int64_t cells, std::string& err) {
 
 kernels::KvInt8 Qwen35MoeSession::kv_int8_layer(int attn_idx) const {
     kernels::KvInt8 q8;
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
         q8.k = k_i8_[(size_t) attn_idx];
-        q8.v = v_i8_[(size_t) attn_idx];
         q8.ks = ks_i8_[(size_t) attn_idx];
-        q8.vs = vs_i8_[(size_t) attn_idx];
+        if (model_.kv_format() == KvFormat::Int8) {
+            q8.v = v_i8_[(size_t) attn_idx];
+            q8.vs = vs_i8_[(size_t) attn_idx];
+        }
     }
     return q8;
 }
@@ -538,11 +567,13 @@ kernels::KvFar Qwen35MoeSession::kv_far_layer(int attn_idx) const {
     kernels::KvFar far;
     if (kv_far_cells_ <= 0) return far;
     far.at = kv_resident_;
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
         far.q8.k = k_far_i8_d_[(size_t) attn_idx];
-        far.q8.v = v_far_i8_d_[(size_t) attn_idx];
         far.q8.ks = ks_far_i8_d_[(size_t) attn_idx];
-        far.q8.vs = vs_far_i8_d_[(size_t) attn_idx];
+        if (model_.kv_format() == KvFormat::Int8) {
+            far.q8.v = v_far_i8_d_[(size_t) attn_idx];
+            far.q8.vs = vs_far_i8_d_[(size_t) attn_idx];
+        }
     } else {
         far.k = k_far_fp16_d_[(size_t) attn_idx];
         far.v = v_far_fp16_d_[(size_t) attn_idx];
@@ -554,11 +585,13 @@ kernels::KvFar Qwen35MoeSession::kv_far_host(int attn_idx) const {
     kernels::KvFar far;
     if (kv_far_cells_ <= 0) return far;
     far.at = kv_resident_;
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
         far.q8.k = k_far_i8_h_[(size_t) attn_idx];
-        far.q8.v = v_far_i8_h_[(size_t) attn_idx];
         far.q8.ks = ks_far_i8_h_[(size_t) attn_idx];
-        far.q8.vs = vs_far_i8_h_[(size_t) attn_idx];
+        if (model_.kv_format() == KvFormat::Int8) {
+            far.q8.v = v_far_i8_h_[(size_t) attn_idx];
+            far.q8.vs = vs_far_i8_h_[(size_t) attn_idx];
+        }
     } else {
         far.k = k_far_fp16_h_[(size_t) attn_idx];
         far.v = v_far_fp16_h_[(size_t) attn_idx];
@@ -574,9 +607,11 @@ void Qwen35MoeSession::stage_kv_rows(const kernels::KvFar& far_host, int64_t r0,
     const size_t n = (size_t) (r1 - r0) * row;
     if (far_host.q8.k) {
         cudaMemcpyAsync(pf_kv_far_stage_.q8.k + o, far_host.q8.k + o, n, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(pf_kv_far_stage_.q8.v + o, far_host.q8.v + o, n, cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(pf_kv_far_stage_.q8.ks + o / 64, far_host.q8.ks + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(pf_kv_far_stage_.q8.vs + o / 64, far_host.q8.vs + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+        if (far_host.q8.v) {
+            cudaMemcpyAsync(pf_kv_far_stage_.q8.v + o, far_host.q8.v + o, n, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(pf_kv_far_stage_.q8.vs + o / 64, far_host.q8.vs + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+        }
     } else {
         cudaMemcpyAsync(pf_kv_far_stage_.k + o, far_host.k + o, n * 2, cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(pf_kv_far_stage_.v + o, far_host.v + o, n * 2, cudaMemcpyHostToDevice, s);
@@ -725,7 +760,7 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
                 const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
                 const kernels::KvFar far_kv = kv_far_layer(a_idx);
                 const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
-                const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
+                const uint16_t* v_cache = q8.k ? nullptr : v_fp16_[(size_t) a_idx];
 
                 wgemm_q8_3(lw.q, q_full_, 2 * Q, lw.k, k_proj_, (int64_t) g.n_kv * g.head_dim, lw.v, v_proj_,
                            (int64_t) g.n_kv * g.head_dim, act_pack_, n_tok, wgemm_ws_, stream_);
@@ -733,7 +768,38 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
                                          g.n_head, g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache),
                                          const_cast<uint16_t*>(v_cache), 0, stream_, g.head_dim, true, 0,
                                          dec_cell0_dev_, q8, far_kv);
-                if (use_zha) {
+                if (model_.kv_format() == KvFormat::K8V4) {
+                    const uint8_t* near_vq4 = v_q4_[(size_t) a_idx];
+                    const uint8_t* far_vq4 = kv_far_cells_ > 0 ? v_far_q4_d_[(size_t) a_idx] : nullptr;
+                    k8v4_pack_v(v_proj_, n_tok, g.n_kv, 0, dec_cell0_dev_, kv_resident_,
+                                const_cast<uint8_t*>(near_vq4), const_cast<uint8_t*>(far_vq4), stream_);
+                    if (use_zha) {
+                        ZhaLayer& zl = zha_layers_[(size_t) a_idx];
+                        zha_score_minmax(q_rot_, zl.k_min, zl.k_max, n_tok, g.n_head, g.n_kv, zha_max_far_pages_, 0,
+                                         dec_cell0_dev_, kv_resident_, kZhaRecent, zl.built_dev, zha_work_.scores,
+                                         stream_);
+                        zha_select_topk_per_head(zha_work_.scores, n_tok, g.n_head, g.n_kv, zha_max_far_pages_, 0,
+                                                 dec_cell0_dev_, kv_resident_, kZhaRecent, zl.built_dev,
+                                                 kZhaDefaultTopK, kZhaDefaultTopK, zha_work_.sel_pages,
+                                                 zha_work_.sel_counts, zha_work_.page_seen, zha_work_.unique_pages,
+                                                 zha_work_.unique_count, stream_);
+                        zha_cache_assign_lru(zha_work_.unique_pages, zha_work_.unique_count, g.n_kv, zha_max_far_pages_,
+                                             kZhaPoolPages, zl.owner, zl.stamp, zl.pmap, zl.clock_dev,
+                                             zha_work_.miss_pages, zha_work_.miss_slots, zha_work_.miss_count, stream_);
+                        zha_gather_k8v4(far_kv.q8, far_vq4, g.n_kv, kZhaPoolPages, zha_work_.miss_pages,
+                                        zha_work_.miss_slots, zha_work_.miss_count, zl.pool, zl.pool_vq4, stream_);
+                        gqa_decode_attn_sparse_k8v4(q_rot_, q8, near_vq4, far_kv.q8, far_vq4, zl, zha_work_, g.n_head,
+                                                    g.n_kv, 0, dec_cell0_dev_, n_tok, kv_resident_, kZhaRecent,
+                                                    kZhaPoolPages, zha_max_far_pages_, kZhaDefaultTopK, false, q_full_,
+                                                    reinterpret_cast<uint16_t*>(act_pack_), nullptr, stream_);
+                    } else {
+                        const ZhaLayer empty_zl{};
+                        gqa_decode_attn_sparse_k8v4(q_rot_, q8, near_vq4, far_kv.q8, far_vq4, empty_zl, zha_work_,
+                                                    g.n_head, g.n_kv, 0, dec_cell0_dev_, n_tok, kv_resident_,
+                                                    kZhaRecent, kZhaPoolPages, zha_max_far_pages_, kZhaDefaultTopK, true,
+                                                    q_full_, reinterpret_cast<uint16_t*>(act_pack_), nullptr, stream_);
+                    }
+                } else if (use_zha) {
                     ZhaLayer& zl = zha_layers_[(size_t) a_idx];
                     zha_score_minmax(q_rot_, zl.k_min, zl.k_max, n_tok, g.n_head, g.n_kv, zha_max_far_pages_, 0,
                                      dec_cell0_dev_, kv_resident_, kZhaRecent, zl.built_dev, zha_work_.scores, stream_);
@@ -1184,9 +1250,17 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
     size_t kv_far_stage_bytes = 0;
     if (kv_far_cells_ > 0) {
         const size_t elems = (size_t) kv_far_cells_ * (size_t) g.n_kv * (size_t) g.head_dim;
-        kv_far_stage_bytes = model_.kv_format() == KvFormat::Int8
+        kv_far_stage_bytes = (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4)
                                  ? 2 * (kernels::kv_code_bytes(elems, false) + kernels::kv_scale_bytes(elems, false))
                                  : 2 * elems * sizeof(uint16_t);
+        if (model_.kv_format() == KvFormat::K8V4) {
+            const size_t nelems = (size_t) kv_resident_ * (size_t) g.n_kv * (size_t) g.head_dim;
+            kv_far_stage_bytes += kernels::kv_code_bytes(nelems, false) + kernels::kv_scale_bytes(nelems, false) +
+                                  (size_t) kv_far_cells_ * (size_t) g.n_kv * kQ4RowBytes;
+        }
+    } else if (model_.kv_format() == KvFormat::K8V4) {
+        const size_t nelems = (size_t) kv_resident_ * (size_t) g.n_kv * (size_t) g.head_dim;
+        kv_far_stage_bytes += kernels::kv_code_bytes(nelems, false) + kernels::kv_scale_bytes(nelems, false);
     }
 
     auto try_alloc_chunk = [&](int64_t len) -> bool {
@@ -1303,16 +1377,32 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
         }
         pf_gqa_split_floats_ = gqa_split_f;
         pf_kv_far_stage_ = {};
+        pf_near_v_i8_ = nullptr;
+        pf_near_vs_i8_ = nullptr;
+        pf_far_vq4_stage_ = nullptr;
+        if (model_.kv_format() == KvFormat::K8V4) {
+            const size_t nelems = (size_t) kv_resident_ * (size_t) g.n_kv * (size_t) g.head_dim;
+            if (!(pf_near_v_i8_ = (int8_t*) palloc(kernels::kv_code_bytes(nelems, false), "k8v4_near_v")) ||
+                !(pf_near_vs_i8_ = (uint16_t*) palloc(kernels::kv_scale_bytes(nelems, false), "k8v4_near_vs"))) {
+                release_prefill_ws();
+                return false;
+            }
+        }
         if (kv_far_cells_ > 0) {
             pf_kv_far_stage_.at = kv_resident_;
             const size_t elems = (size_t) kv_far_cells_ * (size_t) g.n_kv * (size_t) g.head_dim;
-            if (model_.kv_format() == KvFormat::Int8) {
+            if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
                 const size_t cb = kernels::kv_code_bytes(elems, false);
                 const size_t sb = kernels::kv_scale_bytes(elems, false);
                 if (!(pf_kv_far_stage_.q8.k = (int8_t*) palloc(cb, "kv_far_k8")) ||
                     !(pf_kv_far_stage_.q8.v = (int8_t*) palloc(cb, "kv_far_v8")) ||
                     !(pf_kv_far_stage_.q8.ks = (uint16_t*) palloc(sb, "kv_far_ks")) ||
                     !(pf_kv_far_stage_.q8.vs = (uint16_t*) palloc(sb, "kv_far_vs"))) {
+                    release_prefill_ws();
+                    return false;
+                }
+                if (model_.kv_format() == KvFormat::K8V4 &&
+                    !(pf_far_vq4_stage_ = (uint8_t*) palloc((size_t) kv_far_cells_ * g.n_kv * kQ4RowBytes, "k8v4_far_vq4"))) {
                     release_prefill_ws();
                     return false;
                 }
@@ -1362,6 +1452,9 @@ void Qwen35MoeSession::release_prefill_ws() {
     for (void* p : pf_owned_) cudaFree(p);
     pf_owned_.clear();
     pf_kv_far_stage_ = {};
+    pf_near_v_i8_ = nullptr;
+    pf_near_vs_i8_ = nullptr;
+    pf_far_vq4_stage_ = nullptr;
     pf_gqa_split_ = nullptr;
     pf_gqa_split_floats_ = 0;
     pf_cap_ = 0;
@@ -1466,7 +1559,7 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
             const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
             const kernels::KvFar far_kv = kv_far_layer(a_idx);
             const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
-            const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
+            const uint16_t* v_cache = q8.k ? nullptr : v_fp16_[(size_t) a_idx];
 
             const prefill::q8::Segment seg[3] = {
                 {lw.q.codes, 2 * Q, lw.q.scales_t, pf_q_full_, 2 * Q},
@@ -1492,9 +1585,29 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
                     }
                 }
             }
+            kernels::KvInt8 attn_q8 = q8;
+            if (model_.kv_format() == KvFormat::K8V4) {
+                k8v4_pack_v(pf_v_, n_tok, g.n_kv, pos0, nullptr, kv_resident_, v_q4_[(size_t) a_idx],
+                            kv_far_cells_ > 0 ? v_far_q4_d_[(size_t) a_idx] : nullptr, stream_);
+                const int64_t near_cells = std::min(pos0 + n_tok, kv_resident_);
+                k8v4_dequant_v_to_i8(v_q4_[(size_t) a_idx], near_cells * g.n_kv, pf_near_v_i8_, pf_near_vs_i8_,
+                                     stream_);
+                attn_q8.v = pf_near_v_i8_;
+                attn_q8.vs = pf_near_vs_i8_;
+                if (kv_far_cells_ > 0 && pos0 + n_tok > kv_resident_) {
+                    const int64_t far_cells = pos0 + n_tok - kv_resident_;
+                    cudaMemcpyAsync(pf_far_vq4_stage_, v_far_q4_h_[(size_t) a_idx],
+                                    (size_t) far_cells * g.n_kv * kQ4RowBytes, cudaMemcpyHostToDevice, stream_);
+                    k8v4_dequant_v_to_i8(pf_far_vq4_stage_, far_cells * g.n_kv, pf_kv_far_stage_.q8.v,
+                                         pf_kv_far_stage_.q8.vs, stream_);
+                }
+            }
             kernels::gqa_prompt_attn(pf_q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, pf_attn_out_, stream_,
-                                     q8, pf_gqa_split_, pf_gqa_split_floats_, read_far);
+                                     attn_q8, pf_gqa_split_, pf_gqa_split_floats_, read_far);
             if (kv_far_cells_ > 0) stage_kv_prefetch(a_idx + 1, pos0);
+            if (model_.kv_format() == KvFormat::K8V4) {
+                k8v4_inv_fwht256_inplace(pf_attn_out_, (int64_t) n_tok * g.n_head, stream_);
+            }
             kernels::attn_gate(pf_attn_out_, pf_q_full_, pf_attn_gated_, n_tok, g.n_head, stream_);
             prefill::q8::quantize(pf_attn_gated_, n_tok, Q, Q, pf_q8_act_, stream_);
             prefill::q8::gemm(lw.o.codes, lw.o.scales_t, g.n_embd, Q, pf_q8_act_, n_tok, pf_x_, g.n_embd,
@@ -1924,10 +2037,16 @@ size_t Qwen35MoeSession::cells_bytes(int64_t positions) const {
     if (positions <= 0) return 0;
     const Geometry& g = model_.geo();
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
-    const size_t per_pos = model_.kv_format() == KvFormat::Int8
-                               ? 2 * (kernels::kv_code_bytes((size_t) row_elems, false) +
-                                      kernels::kv_scale_bytes((size_t) row_elems, false))
-                               : 2 * (size_t) row_elems * sizeof(uint16_t);
+    size_t per_pos = 0;
+    if (model_.kv_format() == KvFormat::Int8) {
+        per_pos = 2 * (kernels::kv_code_bytes((size_t) row_elems, false) +
+                       kernels::kv_scale_bytes((size_t) row_elems, false));
+    } else if (model_.kv_format() == KvFormat::K8V4) {
+        per_pos = kernels::kv_code_bytes((size_t) row_elems, false) +
+                  kernels::kv_scale_bytes((size_t) row_elems, false) + (size_t) g.n_kv * kQ4RowBytes;
+    } else {
+        per_pos = 2 * (size_t) row_elems * sizeof(uint16_t);
+    }
     return (size_t) n_kv_layers_ * (size_t) positions * per_pos;
 }
 
@@ -1962,15 +2081,23 @@ model::Result Qwen35MoeSession::save_cells(std::vector<core::ConversationKv>& kv
         dst.heads = g.n_kv;
         dst.head_dim = g.head_dim;
         dst.page_size = 1;
-        if (model_.kv_format() == KvFormat::Int8) {
+        if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
+            const bool k8v4 = (model_.kv_format() == KvFormat::K8V4);
             const size_t ncb = kernels::kv_code_bytes((size_t) near_n * row_elems, false);
             const size_t nsb = kernels::kv_scale_bytes((size_t) near_n * row_elems, false);
             const size_t fcb = kernels::kv_code_bytes((size_t) far_n * row_elems, false);
             const size_t fsb = kernels::kv_scale_bytes((size_t) far_n * row_elems, false);
             d2h(dst.k, k_i8_[(size_t) i], ncb, far_n > 0 ? k_far_i8_h_[(size_t) i] : nullptr, fcb);
             d2h(dst.k_scale, ks_i8_[(size_t) i], nsb, far_n > 0 ? ks_far_i8_h_[(size_t) i] : nullptr, fsb);
-            d2h(dst.v, v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb);
-            d2h(dst.v_scale, vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb);
+            if (!k8v4) {
+                d2h(dst.v, v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb);
+                d2h(dst.v_scale, vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb);
+            } else {
+                const size_t nvb = (size_t) near_n * (size_t) g.n_kv * kQ4RowBytes;
+                const size_t fvb = (size_t) far_n * (size_t) g.n_kv * kQ4RowBytes;
+                d2h(dst.v, v_q4_[(size_t) i], nvb, far_n > 0 ? v_far_q4_h_[(size_t) i] : nullptr, fvb);
+                dst.v_scale.resize(0);
+            }
         } else {
             const size_t nb = (size_t) near_n * row_elems * sizeof(uint16_t);
             const size_t fb = (size_t) far_n * row_elems * sizeof(uint16_t);
@@ -2013,15 +2140,22 @@ model::Result Qwen35MoeSession::restore_cells(const std::vector<core::Conversati
     };
     for (int i = 0; i < n_kv_layers_; ++i) {
         const auto& src = kv[(size_t) i];
-        if (model_.kv_format() == KvFormat::Int8) {
+        if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
+            const bool k8v4 = (model_.kv_format() == KvFormat::K8V4);
             const size_t ncb = kernels::kv_code_bytes((size_t) near_n * row_elems, false);
             const size_t nsb = kernels::kv_scale_bytes((size_t) near_n * row_elems, false);
             const size_t fcb = kernels::kv_code_bytes((size_t) far_n * row_elems, false);
             const size_t fsb = kernels::kv_scale_bytes((size_t) far_n * row_elems, false);
             h2d(k_i8_[(size_t) i], ncb, far_n > 0 ? k_far_i8_h_[(size_t) i] : nullptr, fcb, src.k);
             h2d(ks_i8_[(size_t) i], nsb, far_n > 0 ? ks_far_i8_h_[(size_t) i] : nullptr, fsb, src.k_scale);
-            h2d(v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb, src.v);
-            h2d(vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb, src.v_scale);
+            if (!k8v4) {
+                h2d(v_i8_[(size_t) i], ncb, far_n > 0 ? v_far_i8_h_[(size_t) i] : nullptr, fcb, src.v);
+                h2d(vs_i8_[(size_t) i], nsb, far_n > 0 ? vs_far_i8_h_[(size_t) i] : nullptr, fsb, src.v_scale);
+            } else {
+                const size_t nvb = (size_t) near_n * (size_t) g.n_kv * kQ4RowBytes;
+                const size_t fvb = (size_t) far_n * (size_t) g.n_kv * kQ4RowBytes;
+                h2d(v_q4_[(size_t) i], nvb, far_n > 0 ? v_far_q4_h_[(size_t) i] : nullptr, fvb, src.v);
+            }
         } else {
             const size_t nb = (size_t) near_n * row_elems * sizeof(uint16_t);
             const size_t fb = (size_t) far_n * row_elems * sizeof(uint16_t);

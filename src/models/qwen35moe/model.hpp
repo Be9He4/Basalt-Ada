@@ -69,7 +69,7 @@ struct MtpWeights {
     const uint8_t* experts_dev = nullptr;   // all n_expert blobs contiguous on GPU
 };
 
-enum class KvFormat { Fp16, Int8 };
+enum class KvFormat { Fp16, Int8, K8V4 };
 
 class Qwen35MoeModel final : public model::LoadedModel {
 public:

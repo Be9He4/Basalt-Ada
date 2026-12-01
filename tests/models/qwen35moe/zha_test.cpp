@@ -504,11 +504,156 @@ void microbench_200k() {
     cudaFree(q_d); cudaFree(gq_d); cudaFree(g16_d);
 }
 
+void test_k8v4_parity_and_microbench() {
+    constexpr int n_head = 16, n_kv = 2, hd = 256;
+    constexpr int64_t kv_res = 256;
+    constexpr int far_pages = 40;
+    constexpr int pool_pages = 16;
+    constexpr int max_win = 5;
+
+    Rng rng;
+    // 1. FWHT256 orthogonality check
+    std::vector<float> fw_in(4 * hd);
+    for (float& x : fw_in) x = rng.uniform(-2.0f, 2.0f);
+    float* fw_d = nullptr;
+    CHECK_CUDA(cudaMalloc(&fw_d, fw_in.size() * 4));
+    CHECK_CUDA(cudaMemcpy(fw_d, fw_in.data(), fw_in.size() * 4, cudaMemcpyHostToDevice));
+    k8v4_inv_fwht256_inplace(fw_d, 4, nullptr);
+    k8v4_inv_fwht256_inplace(fw_d, 4, nullptr);
+    std::vector<float> fw_out(4 * hd);
+    CHECK_CUDA(cudaMemcpy(fw_out.data(), fw_d, fw_out.size() * 4, cudaMemcpyDeviceToHost));
+    double fw_err = 0.0;
+    for (size_t i = 0; i < fw_in.size(); ++i) fw_err = std::max(fw_err, std::fabs((double) fw_in[i] - (double) fw_out[i]));
+    CHECK_TRUE(fw_err < 1e-5, "FWHT256 round-trip orthogonality");
+    cudaFree(fw_d);
+
+    // 2. K8V4 pack + exact/sparse attention parity vs FP64 CPU reference
+    const int64_t total_cells = kv_res + far_pages * kZhaPage;
+    std::vector<int8_t> nk, nv_i8, fk, fv_i8;
+    std::vector<uint16_t> nks, nvs_i8, fks, fvs_i8;
+    fill_int8_rows(rng, kv_res, n_kv, hd, nk, nv_i8, nks, nvs_i8, false);
+    fill_int8_rows(rng, far_pages * kZhaPage, n_kv, hd, fk, fv_i8, fks, fvs_i8, false);
+
+    // Dequantize V to FP32 so k8v4_pack_v encodes the exact same V that cpu_ref_attention reads
+    std::vector<float> v_all((size_t) total_cells * n_kv * hd);
+    for (int64_t c = 0; c < total_cells; ++c) {
+        const bool far = c >= kv_res;
+        const int64_t rc = far ? (c - kv_res) : c;
+        const int8_t* vc = far ? fv_i8.data() : nv_i8.data();
+        const uint16_t* vs = far ? fvs_i8.data() : nvs_i8.data();
+        for (int g = 0; g < n_kv; ++g) {
+            const int64_t r = rc * n_kv + g;
+            for (int d = 0; d < hd; ++d) {
+                v_all[(size_t) (c * n_kv + g) * hd + d] =
+                    (float) vc[(size_t) r * hd + d] * f16_bits_to_f32(vs[(size_t) r * 4 + (d >> 6)]);
+            }
+        }
+    }
+
+    kernels::KvInt8 near_k8{}, far_k8{};
+    uint8_t *near_vq4 = nullptr, *far_vq4 = nullptr;
+    float* v_tmp_d = nullptr;
+    CHECK_CUDA(cudaMalloc(&near_k8.k, nk.size()));
+    CHECK_CUDA(cudaMalloc(&near_k8.ks, nks.size() * 2));
+    CHECK_CUDA(cudaMalloc(&far_k8.k, fk.size()));
+    CHECK_CUDA(cudaMalloc(&far_k8.ks, fks.size() * 2));
+    CHECK_CUDA(cudaMalloc(&near_vq4, (size_t) kv_res * n_kv * kQ4RowBytes));
+    CHECK_CUDA(cudaMalloc(&far_vq4, (size_t) far_pages * kZhaPage * n_kv * kQ4RowBytes));
+    CHECK_CUDA(cudaMalloc(&v_tmp_d, v_all.size() * 4));
+    CHECK_CUDA(cudaMemcpy(near_k8.k, nk.data(), nk.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(near_k8.ks, nks.data(), nks.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(far_k8.k, fk.data(), fk.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(far_k8.ks, fks.data(), fks.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(v_tmp_d, v_all.data(), v_all.size() * 4, cudaMemcpyHostToDevice));
+    k8v4_pack_v(v_tmp_d, (int) total_cells, n_kv, 0, nullptr, kv_res, near_vq4, far_vq4, nullptr);
+    cudaFree(v_tmp_d);
+
+    ZhaLayer zl{};
+    const size_t sum_b = (size_t) n_kv * far_pages * hd * 2;
+    const size_t pool_elems = (size_t) n_kv * pool_pages * kZhaPage * hd;
+    CHECK_CUDA(cudaMalloc(&zl.k_min, sum_b));
+    CHECK_CUDA(cudaMalloc(&zl.k_max, sum_b));
+    CHECK_CUDA(cudaMalloc(&zl.pool.k, pool_elems));
+    CHECK_CUDA(cudaMalloc(&zl.pool.ks, pool_elems / 64 * 2));
+    CHECK_CUDA(cudaMalloc(&zl.pool_vq4, (size_t) n_kv * pool_pages * kZhaPage * kQ4RowBytes));
+    CHECK_CUDA(cudaMalloc(&zl.owner, (size_t) n_kv * pool_pages * 4));
+    CHECK_CUDA(cudaMalloc(&zl.stamp, (size_t) n_kv * pool_pages * 4));
+    CHECK_CUDA(cudaMalloc(&zl.pmap, (size_t) n_kv * far_pages * 4));
+    CHECK_CUDA(cudaMalloc(&zl.clock_dev, (size_t) n_kv * 4));
+    CHECK_CUDA(cudaMalloc(&zl.built_dev, 4));
+    zha_cache_clear(zl, n_kv, far_pages, pool_pages, true, nullptr);
+    zha_build_minmax_i8(far_k8, 0, 0, far_pages, n_kv, far_pages, zl.k_min, zl.k_max, zl.built_dev, nullptr);
+
+    ZhaWork wk{};
+    CHECK_CUDA(cudaMalloc(&wk.scores, (size_t) max_win * n_head * far_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.sel_pages, (size_t) max_win * n_head * far_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.sel_counts, (size_t) max_win * n_head * 4));
+    CHECK_CUDA(cudaMalloc(&wk.unique_pages, (size_t) n_kv * far_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.unique_count, (size_t) n_kv * 4));
+    CHECK_CUDA(cudaMalloc(&wk.miss_pages, (size_t) n_kv * pool_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.miss_slots, (size_t) n_kv * pool_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.miss_count, (size_t) n_kv * 4));
+    CHECK_CUDA(cudaMalloc(&wk.page_seen, (size_t) n_kv * far_pages * 4));
+    CHECK_CUDA(cudaMalloc(&wk.part, (size_t) max_win * n_head * kZhaSplits * (hd + 2) * 4));
+
+    std::vector<float> q(max_win * n_head * hd);
+    for (float& x : q) x = rng.uniform(-1.0f, 1.0f);
+    float *q_d = nullptr, *out_k8v4 = nullptr;
+    CHECK_CUDA(cudaMalloc(&q_d, q.size() * 4));
+    CHECK_CUDA(cudaMalloc(&out_k8v4, q.size() * 4));
+    CHECK_CUDA(cudaMemcpy(q_d, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+
+    const int64_t pos0 = kv_res + 2500;
+    const int n_tok = 4;
+    zha_score_minmax(q_d, zl.k_min, zl.k_max, n_tok, n_head, n_kv, far_pages, pos0, nullptr, kv_res, kZhaRecent,
+                     zl.built_dev, wk.scores, nullptr);
+    zha_select_topk_per_head(wk.scores, n_tok, n_head, n_kv, far_pages, pos0, nullptr, kv_res, kZhaRecent,
+                             zl.built_dev, 0, far_pages, wk.sel_pages, wk.sel_counts, wk.page_seen,
+                             wk.unique_pages, wk.unique_count, nullptr);
+    zha_cache_assign_lru(wk.unique_pages, wk.unique_count, n_kv, far_pages, pool_pages, zl.owner, zl.stamp, zl.pmap,
+                         zl.clock_dev, wk.miss_pages, wk.miss_slots, wk.miss_count, nullptr);
+    zha_gather_k8v4(far_k8, far_vq4, n_kv, pool_pages, wk.miss_pages, wk.miss_slots, wk.miss_count, zl.pool,
+                    zl.pool_vq4, nullptr);
+    gqa_decode_attn_sparse_k8v4(q_d, near_k8, near_vq4, far_k8, far_vq4, zl, wk, n_head, n_kv, pos0, nullptr, n_tok,
+                                kv_res, kZhaRecent, pool_pages, far_pages, far_pages, false, nullptr, nullptr,
+                                out_k8v4, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    const size_t n_out = (size_t) n_tok * n_head * hd;
+    std::vector<float> h_out(n_out);
+    CHECK_CUDA(cudaMemcpy(h_out.data(), out_k8v4, n_out * 4, cudaMemcpyDeviceToHost));
+    std::vector<double> cpu_ref;
+    cpu_ref_attention(q.data(), nk.data(), nv_i8.data(), nks.data(), nvs_i8.data(), kv_res, fk.data(), fv_i8.data(),
+                      fks.data(), fvs_i8.data(), n_head, n_kv, pos0, n_tok, cpu_ref);
+
+    double dot_pr = 0.0, n_a = 0.0, n_b = 0.0, max_abs = 0.0;
+    for (size_t i = 0; i < n_out; ++i) {
+        dot_pr += (double) h_out[i] * cpu_ref[i];
+        n_a += (double) h_out[i] * (double) h_out[i];
+        n_b += cpu_ref[i] * cpu_ref[i];
+        max_abs = std::max(max_abs, std::fabs((double) h_out[i] - cpu_ref[i]));
+    }
+    const double cos_sim = dot_pr / (std::sqrt(n_a) * std::sqrt(n_b));
+    CHECK_TRUE(cos_sim > 0.995, "K8V4 all-page cosine similarity > 0.995 vs FP64 CPU");
+    std::printf("ok   k8v4 FWHT256 (err=%.2e) & all-page parity vs FP64 CPU (cos=%.6f max_abs=%.2e)\n",
+                fw_err, cos_sim, max_abs);
+
+    cudaFree(near_k8.k); cudaFree(near_k8.ks); cudaFree(far_k8.k); cudaFree(far_k8.ks);
+    cudaFree(near_vq4); cudaFree(far_vq4);
+    cudaFree(zl.k_min); cudaFree(zl.k_max); cudaFree(zl.pool.k); cudaFree(zl.pool.ks); cudaFree(zl.pool_vq4);
+    cudaFree(zl.owner); cudaFree(zl.stamp); cudaFree(zl.pmap); cudaFree(zl.clock_dev); cudaFree(zl.built_dev);
+    cudaFree(wk.scores); cudaFree(wk.sel_pages); cudaFree(wk.sel_counts); cudaFree(wk.unique_pages);
+    cudaFree(wk.unique_count); cudaFree(wk.miss_pages); cudaFree(wk.miss_slots); cudaFree(wk.miss_count);
+    cudaFree(wk.page_seen); cudaFree(wk.part);
+    cudaFree(q_d); cudaFree(out_k8v4);
+}
+
 }  // namespace
 
 int main() {
     test_minmax_upper_bound();
     test_all_page_parity_and_invariance();
     microbench_200k();
+    test_k8v4_parity_and_microbench();
     return 0;
 }

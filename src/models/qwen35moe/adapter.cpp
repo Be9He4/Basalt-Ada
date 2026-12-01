@@ -54,17 +54,20 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (auto c = model::finish_route_flags(o, 8, 0.08f, "basalt qwen35moe")) return c;
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8") {
-            basalt::log::error("basalt qwen35moe", "--kv %s: fp16 (the default) or int8", o.kv.c_str());
+        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "k8v4") {
+            basalt::log::error("basalt qwen35moe", "--kv %s: fp16 (the default), int8, or k8v4", o.kv.c_str());
             return 2;
+        }
+        if (o.kv == "k8v4") {
+            basalt::log::warn("basalt qwen35moe", "--kv k8v4 enables lossy rotated Q4_0 V quantization");
         }
         if (o.kv_resident < 0) {
             basalt::log::error("basalt qwen35moe", "--kv-resident %lld: must be >= 0", (long long) o.kv_resident);
             return 2;
         }
         if (o.zha) {
-            if (o.kv != "int8") {
-                basalt::log::error("basalt qwen35moe", "--zha requires --kv int8");
+            if (o.kv != "int8" && o.kv != "k8v4") {
+                basalt::log::error("basalt qwen35moe", "--zha requires --kv int8 or --kv k8v4");
                 return 2;
             }
             if (o.kv_resident <= 0) {

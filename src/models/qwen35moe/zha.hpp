@@ -14,12 +14,14 @@ constexpr int kZhaDefaultTopK = 128;
 constexpr int kZhaPoolPages = 320;
 constexpr int kZhaHeadDim = 256;
 constexpr int kZhaSplits = 16;
+constexpr size_t kQ4RowBytes = (kZhaHeadDim / 32) * 18;   // 144 B per 256-dim head
 
 /// Per-layer ZHA state (summaries + VRAM LRU chunk pool) for one trunk GQA layer.
 struct ZhaLayer {
     uint16_t* k_min = nullptr;   ///< [n_kv, max_far_pages, kZhaHeadDim] FP16
     uint16_t* k_max = nullptr;   ///< [n_kv, max_far_pages, kZhaHeadDim] FP16
-    kernels::KvInt8 pool{};      ///< [n_kv, pool_pages, kZhaPage, kZhaHeadDim] INT8 K/V + scales
+    kernels::KvInt8 pool{};      ///< [n_kv, pool_pages, kZhaPage, kZhaHeadDim] INT8 K/V + scales (V null if K8V4)
+    uint8_t* pool_vq4 = nullptr; ///< [n_kv, pool_pages, kZhaPage, kQ4RowBytes] rotated Q4_0 V (K8V4 only)
     int32_t* owner = nullptr;    ///< [n_kv, pool_pages] -> far page id (-1 = empty)
     int32_t* stamp = nullptr;    ///< [n_kv, pool_pages] -> LRU clock stamp
     int32_t* pmap = nullptr;     ///< [n_kv, max_far_pages] -> pool slot (-1 = not cached)
@@ -44,7 +46,7 @@ struct ZhaWork {
 
 /// Total VRAM bytes reserved for ZHA across `n_trunk_attn` layers and shared `ZhaWork`.
 uint64_t zha_vram_bytes(int64_t max_far_cells, int n_trunk_attn, int n_head, int n_kv, int max_win,
-                        int pool_pages = kZhaPoolPages, int max_sel_cap = kZhaDefaultTopK);
+                        int pool_pages = kZhaPoolPages, int max_sel_cap = kZhaDefaultTopK, bool v_q4 = false);
 
 /// Build FP16 k_min / k_max summaries for `n_pages` complete 64-token far pages starting at `page0`.
 /// `src_q8` holds rows starting at `src_row_offset` (0 for `pf_kv_far_stage_`, or `page0 * 64` for `far_kv`).
@@ -85,5 +87,28 @@ void gqa_decode_attn_sparse_i8(const float* q_rot, kernels::KvInt8 near_q8, kern
                                const int32_t* pos_dev, int n_tok, int64_t kv_resident, int recent_tokens, int pool_pages,
                                int max_far_pages, int max_sel_cap, const float* gate_q, uint16_t* gated16, float* out,
                                void* stream);
+
+/// Pack FP32 `v_proj` [n_tok, n_kv, 256] into FWHT256-rotated Q4_0 rows in `near_vq4` or `far_vq4`.
+void k8v4_pack_v(const float* v_proj, int n_tok, int n_kv, int64_t pos0, const int32_t* pos_dev, int64_t kv_resident,
+                 uint8_t* near_vq4, uint8_t* far_vq4, void* stream);
+
+/// Unpack `n_rows` of Q4_0 V (`kQ4RowBytes` per row) into INT8 `dst_v` + `dst_vs` for prefill `gqa_prompt_attn`.
+void k8v4_dequant_v_to_i8(const uint8_t* src_vq4, int64_t n_rows, int8_t* dst_v, uint16_t* dst_vs, void* stream);
+
+/// Apply orthonormal FWHT256 (`scale = 1/16`) in-place to `n_rows` FP32 rows of 256 dims.
+void k8v4_inv_fwht256_inplace(float* x, int64_t n_rows, void* stream);
+
+/// Coalesced copy of missed 64-token K8V4 pages from `far_k8`/`far_vq4` into VRAM `pool_k8`/`pool_vq4`.
+void zha_gather_k8v4(kernels::KvInt8 far_k8, const uint8_t* far_vq4, int n_kv, int pool_pages,
+                     const int32_t* miss_pages, const int32_t* miss_slots, const int32_t* miss_count,
+                     kernels::KvInt8 pool_k8, uint8_t* pool_vq4, void* stream);
+
+/// Sparse (or exact when `exact == true`) causal K8V4 decode attention + inverse FWHT256 + gated BF16 output.
+void gqa_decode_attn_sparse_k8v4(const float* q_rot, kernels::KvInt8 near_k8, const uint8_t* near_vq4,
+                                 kernels::KvInt8 far_k8, const uint8_t* far_vq4, const ZhaLayer& zlayer,
+                                 const ZhaWork& wk, int n_head, int n_kv, int64_t pos0, const int32_t* pos_dev,
+                                 int n_tok, int64_t kv_resident, int recent_tokens, int pool_pages, int max_far_pages,
+                                 int max_sel_cap, bool exact, const float* gate_q, uint16_t* gated16, float* out,
+                                 void* stream);
 
 }  // namespace basalt::models::qwen35moe

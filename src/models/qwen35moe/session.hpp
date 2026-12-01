@@ -112,6 +112,10 @@ private:
     std::vector<uint16_t*> k_far_fp16_h_, v_far_fp16_h_, k_far_fp16_d_, v_far_fp16_d_;
     std::vector<int8_t*> k_far_i8_h_, v_far_i8_h_, k_far_i8_d_, v_far_i8_d_;
     std::vector<uint16_t*> ks_far_i8_h_, vs_far_i8_h_, ks_far_i8_d_, vs_far_i8_d_;
+    std::vector<uint8_t*> v_q4_, v_far_q4_h_, v_far_q4_d_;
+    int8_t* pf_near_v_i8_ = nullptr;
+    uint16_t* pf_near_vs_i8_ = nullptr;
+    uint8_t* pf_far_vq4_stage_ = nullptr;
     cudaStream_t kv_stage_stream_ = nullptr;
     cudaEvent_t kv_stage_free_ = nullptr, kv_stage_ready_ = nullptr;
     size_t kv_bytes_total_ = 0;

@@ -574,12 +574,15 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     av = fmaxf(vs8[w0], vs8[w0 + 1]);
     const __half hk = __float2half_rn(ak / 127.0f), hv = __float2half_rn(av / 127.0f);
     const float sk = __half2float(hk), sv = __half2float(hv);
-    const float qk = sk > 0.0f ? rintf(y / sk) : 0.0f, qv = sv > 0.0f ? rintf(vv / sv) : 0.0f;
+    const float qk = sk > 0.0f ? rintf(y / sk) : 0.0f;
     q8.k[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qk));
-    q8.v[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
+    if (q8.v) {
+        const float qv = sv > 0.0f ? rintf(vv / sv) : 0.0f;
+        q8.v[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
+    }
     if ((d & 63) == 0) {
         q8.ks[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hk);
-        q8.vs[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hv);
+        if (q8.vs) q8.vs[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hv);
     }
 }
 

@@ -34,10 +34,18 @@ constexpr int kTypeBf16 = 30;
 
 uint64_t kv_bytes_per_token(const Geometry& g, int n_attn, bool has_mtp, KvFormat kv) {
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
-    const uint64_t per_layer = kv == KvFormat::Int8
-                                   ? (uint64_t) (2 * (kernels::kv_code_bytes((size_t) row_elems, false) +
-                                                      kernels::kv_scale_bytes((size_t) row_elems, false)))
-                                   : (uint64_t) (2 * row_elems * sizeof(uint16_t));
+    uint64_t per_layer = 0;
+    if (kv == KvFormat::Int8) {
+        per_layer = (uint64_t) (2 * (kernels::kv_code_bytes((size_t) row_elems, false) +
+                                     kernels::kv_scale_bytes((size_t) row_elems, false)));
+    } else if (kv == KvFormat::K8V4) {
+        const uint64_t k_b = (uint64_t) (kernels::kv_code_bytes((size_t) row_elems, false) +
+                                         kernels::kv_scale_bytes((size_t) row_elems, false));
+        const uint64_t v_b = (uint64_t) ((row_elems / 32) * 18);
+        per_layer = k_b + v_b;
+    } else {
+        per_layer = (uint64_t) (2 * row_elems * sizeof(uint16_t));
+    }
     return (uint64_t) (n_attn + (has_mtp ? 1 : 0)) * per_layer;
 }
 
@@ -226,7 +234,9 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     device_ = (!req.gpus.cards.empty()) ? req.gpus.cards[0].device : 0;
     const core::OnDevice dev_guard(device_);
 
-    kv_ = req.kv == "int8" ? KvFormat::Int8 : KvFormat::Fp16;
+    if (req.kv == "k8v4") kv_ = KvFormat::K8V4;
+    else if (req.kv == "int8") kv_ = KvFormat::Int8;
+    else kv_ = KvFormat::Fp16;
     ctx_ = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (g.context_length > 0) ctx_ = std::min(ctx_, g.context_length);
 
@@ -387,15 +397,19 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     // Reserve VRAM for KV cache (resident portion), GDN state, and decode scratch; prefill & vision borrow from ExpertTier
     const int n_sess = std::max(1, req.sessions);
     kv_resident_ = (req.kv_resident > 0) ? std::min<int64_t>(req.kv_resident, ctx_) : ctx_;
-    zha_ = req.zha && kv_ == KvFormat::Int8 && kv_resident_ < ctx_;
+    zha_ = req.zha && (kv_ == KvFormat::Int8 || kv_ == KvFormat::K8V4) && kv_resident_ < ctx_;
     const uint64_t kv_per_tok = kv_bytes_per_token(g, n_attn_, false, kv_);
     const uint64_t kv_vram_bytes = (uint64_t) n_sess * (uint64_t) kv_resident_ * kv_per_tok;
     const uint64_t kv_far_host_bytes = (uint64_t) n_sess * (uint64_t) (ctx_ - kv_resident_) * kv_per_tok;
+    const KvFormat mtp_kv = (kv_ == KvFormat::K8V4) ? KvFormat::Int8 : kv_;
     const uint64_t mtp_kv_bytes =
-        mtp_.present ? (uint64_t) n_sess * 4096ull * kv_bytes_per_token(g, 1, false, kv_) : 0;
+        mtp_.present ? (uint64_t) n_sess * 4096ull * kv_bytes_per_token(g, 1, false, mtp_kv) : 0;
     const int zha_max_win = (req.spec >= 2) ? std::min(req.spec + 1, 5) : 1;
     const uint64_t zha_vram =
-        zha_ ? (uint64_t) n_sess * zha_vram_bytes(ctx_ - kv_resident_, n_attn_, g.n_head, g.n_kv, zha_max_win) : 0;
+        zha_ ? (uint64_t) n_sess *
+                   zha_vram_bytes(ctx_ - kv_resident_, n_attn_, g.n_head, g.n_kv, zha_max_win, kZhaPoolPages,
+                                  kZhaDefaultTopK, kv_ == KvFormat::K8V4)
+             : 0;
     const uint64_t gdn_bytes = (uint64_t) n_sess * (uint64_t) n_gdn_ *
                                ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state +
                                 (uint64_t) g.gdn_conv_channels() * 3ull) * sizeof(float);
@@ -411,18 +425,19 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     size_t vram_free = 0, vram_total = 0;
     core::gpu_mem_info(&vram_free, &vram_total);
+    const char* kv_name = kv_ == KvFormat::K8V4 ? "k8v4" : (kv_ == KvFormat::Int8 ? "int8" : "fp16");
     if (kv_far_host_bytes > 0) {
         basalt::log::info("basalt qwen35moe",
                           "VRAM plan: free=%.2f GiB, kv=%.2f GiB VRAM (%lld/%lld cells, %s) + %.2f GiB RAM, gdn=%.0f MiB%s",
                           (double) vram_free / (double) kGiB, (double) kv_vram_bytes / (double) kGiB,
-                          (long long) kv_resident_, (long long) ctx_, kv_ == KvFormat::Int8 ? "int8" : "fp16",
+                          (long long) kv_resident_, (long long) ctx_, kv_name,
                           (double) kv_far_host_bytes / (double) kGiB, (double) gdn_bytes / (double) kMiB,
                           zha_ ? " (zha=on)" : "");
     } else {
         basalt::log::info("basalt qwen35moe",
                           "VRAM plan: free=%.2f GiB, kv=%.2f GiB (%s, ctx=%lld), gdn=%.0f MiB",
                           (double) vram_free / (double) kGiB, (double) kv_vram_bytes / (double) kGiB,
-                          kv_ == KvFormat::Int8 ? "int8" : "fp16", (long long) ctx_, (double) gdn_bytes / (double) kMiB);
+                          kv_name, (long long) ctx_, (double) gdn_bytes / (double) kMiB);
     }
 
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) TierExperts::kMoePairs * g.n_embd * sizeof(float),

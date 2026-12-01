@@ -627,15 +627,393 @@ __global__ void gqa_sparse_merge_kernel(const float* __restrict__ part, int n_he
     }
 }
 
+// ---- K8V4 (INT8 K + FWHT256-rotated Q4_0 V) ------------------------------------------------------------------------
+
+__device__ __forceinline__ void fwht256_warp(float (&reg)[8], int lane) {
+    constexpr float kScale = 1.0f / 16.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) reg[i] *= kScale;
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float v = reg[j];
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, h, 32);
+            reg[j] = (lane & h) == 0 ? (v + v2) : (v2 - v);
+        }
+    }
+#pragma unroll
+    for (int h = 32; h < 256; h <<= 1) {
+        const int step = h >> 5;
+#pragma unroll
+        for (int j = 0; j < 8; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k] = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint16_t q4_group_pack(float x, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) {
+            amax = a;
+            mval = v;
+        }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int q = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = (uint8_t) (qc | (qhi << 4));
+    return __half_as_ushort(__float2half_rn(d));
+}
+
+// Grid: (n_tok, n_kv), Block: 32 (one warp per (t, head)).
+__global__ void k8v4_pack_v_kernel(const float* __restrict__ v_proj, int n_tok, int n_kv, int64_t pos0,
+                                   const int32_t* __restrict__ pos_dev, int64_t kv_resident,
+                                   uint8_t* __restrict__ near_vq4, uint8_t* __restrict__ far_vq4) {
+    const int t = (int) blockIdx.x;
+    const int g = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    if (t >= n_tok || g >= n_kv) return;
+
+    const float* src = v_proj + ((size_t) t * n_kv + g) * kHd;
+    float reg[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) reg[b] = src[b * 32 + lane];
+    fwht256_warp(reg, lane);
+
+    const int64_t c = resolve_pos0(pos0, pos_dev) + t;
+    const bool far = (far_vq4 != nullptr) && (c >= kv_resident);
+    const int64_t row = (far ? (c - kv_resident) : c) * n_kv + g;
+    uint8_t* dst = (far ? far_vq4 : near_vq4) + (size_t) row * kQ4RowBytes;
+
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        uint8_t byte = 0;
+        const uint16_t d = q4_group_pack(reg[b], byte);
+        uint8_t* blk = dst + b * 18;
+        if (lane == 0) *reinterpret_cast<uint16_t*>(blk) = d;
+        if (lane < 16) blk[2 + lane] = byte;
+    }
+}
+
+// Grid: n_rows, Block: 256 (1 thread per dim; 8 blocks of 32 values per row).
+__global__ void k8v4_dequant_v_to_i8_kernel(const uint8_t* __restrict__ src_vq4, int64_t n_rows,
+                                            int8_t* __restrict__ dst_v, uint16_t* __restrict__ dst_vs) {
+    const int64_t row = (int64_t) blockIdx.x;
+    const int d = (int) threadIdx.x;
+    if (row >= n_rows) return;
+
+    const int b = d >> 5;
+    const int sub = d & 31;
+    const uint8_t* blk = src_vq4 + (size_t) row * kQ4RowBytes + b * 18;
+    const float sc = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    const uint8_t packed = blk[2 + (sub & 15)];
+    const int q = (sub < 16) ? (packed & 0xF) : (packed >> 4);
+    const float val = (float) (q - 8) * sc;
+
+    // Re-quantize to INT8 per 64 values (two adjacent 32-value blocks share 1 scale).
+    __shared__ float sm_max[8];
+    float amax = fabsf(val);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (sub == 0) sm_max[b] = amax;
+    __syncthreads();
+
+    const int pair = b & ~1;
+    const float gmax = fmaxf(sm_max[pair], sm_max[pair + 1]);
+    const __half hs = __float2half_rn(gmax / 127.0f);
+    const float fsc = __half2float(hs);
+    const float qv = fsc > 0.0f ? rintf(val / fsc) : 0.0f;
+    dst_v[(size_t) row * kHd + d] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
+    if ((d & 63) == 0) dst_vs[(size_t) row * kScalesPerRow + (d >> 6)] = __half_as_ushort(hs);
+}
+
+// Grid: n_rows, Block: 32 (one warp per 256-dim row).
+__global__ void k8v4_inv_fwht256_inplace_kernel(float* __restrict__ x, int64_t n_rows) {
+    const int64_t row = (int64_t) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    if (row >= n_rows) return;
+    float* p = x + (size_t) row * kHd;
+    float reg[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) reg[b] = p[b * 32 + lane];
+    fwht256_warp(reg, lane);
+#pragma unroll
+    for (int b = 0; b < 8; ++b) p[b * 32 + lane] = reg[b];
+}
+
+// Grid: (pool_pages, n_kv), Block: 256. Coalesced copy of missed 64-token K8V4 pages.
+__global__ void zha_gather_k8v4_kernel(kernels::KvInt8 far_k8, const uint8_t* __restrict__ far_vq4, int n_kv,
+                                       int pool_pages, const int32_t* __restrict__ miss_pages,
+                                       const int32_t* __restrict__ miss_slots, const int32_t* __restrict__ miss_count,
+                                       kernels::KvInt8 pool_k8, uint8_t* __restrict__ pool_vq4) {
+    const int m = (int) blockIdx.x;
+    const int g = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    if (g >= n_kv || m >= miss_count[g]) return;
+
+    const int p = miss_pages[(size_t) g * pool_pages + m];
+    const int slot = miss_slots[(size_t) g * pool_pages + m];
+    const size_t dst_page_rows = ((size_t) g * pool_pages + slot) * kZhaPage;
+
+    // INT8 K: 64 rows * 256 B -> 4 steps of 16 rows * 16 uint4s
+    const int row_in_step = tid >> 4;
+    const int col16 = (tid & 15) * 16;
+    for (int step = 0; step < 4; ++step) {
+        const int j = step * 16 + row_in_step;
+        const int64_t src_row = ((int64_t) p * kZhaPage + j) * n_kv + g;
+        const size_t dst_row = dst_page_rows + j;
+        *reinterpret_cast<uint4*>(pool_k8.k + dst_row * kHd + col16) =
+            *reinterpret_cast<const uint4*>(far_k8.k + src_row * kHd + col16);
+    }
+    // Ks: 64 rows * 4 uint16_t = 256 -> 1 per thread
+    const int j_s = tid >> 2;
+    const int s_s = tid & 3;
+    const int64_t src_srow = ((int64_t) p * kZhaPage + j_s) * n_kv + g;
+    pool_k8.ks[(dst_page_rows + j_s) * kScalesPerRow + s_s] = far_k8.ks[src_srow * kScalesPerRow + s_s];
+
+    // Q4_0 V: 64 rows * 144 B = 9,216 B = 576 uint4s (144 B = 9 uint4s per row -> 256 threads handle 256 uint4s/iter)
+    // Wait: far_vq4 rows are strided by n_kv, so copy per row: 9 uint4s per row * 64 rows = 576 uint4s!
+    for (int idx = tid; idx < kZhaPage * 9; idx += 256) {
+        const int j = idx / 9;
+        const int u = idx - j * 9;
+        const int64_t src_row = ((int64_t) p * kZhaPage + j) * n_kv + g;
+        const size_t dst_row = dst_page_rows + j;
+        *reinterpret_cast<uint4*>(pool_vq4 + dst_row * kQ4RowBytes + u * 16) =
+            *reinterpret_cast<const uint4*>(far_vq4 + src_row * kQ4RowBytes + u * 16);
+    }
+}
+
+// Grid: (kZhaSplits, n_head, n_tok), Block: 128 (4 warps).
+// Each lane holds strided dims `b * 32 + lane` (b = 0..7) so Q4_0 V blocks map 1:1 to `acc[b]`.
+__global__ void gqa_decode_attn_sparse_k8v4_kernel(
+    const float* __restrict__ q_rot, kernels::KvInt8 near_k8, const uint8_t* __restrict__ near_vq4,
+    kernels::KvInt8 far_k8, const uint8_t* __restrict__ far_vq4, kernels::KvInt8 pool_k8,
+    const uint8_t* __restrict__ pool_vq4, const int32_t* __restrict__ pmap, const int32_t* __restrict__ built_dev,
+    const int32_t* __restrict__ sel_pages, const int32_t* __restrict__ sel_counts, int n_head, int n_kv, int64_t pos0,
+    const int32_t* __restrict__ pos_dev, int n_tok, int64_t kv_resident, int recent_tokens, int pool_pages,
+    int max_far_pages, int max_sel_cap, bool exact, float* __restrict__ part) {
+    const int b = (int) blockIdx.x;
+    const int h = (int) blockIdx.y;
+    const int t = (int) blockIdx.z;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (t >= n_tok || h >= n_head) return;
+
+    const int64_t p0 = resolve_pos0(pos0, pos_dev);
+    const int64_t pos_t = p0 + t;
+    const int G = n_head / n_kv;
+    const int g = h / G;
+    const float q_scale = kLog2E * rsqrtf((float) kHd);
+
+    const float* qp = q_rot + ((size_t) t * n_head + h) * kHd;
+    float qv[8];
+#pragma unroll
+    for (int blk = 0; blk < 8; ++blk) qv[blk] = qp[blk * 32 + lane] * q_scale;
+
+    const int64_t res_cells = min(pos_t + 1, kv_resident);
+    const int n_res_pages = (int) ((res_cells + kZhaPage - 1) / kZhaPage);
+
+    int n_sel = 0;
+    int recent_p0 = 0;
+    int64_t tail_cells = 0;
+    if (pos_t + 1 > kv_resident) {
+        if (exact) {
+            recent_p0 = 0;
+            tail_cells = pos_t + 1 - kv_resident;
+        } else {
+            n_sel = sel_counts[(size_t) t * n_head + h];
+            recent_p0 = compute_recent_page0(pos_t, kv_resident, recent_tokens);
+            const int64_t tail_start = kv_resident + (int64_t) recent_p0 * kZhaPage;
+            tail_cells = max((int64_t) 0, pos_t + 1 - tail_start);
+        }
+    }
+    const int n_tail_pages = (int) ((tail_cells + kZhaPage - 1) / kZhaPage);
+    const int total_pages = n_res_pages + n_sel + n_tail_pages;
+
+    const int32_t* sel_th = (!exact && sel_pages) ? (sel_pages + ((size_t) t * n_head + h) * max_sel_cap) : nullptr;
+    const int32_t* pmap_g = (!exact && pmap) ? (pmap + (size_t) g * max_far_pages) : nullptr;
+    const int built = (!exact && built_dev) ? *built_dev : 0;
+
+    float rm = kNegInf;
+    float rl = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int lp = b; lp < total_pages; lp += kZhaSplits) {
+        int n_cells = kZhaPage;
+        int mode = 0;
+        int64_t base_row = 0;
+
+        if (lp < n_res_pages) {
+            const int64_t c0 = (int64_t) lp * kZhaPage;
+            n_cells = (int) min((int64_t) kZhaPage, res_cells - c0);
+            mode = 0;
+            base_row = c0;
+        } else if (lp < n_res_pages + n_sel) {
+            const int fp = sel_th[lp - n_res_pages];
+            const int slot = pmap_g[fp];
+            if (slot >= 0) {
+                mode = 1;
+                base_row = ((int64_t) g * pool_pages + slot) * kZhaPage;
+            } else {
+                mode = 2;
+                base_row = (int64_t) fp * kZhaPage;
+            }
+        } else {
+            const int tp = lp - n_res_pages - n_sel;
+            const int fp = recent_p0 + tp;
+            n_cells = (int) min((int64_t) kZhaPage, tail_cells - (int64_t) tp * kZhaPage);
+            const int slot = (!exact && fp < built) ? pmap_g[fp] : -1;
+            if (slot >= 0) {
+                mode = 1;
+                base_row = ((int64_t) g * pool_pages + slot) * kZhaPage;
+            } else {
+                mode = 2;
+                base_row = (int64_t) fp * kZhaPage;
+            }
+        }
+
+        for (int j = warp; j < n_cells; j += 4) {
+            const int8_t* kp = nullptr;
+            const uint16_t* ksp = nullptr;
+            const uint8_t* vp = nullptr;
+            if (mode == 1) {
+                const size_t r = (size_t) (base_row + j);
+                kp = pool_k8.k + r * kHd;
+                ksp = pool_k8.ks + r * kScalesPerRow;
+                vp = pool_vq4 + r * kQ4RowBytes;
+            } else {
+                const kernels::KvInt8& k8 = (mode == 0) ? near_k8 : far_k8;
+                const uint8_t* vq = (mode == 0) ? near_vq4 : far_vq4;
+                const int64_t r = (base_row + j) * n_kv + g;
+                kp = k8.k + r * kHd;
+                ksp = k8.ks + r * kScalesPerRow;
+                vp = vq + (size_t) r * kQ4RowBytes;
+            }
+
+            float k_sc[4];
+#pragma unroll
+            for (int si = 0; si < 4; ++si) k_sc[si] = __half2float(__ushort_as_half(ksp[si]));
+
+            float dot = 0.0f;
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                dot += qv[blk] * ((float) kp[blk * 32 + lane] * k_sc[blk >> 1]);
+            }
+            const float s = warp_sum(dot);
+
+            const float mn = fmaxf(rm, s);
+            const float alpha = exp2f(rm - mn);
+            const float p_w = exp2f(s - mn);
+            rl = rl * alpha + p_w;
+
+            const int sub_q = lane & 15;
+            const bool hi = lane >= 16;
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                const uint8_t* bptr = vp + blk * 18;
+                const float dv = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bptr)));
+                const uint8_t packed = bptr[2 + sub_q];
+                const int q = hi ? (packed >> 4) : (packed & 0xF);
+                acc[blk] = acc[blk] * alpha + p_w * ((float) (q - 8) * dv);
+            }
+            rm = mn;
+        }
+    }
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][kHd];
+    if (lane == 0) {
+        sm_m[warp] = rm;
+        sm_l[warp] = rl;
+    }
+#pragma unroll
+    for (int blk = 0; blk < 8; ++blk) sm_o[warp][blk * 32 + lane] = acc[blk];
+    __syncthreads();
+
+    float m_tot = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+    float w[4], l_tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = (sm_m[i] <= kNegInf * 0.5f) ? 0.0f : exp2f(sm_m[i] - m_tot);
+        l_tot += sm_l[i] * w[i];
+    }
+    float* out_part = part + (((size_t) t * n_head + h) * kZhaSplits + b) * (kHd + 2);
+    if (tid == 0) {
+        out_part[0] = m_tot;
+        out_part[1] = l_tot;
+    }
+    for (int d = tid; d < kHd; d += 128) {
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o += sm_o[i][d] * w[i];
+        out_part[2 + d] = o;
+    }
+}
+
+// Grid: (n_head, n_tok), Block: 32 (one warp per (h, t)). Merges splits, inverts FWHT256, and applies gate.
+__global__ void gqa_sparse_merge_k8v4_kernel(const float* __restrict__ part, int n_head, float* __restrict__ out,
+                                             const float* __restrict__ gate_q, uint16_t* __restrict__ gated16) {
+    const int h = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    const float* p = part + ((size_t) t * n_head + h) * kZhaSplits * (kHd + 2);
+
+    float m = kNegInf;
+    for (int b = 0; b < kZhaSplits; ++b) m = fmaxf(m, p[(size_t) b * (kHd + 2)]);
+    float l = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int b = 0; b < kZhaSplits; ++b) {
+        const float* pb = p + (size_t) b * (kHd + 2);
+        const float w = (pb[0] <= kNegInf * 0.5f) ? 0.0f : exp2f(pb[0] - m);
+        l = fmaf(pb[1], w, l);
+#pragma unroll
+        for (int blk = 0; blk < 8; ++blk) acc[blk] = fmaf(pb[2 + blk * 32 + lane], w, acc[blk]);
+    }
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+#pragma unroll
+    for (int blk = 0; blk < 8; ++blk) acc[blk] *= inv_l;
+
+    fwht256_warp(acc, lane);
+
+    const size_t base = ((size_t) t * n_head + h) * kHd;
+    const size_t gbase = ((size_t) t * n_head + h) * 2 * kHd + kHd;
+#pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        const int d = blk * 32 + lane;
+        const float o = acc[blk];
+        if (out) out[base + d] = o;
+        if (gated16) {
+            const float g = gate_q[gbase + d];
+            gated16[base + d] = __bfloat16_as_ushort(__float2bfloat16_rn(o / (1.0f + expf(-g))));
+        }
+    }
+}
+
 }  // namespace
 
 uint64_t zha_vram_bytes(int64_t max_far_cells, int n_trunk_attn, int n_head, int n_kv, int max_win, int pool_pages,
-                        int max_sel_cap) {
+                        int max_sel_cap, bool v_q4) {
     const int64_t max_far_pages = std::max<int64_t>(1, (max_far_cells + kZhaPage - 1) / kZhaPage);
     const uint64_t sum_per_layer = 2ull * (uint64_t) n_kv * (uint64_t) max_far_pages * kHd * sizeof(uint16_t);
     const uint64_t pool_elems = (uint64_t) n_kv * (uint64_t) pool_pages * kZhaPage * kHd;
-    const uint64_t pool_per_layer =
-        2ull * kernels::kv_code_bytes(pool_elems, false) + 2ull * kernels::kv_scale_bytes(pool_elems, false);
+    const uint64_t k_pool = kernels::kv_code_bytes(pool_elems, false) + kernels::kv_scale_bytes(pool_elems, false);
+    const uint64_t v_pool = v_q4 ? ((uint64_t) n_kv * (uint64_t) pool_pages * kZhaPage * kQ4RowBytes) : k_pool;
+    const uint64_t pool_per_layer = k_pool + v_pool;
     const uint64_t meta_per_layer =
         (2ull * (uint64_t) n_kv * (uint64_t) pool_pages + (uint64_t) n_kv * (uint64_t) max_far_pages +
          (uint64_t) n_kv + 1ull) *
@@ -738,6 +1116,51 @@ void gqa_decode_attn_sparse_i8(const float* q_rot, kernels::KvInt8 near_q8, kern
     gqa_sparse_merge_kernel<<<dim3((unsigned) n_head, (unsigned) n_tok), kHd, 0, st>>>(
         wk.part, n_head, out, gate_q, gated16);
     check("gqa_decode_attn_sparse_i8");
+}
+
+void k8v4_pack_v(const float* v_proj, int n_tok, int n_kv, int64_t pos0, const int32_t* pos_dev, int64_t kv_resident,
+                 uint8_t* near_vq4, uint8_t* far_vq4, void* stream) {
+    if (n_tok <= 0) return;
+    k8v4_pack_v_kernel<<<dim3((unsigned) n_tok, (unsigned) n_kv), 32, 0, cs(stream)>>>(
+        v_proj, n_tok, n_kv, pos0, pos_dev, kv_resident, near_vq4, far_vq4);
+    check("k8v4_pack_v");
+}
+
+void k8v4_dequant_v_to_i8(const uint8_t* src_vq4, int64_t n_rows, int8_t* dst_v, uint16_t* dst_vs, void* stream) {
+    if (n_rows <= 0) return;
+    k8v4_dequant_v_to_i8_kernel<<<(unsigned) n_rows, kHd, 0, cs(stream)>>>(src_vq4, n_rows, dst_v, dst_vs);
+    check("k8v4_dequant_v_to_i8");
+}
+
+void k8v4_inv_fwht256_inplace(float* x, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    k8v4_inv_fwht256_inplace_kernel<<<(unsigned) n_rows, 32, 0, cs(stream)>>>(x, n_rows);
+    check("k8v4_inv_fwht256_inplace");
+}
+
+void zha_gather_k8v4(kernels::KvInt8 far_k8, const uint8_t* far_vq4, int n_kv, int pool_pages,
+                     const int32_t* miss_pages, const int32_t* miss_slots, const int32_t* miss_count,
+                     kernels::KvInt8 pool_k8, uint8_t* pool_vq4, void* stream) {
+    if (pool_pages <= 0) return;
+    zha_gather_k8v4_kernel<<<dim3((unsigned) pool_pages, (unsigned) n_kv), 256, 0, cs(stream)>>>(
+        far_k8, far_vq4, n_kv, pool_pages, miss_pages, miss_slots, miss_count, pool_k8, pool_vq4);
+    check("zha_gather_k8v4");
+}
+
+void gqa_decode_attn_sparse_k8v4(const float* q_rot, kernels::KvInt8 near_k8, const uint8_t* near_vq4,
+                                 kernels::KvInt8 far_k8, const uint8_t* far_vq4, const ZhaLayer& zlayer,
+                                 const ZhaWork& wk, int n_head, int n_kv, int64_t pos0, const int32_t* pos_dev,
+                                 int n_tok, int64_t kv_resident, int recent_tokens, int pool_pages, int max_far_pages,
+                                 int max_sel_cap, bool exact, const float* gate_q, uint16_t* gated16, float* out,
+                                 void* stream) {
+    const cudaStream_t st = cs(stream);
+    gqa_decode_attn_sparse_k8v4_kernel<<<dim3((unsigned) kZhaSplits, (unsigned) n_head, (unsigned) n_tok), 128, 0, st>>>(
+        q_rot, near_k8, near_vq4, far_k8, far_vq4, zlayer.pool, zlayer.pool_vq4, zlayer.pmap, zlayer.built_dev,
+        wk.sel_pages, wk.sel_counts, n_head, n_kv, pos0, pos_dev, n_tok, kv_resident, recent_tokens, pool_pages,
+        max_far_pages, max_sel_cap, exact, wk.part);
+    gqa_sparse_merge_k8v4_kernel<<<dim3((unsigned) n_head, (unsigned) n_tok), 32, 0, st>>>(
+        wk.part, n_head, out, gate_q, gated16);
+    check("gqa_decode_attn_sparse_k8v4");
 }
 
 }  // namespace basalt::models::qwen35moe
