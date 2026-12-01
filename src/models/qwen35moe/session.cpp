@@ -314,7 +314,7 @@ bool Qwen35MoeSession::init(std::string& err) {
     }
     if (model_.mtp().present) {
         const size_t mtp_elems = (size_t) kMtpCap * g.n_kv * g.head_dim;
-        if (model_.kv_format() == KvFormat::Int8) {
+        if (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4) {
             const size_t mc = kernels::kv_code_bytes(mtp_elems, false);
             const size_t ms = kernels::kv_scale_bytes(mtp_elems, false);
             mtp_k_i8_ = reinterpret_cast<int8_t*>(dev_alloc(mc, err, "mtp k_i8"));
@@ -512,7 +512,6 @@ void Qwen35MoeSession::reset_if_pos0(int64_t pos) {
         for (auto& a : el_vs_) if (a) a->trim(0);
         kv_backed_ = 0;
     }
-    mtp_kv_lo_ = -1;
     if (zha_active()) {
         const Geometry& g = model_.geo();
         for (auto& zl : zha_layers_) {
@@ -1205,8 +1204,9 @@ model::Result Qwen35MoeSession::draft_begin(int32_t anchor, int64_t pos, int n) 
         kernels::sample_tokens(mtp_logits_, 1, (int) g.n_vocab, nullptr, 0, greedy, mtp_pick_dev_, stream_);
         int32_t next_id = 0;
         cudaMemcpyAsync(&next_id, mtp_pick_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-            return {model::Status::Error, "qwen35moe: CUDA error in draft_begin"};
+        if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+            basalt::log::error("basalt qwen35moe", "CUDA error in draft_begin: %s", cudaGetErrorString(ce));
+            return {model::Status::Error, std::string("qwen35moe: CUDA error in draft_begin: ") + cudaGetErrorString(ce)};
         }
         draft_ids_.push_back(next_id);
         draft_conf_.push_back(0.8f);
@@ -1274,9 +1274,10 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
         const size_t hq_bytes = prefill::mmq::q8_bytes(max_pairs, g.n_ff_exp);
         const size_t sort_scr = kernels::moe_sort_scratch((int) max_pairs, g.n_expert);
         const size_t gdn_w = kernels::gdn_work_bytes(len, g.gdn_v_heads);
-        const size_t gqa_split_f = model_.kv_format() == KvFormat::Int8
-                                       ? kernels::gqa_prompt_split_floats(len, g.n_head, kernels::kGqaPromptMaxSplits)
-                                       : 0;
+        const size_t gqa_split_f =
+            (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4)
+                ? kernels::gqa_prompt_split_floats(len, g.n_head, kernels::kGqaPromptMaxSplits)
+                : 0;
 
         const size_t est =
             (size_t) len * (sizeof(int32_t) * 4 + (size_t) (g.n_embd * 3 + 2 * Q + 2 * KV + 3 * Q + 2 * C + 3 * V +
@@ -1962,8 +1963,9 @@ model::Result Qwen35MoeSession::resample_row(int row, const float* bias, int32_t
     sp.logit_bias = bias;
     kernels::sample_tokens(logits_ + (size_t) row * g.n_vocab, 1, (int) g.n_vocab, nullptr, 0, sp, pick_dev_, stream_);
     cudaMemcpyAsync(&token, pick_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in resample_row"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in resample_row: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in resample_row: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
@@ -1992,7 +1994,10 @@ model::Result Qwen35MoeSession::row_logprobs(int row0, int n, const int32_t* pic
     cudaFree(scr);
     cudaFree(picks_dev);
     cudaFree(out_dev);
-    if (ce != cudaSuccess) return {model::Status::Error, "qwen35moe: CUDA error in row_logprobs"};
+    if (ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in row_logprobs: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in row_logprobs: ") + cudaGetErrorString(ce)};
+    }
     return {};
 }
 
@@ -2004,8 +2009,9 @@ model::Result Qwen35MoeSession::copy_logits(int row, float* out) {
     const Geometry& g = model_.geo();
     cudaMemcpyAsync(out, logits_ + (size_t) row * g.n_vocab, (size_t) g.n_vocab * sizeof(float), cudaMemcpyDeviceToHost,
                     stream_);
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in copy_logits"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in copy_logits: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in copy_logits: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
@@ -2110,8 +2116,9 @@ model::Result Qwen35MoeSession::save_cells(std::vector<core::ConversationKv>& kv
             d2h(dst.v, v_fp16_[(size_t) i], nb, far_n > 0 ? v_far_fp16_h_[(size_t) i] : nullptr, fb);
         }
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in save_cells"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in save_cells: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in save_cells: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
@@ -2183,8 +2190,9 @@ model::Result Qwen35MoeSession::restore_cells(const std::vector<core::Conversati
         }
         zha_committed_pos_ = positions;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in restore_cells"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in restore_cells: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in restore_cells: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
@@ -2212,7 +2220,10 @@ std::vector<model::ModelSession::CardExperts> Qwen35MoeSession::experts_by_card(
 
 std::string Qwen35MoeSession::info_words() const {
     std::ostringstream ss;
-    ss << "kv=" << (model_.kv_format() == KvFormat::Int8 ? "int8" : "fp16")
+    const char* kv_str = model_.kv_format() == KvFormat::K8V4
+                             ? "k8v4"
+                             : (model_.kv_format() == KvFormat::Int8 ? "int8" : "fp16");
+    ss << "kv=" << kv_str
        << " ctx=" << model_.context();
     if (kv_far_cells_ > 0) ss << " kv_res=" << kv_resident_;
     ss << " mtp=" << (model_.mtp().present ? 1 : 0)

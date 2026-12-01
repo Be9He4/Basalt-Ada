@@ -182,8 +182,10 @@ __global__ void zha_select_topk_kernel(const float* __restrict__ scores, int n_t
     const int want = min(cap, n_cand);
 
     const size_t th_idx = (size_t) t * n_head + h;
-    if (tid == 0) sel_counts[th_idx] = want;
-    if (want <= 0) return;
+    if (want <= 0) {
+        if (tid == 0) sel_counts[th_idx] = 0;
+        return;
+    }
 
     const int G = n_head / n_kv;
     const int g = h / G;
@@ -202,6 +204,7 @@ __global__ void zha_select_topk_kernel(const float* __restrict__ scores, int n_t
     }
 
     if (want == n_cand) {
+        if (tid == 0) sel_counts[th_idx] = want;
         for (int p = tid; p < n_cand; p += 256) {
             out_sel[p] = p;
             if (atomicExch(&seen[p], 1u) == 0u) {
@@ -330,6 +333,7 @@ __global__ void zha_select_topk_kernel(const float* __restrict__ scores, int n_t
         }
         __syncthreads();
     }
+    if (tid == 0) sel_counts[th_idx] = min(want, smem_emit);
 }
 
 // Grid: n_kv, Block: 32 (one warp per KV head). Updates GPU LRU metadata and emits miss list.
