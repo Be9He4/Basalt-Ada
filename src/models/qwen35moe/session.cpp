@@ -1292,6 +1292,7 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
         const uint64_t floor = model_.tier() ? model_.tier()->free_floor() : 0;
         const uint64_t keep_free = floor > 0 ? std::min<uint64_t>(floor, 256ull << 20) : (128ull << 20);
         const uint64_t want = (uint64_t) est + keep_free;
+        const uint64_t lend_req = (floor >= keep_free) ? (uint64_t) est : (want - floor);
         size_t free_b = 0, total_b = 0;
         bool have_mem = (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
 
@@ -1299,10 +1300,14 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
             model_.tier()->settle();
             const int64_t before = model_.tier()->slots();
             model_.tier()->shrink();
-            if (model_.tier()->partial_lend()) {
-                size_t free_after = 0, total_after = 0;
-                if (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess && (uint64_t) free_after < want) {
-                    if (!model_.tier()->lend(want - (uint64_t) free_after)) {
+            size_t free_after = 0, total_after = 0;
+            const bool have_after = (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess);
+            if (!have_after || (uint64_t) free_after < want) {
+                if (!model_.tier()->partial_lend() || !model_.tier()->lend(lend_req)) {
+                    model_.tier()->lend_all();
+                } else {
+                    size_t free_chk = 0, total_chk = 0;
+                    if (core::gpu_mem_info(&free_chk, &total_chk) == cudaSuccess && (uint64_t) free_chk < want) {
                         model_.tier()->lend_all();
                     }
                 }
@@ -1879,10 +1884,15 @@ model::Result Qwen35MoeSession::encode_image(const uint8_t* data, size_t bytes, 
         if (!model_.cpu_encoder()->encode(patches, canvas, rows)) {
             return {model::Status::Error, "qwen35moe: CPU vision encode failed"};
         }
-    } else {
-        if (!model_.vision_attach(n_rows, err)) {
-            return {model::Status::Error, err};
+    } else if (!model_.vision_attach(n_rows, err)) {
+        basalt::log::warn("basalt qwen35moe", "vision: GPU attach failed (%s); falling back to CPU encoder",
+                          err.c_str());
+        std::string cpu_err;
+        vision::CpuEncoder* cenc = model_.ensure_cpu_encoder(cpu_err);
+        if (!cenc || !cenc->encode(patches, canvas, rows)) {
+            return {model::Status::Error, err + " (CPU fallback failed: " + cpu_err + ")"};
         }
+    } else {
         if (!model_.cuda_encoder()->encode(patches, canvas, rows)) {
             const std::string e = model_.cuda_encoder()->last_error();
             model_.vision_detach();
@@ -1903,8 +1913,15 @@ model::Result Qwen35MoeSession::encode_patches(const std::vector<float>& patches
         if (!model_.cpu_encoder()->encode(patches, {w, h}, rows)) {
             return {model::Status::Error, "qwen35moe: CPU vision encode_patches failed"};
         }
+    } else if (!model_.vision_attach(n_rows, err)) {
+        basalt::log::warn("basalt qwen35moe", "vision: GPU attach failed (%s); falling back to CPU encoder",
+                          err.c_str());
+        std::string cpu_err;
+        vision::CpuEncoder* cenc = model_.ensure_cpu_encoder(cpu_err);
+        if (!cenc || !cenc->encode(patches, {w, h}, rows)) {
+            return {model::Status::Error, err + " (CPU fallback failed: " + cpu_err + ")"};
+        }
     } else {
-        if (!model_.vision_attach(n_rows, err)) return {model::Status::Error, err};
         if (!model_.cuda_encoder()->encode(patches, {w, h}, rows)) {
             const std::string e = model_.cuda_encoder()->last_error();
             model_.vision_detach();

@@ -113,6 +113,7 @@ public:
     bool vision_cpu() const { return vision_cpu_; }
     bool vision_attach(int tokens, std::string& err);
     void vision_detach();
+    vision::CpuEncoder* ensure_cpu_encoder(std::string& err);
     std::weak_ptr<void>& shared() { return shared_; }
 
 private:
@@ -151,6 +152,7 @@ private:
     void* enc_arena_ = nullptr;
     size_t enc_bytes_ = 0;
     bool vision_lent_ = false;
+    std::string pack_path_;
     std::weak_ptr<void> shared_;
 };
 

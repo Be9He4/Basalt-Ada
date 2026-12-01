@@ -150,14 +150,21 @@ bool Qwen35MoeModel::vision_attach(int tokens, std::string& err) {
     const uint64_t floor = tier_ ? tier_->free_floor() : 0;
     const uint64_t keep_free = floor > 0 ? std::min<uint64_t>(floor, 256ull * kMiB) : 128ull * kMiB;
     const uint64_t want = (uint64_t) need + keep_free;
+    const uint64_t lend_req = (floor >= keep_free) ? (uint64_t) need : (want - floor);
     if (tier_ && (!have_mem || free_b < want)) {
         tier_->settle();
         const int64_t before = tier_->slots();
         tier_->shrink();
-        if (tier_->partial_lend()) {
-            size_t free_after = 0, total_after = 0;
-            if (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess && free_after < want) {
-                if (!tier_->lend(want - free_after)) tier_->lend_all();
+        size_t free_after = 0, total_after = 0;
+        const bool have_after = (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess);
+        if (!have_after || (uint64_t) free_after < want) {
+            if (!tier_->partial_lend() || !tier_->lend(lend_req)) {
+                tier_->lend_all();
+            } else {
+                size_t free_chk = 0, total_chk = 0;
+                if (core::gpu_mem_info(&free_chk, &total_chk) == cudaSuccess && (uint64_t) free_chk < want) {
+                    tier_->lend_all();
+                }
             }
         }
         vision_lent_ = true;
@@ -212,6 +219,29 @@ void Qwen35MoeModel::vision_detach() {
         basalt::log::info("basalt qwen35moe", "vision: yielded VRAM back to expert tier (%lld -> %lld slots)",
                           (long long) before, (long long) tier_->slots());
     }
+}
+
+vision::CpuEncoder* Qwen35MoeModel::ensure_cpu_encoder(std::string& err) {
+    if (cpu_enc_) return cpu_enc_.get();
+    if (pack_.vision.bytes == 0 || pack_path_.empty()) {
+        err = "qwen35moe: no vision/mmproj available for CPU fallback";
+        return nullptr;
+    }
+    auto mp = std::make_unique<vision::Mmproj>();
+    if (!mp->open(core::FileRange(pack_path_, pack_.vision.offset, pack_.vision.bytes), err,
+                  "qwen3vl_merger", false)) {
+        err = "qwen35moe: vision cpu fallback open: " + err;
+        return nullptr;
+    }
+    auto enc = std::make_unique<vision::CpuEncoder>();
+    if (!enc->init(*mp, 0, /*round_bf16=*/true, /*f16_quirks=*/false, err)) {
+        err = "qwen35moe: vision cpu fallback init: " + err;
+        return nullptr;
+    }
+    mmproj_ = std::move(mp);
+    cpu_enc_ = std::move(enc);
+    basalt::log::info("basalt qwen35moe", "image encoder: initialized lazy CPU fallback");
+    return cpu_enc_.get();
 }
 
 model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -365,6 +395,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     }
 
     // Vision staging
+    pack_path_ = req.paths[0];
     if (req.vision) {
         if (pack_.vision.bytes == 0) return fail("qwen35moe: --vision needs vision/mmproj in the pack");
         mmproj_ = std::make_unique<vision::Mmproj>();
@@ -483,7 +514,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
     core::ExpertTier::Reserve res;
-    const uint64_t vision_room = cuda_enc_ ? (uint64_t) cuda_enc_->arena_bytes(1600) + 128ull * kMiB : 0;
+    const uint64_t vision_room = cuda_enc_ ? (uint64_t) cuda_enc_->arena_bytes(2560) + 512ull * kMiB : 0;
     res.copies = decode_reserve;
     res.homes = decode_reserve + std::max<uint64_t>(1024ull * kMiB, vision_room);
     res.beside_homes = decode_reserve;
