@@ -104,6 +104,7 @@ Qwen35MoeSession::~Qwen35MoeSession() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (pf_copy_stream_) cudaStreamSynchronize(pf_copy_stream_);
     if (kv_stage_stream_) cudaStreamSynchronize(kv_stage_stream_);
+    dec_graphs_.clear();
     release_prefill_ws();
     for (int i = 0; i < kStageSlots; ++i) {
         if (pf_copied_[i]) cudaEventDestroy(pf_copied_[i]);
@@ -338,6 +339,7 @@ bool Qwen35MoeSession::init(std::string& err) {
 
     if (!(tok_dev_ = (int32_t*) dev_alloc((size_t) max_win_ * sizeof(int32_t), err, "tok_dev")) ||
         !(pos_dev_ = (int32_t*) dev_alloc((size_t) max_win_ * 3 * sizeof(int32_t), err, "pos_dev")) ||
+        !(dec_cell0_dev_ = (int32_t*) dev_alloc(sizeof(int32_t), err, "dec_cell0_dev")) ||
         !(x_ = (float*) dev_alloc((size_t) max_win_ * g.n_embd * sizeof(float), err, "x")) ||
         !(x_norm_ = (float*) dev_alloc((size_t) max_win_ * g.n_embd * sizeof(float), err, "x_norm")) ||
         !(q_full_ = (float*) dev_alloc((size_t) max_win_ * 2 * Q * sizeof(float), err, "q_full")) ||
@@ -543,8 +545,11 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
     }
     cudaMemcpyAsync(tok_dev_, tokens_host, (size_t) n_tok * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(pos_dev_, pos3.data(), (size_t) n_tok * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-
-    kernels::iq_embed_rows(kTypeBf16, model_.embedding(), (size_t) g.n_embd * 2, tok_dev_, n_tok, g.n_embd, x_, stream_);
+    const int32_t cell0_i32 = (int32_t) pos0;
+    cudaMemcpyAsync(dec_cell0_dev_, &cell0_i32, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    if (!save_commit) {
+        cudaMemcpyAsync(commit_keep_dev_, &n_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
 
     const int64_t C = g.gdn_conv_channels();
     const int64_t V = g.gdn_value_dim();
@@ -555,141 +560,174 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
     if (!model_.experts()->begin_window(stream_, err)) return {model::Status::Error, err};
     if (model_.tier()->route_lossy()) model_.tier()->publish_held(stream_);
 
-    for (int il = 0; il < g.n_layers; ++il) {
-        const LayerWeights& lw = model_.layer(il);
-        kernels::wgemm::norm_pack(x_, lw.attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
+    const int64_t need_cells = pos0 + n_tok;
+    static constexpr int64_t kBuckets[] = {4096, 16384, 32768, 65536, 131072};
+    int64_t max_cells_bucket = model_.context();
+    uint32_t bucket_idx = 5;
+    for (uint32_t bi = 0; bi < 5; ++bi) {
+        if (need_cells <= kBuckets[bi] && kBuckets[bi] <= model_.context()) {
+            max_cells_bucket = kBuckets[bi];
+            bucket_idx = bi;
+            break;
+        }
+    }
+    const uint32_t graph_key = (bucket_idx << 5) | ((uint32_t) n_tok << 1) | (save_commit ? 1u : 0u);
 
-        if (lw.recurrent) {
-            const int g_idx = model_.gdn_slot(il);
-            float* st = gdn_state_ + (size_t) g_idx * gdn_state_stride_;
-            float* h_buf = commit_h_ + (size_t) g_idx * commit_h_stride_;
-            float* qkv_buf = commit_qkv_ + (size_t) g_idx * commit_h_stride_;
-            float* gate_buf = commit_gate_ + (size_t) g_idx * commit_gb_stride_;
-            float* beta_buf = commit_beta_ + (size_t) g_idx * commit_gb_stride_;
+    auto launch_body = [&]() {
+        kernels::iq_embed_rows(kTypeBf16, model_.embedding(), (size_t) g.n_embd * 2, tok_dev_, n_tok, g.n_embd, x_,
+                               stream_);
 
-            wgemm_q8_2(lw.qkv, qkv_buf, C, lw.gate_z, gdn_y_, V, act_pack_, n_tok, wgemm_ws_, stream_);
+        for (int il = 0; il < g.n_layers; ++il) {
+            const LayerWeights& lw = model_.layer(il);
+            kernels::wgemm::norm_pack(x_, lw.attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
 
-            kernels::DecRecArgs a;
-            a.state = st;
-            a.qkv = qkv_buf;
-            a.conv_w = lw.ssm_conv1d;
-            a.x = x_norm_;
-            a.w_alpha = lw.ssm_alpha;
-            a.w_beta = lw.ssm_beta;
-            a.dt = lw.ssm_dt;
-            a.ssm_a = lw.ssm_a;
-            a.z = gdn_y_;
-            a.gamma = lw.ssm_norm;
-            a.h = h_buf;
-            a.gate = gate_buf;
-            a.beta = beta_buf;
-            a.o = gdn_o_;
-            a.y = nullptr;
-            a.y16 = reinterpret_cast<uint16_t*>(act_pack_);
-            a.yq = yq_scratch_;
-            a.C = (int) C;
-            a.n_embd = (int) g.n_embd;
-            a.h_k = g.gdn_k_heads;
-            a.h_v = g.gdn_v_heads;
-            a.eps = g.eps;
-            a.gate_act = kernels::GdnGate::Silu;
+            if (lw.recurrent) {
+                const int g_idx = model_.gdn_slot(il);
+                float* st = gdn_state_ + (size_t) g_idx * gdn_state_stride_;
+                float* h_buf = commit_h_ + (size_t) g_idx * commit_h_stride_;
+                float* qkv_buf = commit_qkv_ + (size_t) g_idx * commit_h_stride_;
+                float* gate_buf = commit_gate_ + (size_t) g_idx * commit_gb_stride_;
+                float* beta_buf = commit_beta_ + (size_t) g_idx * commit_gb_stride_;
 
-            // Ada (sm_89) requires dec_gdn_rec_split + dec_gdn_rec_norm (no thread-block clusters).
-            kernels::dec_gdn_rec_split(a, n_tok, stream_);
-            kernels::dec_gdn_rec_norm(a, n_tok, stream_);
+                wgemm_q8_2(lw.qkv, qkv_buf, C, lw.gate_z, gdn_y_, V, act_pack_, n_tok, wgemm_ws_, stream_);
 
-            if (!save_commit) {
-                cudaMemcpyAsync(commit_keep_dev_, &n_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-                kernels::GdnCommitLayers cl;
-                cl.state = st;
-                cl.h = h_buf;
-                cl.qkv = qkv_buf;
-                cl.gate = gate_buf;
-                cl.beta = beta_buf;
-                cl.state_stride = gdn_state_stride_;
-                cl.h_stride = commit_h_stride_;
-                cl.gb_stride = commit_gb_stride_;
-                cl.C = (int) C;
-                cl.h_k = g.gdn_k_heads;
-                cl.h_v = g.gdn_v_heads;
-                cl.n_layers = 1;
-                cl.n_keep = commit_keep_dev_;
-                kernels::gdn_commit_layers(cl, stream_, 32, max_win_);
+                kernels::DecRecArgs a;
+                a.state = st;
+                a.qkv = qkv_buf;
+                a.conv_w = lw.ssm_conv1d;
+                a.x = x_norm_;
+                a.w_alpha = lw.ssm_alpha;
+                a.w_beta = lw.ssm_beta;
+                a.dt = lw.ssm_dt;
+                a.ssm_a = lw.ssm_a;
+                a.z = gdn_y_;
+                a.gamma = lw.ssm_norm;
+                a.h = h_buf;
+                a.gate = gate_buf;
+                a.beta = beta_buf;
+                a.o = gdn_o_;
+                a.y = nullptr;
+                a.y16 = reinterpret_cast<uint16_t*>(act_pack_);
+                a.yq = yq_scratch_;
+                a.C = (int) C;
+                a.n_embd = (int) g.n_embd;
+                a.h_k = g.gdn_k_heads;
+                a.h_v = g.gdn_v_heads;
+                a.eps = g.eps;
+                a.gate_act = kernels::GdnGate::Silu;
+
+                // Ada (sm_89) requires dec_gdn_rec_split + dec_gdn_rec_norm (no thread-block clusters).
+                kernels::dec_gdn_rec_split(a, n_tok, stream_);
+                kernels::dec_gdn_rec_norm(a, n_tok, stream_);
+
+                if (!save_commit) {
+                    kernels::GdnCommitLayers cl;
+                    cl.state = st;
+                    cl.h = h_buf;
+                    cl.qkv = qkv_buf;
+                    cl.gate = gate_buf;
+                    cl.beta = beta_buf;
+                    cl.state_stride = gdn_state_stride_;
+                    cl.h_stride = commit_h_stride_;
+                    cl.gb_stride = commit_gb_stride_;
+                    cl.C = (int) C;
+                    cl.h_k = g.gdn_k_heads;
+                    cl.h_v = g.gdn_v_heads;
+                    cl.n_layers = 1;
+                    cl.n_keep = commit_keep_dev_;
+                    kernels::gdn_commit_layers(cl, stream_, 32, max_win_);
+                }
+
+                wgemm_q8(lw.ssm_out, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
+            } else {
+                const int a_idx = model_.attn_slot(il);
+                const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
+                const kernels::KvFar far_kv = kv_far_layer(a_idx);
+                const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
+                const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
+
+                wgemm_q8_3(lw.q, q_full_, 2 * Q, lw.k, k_proj_, (int64_t) g.n_kv * g.head_dim, lw.v, v_proj_,
+                           (int64_t) g.n_kv * g.head_dim, act_pack_, n_tok, wgemm_ws_, stream_);
+                kernels::attn_qk_prepare(q_full_, k_proj_, v_proj_, lw.q_norm, lw.k_norm, g.eps, rope, pos_dev_, n_tok,
+                                         g.n_head, g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache),
+                                         const_cast<uint16_t*>(v_cache), 0, stream_, g.head_dim, true, 0,
+                                         dec_cell0_dev_, q8, far_kv);
+                kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, 0, n_tok, gqa_scratch_,
+                                         max_cells_bucket, nullptr, stream_, dec_cell0_dev_, q8, q_full_,
+                                         reinterpret_cast<uint16_t*>(act_pack_), far_kv);
+                wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
             }
 
-            wgemm_q8(lw.ssm_out, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
-        } else {
-            const int a_idx = model_.attn_slot(il);
-            const kernels::KvInt8 q8 = kv_int8_layer(a_idx);
-            const kernels::KvFar far_kv = kv_far_layer(a_idx);
-            const uint16_t* k_cache = q8.k ? nullptr : k_fp16_[(size_t) a_idx];
-            const uint16_t* v_cache = q8.v ? nullptr : v_fp16_[(size_t) a_idx];
+            // Post-attention norm + MoE + shared expert
+            kernels::wgemm::norm_pack(x_, lw.post_attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
 
-            wgemm_q8_3(lw.q, q_full_, 2 * Q, lw.k, k_proj_, (int64_t) g.n_kv * g.head_dim, lw.v, v_proj_,
-                       (int64_t) g.n_kv * g.head_dim, act_pack_, n_tok, wgemm_ws_, stream_);
-            kernels::attn_qk_prepare(q_full_, k_proj_, v_proj_, lw.q_norm, lw.k_norm, g.eps, rope, pos_dev_, n_tok,
-                                     g.n_head, g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache),
-                                     const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8,
-                                     far_kv);
-            kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, gqa_scratch_,
-                                     model_.context(), nullptr, stream_, nullptr, q8, q_full_,
-                                     reinterpret_cast<uint16_t*>(act_pack_), far_kv);
-            wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
+            // Router (Softmax, weight_scale = 1.0)
+            kernels::RouterArgs ra;
+            ra.n_expert = g.n_expert;
+            ra.n_embd = g.n_embd;
+            ra.k = g.n_used;
+            ra.weight_scale = 1.0f;
+            ra.gate = kernels::RouterGate::Softmax;
+            if (model_.tier()->route_lossy()) {
+                ra.prior = model_.tier()->route_prior();
+                ra.held = model_.tier()->held_tabs(il);
+            }
+            kernels::router(x_norm_, lw.gate_inp, nullptr, n_tok, ra, router_logits_, router_ids_, router_weights_,
+                            stream_);
+
+            // CPU misses ring (concurrent with GPU hits + shared expert)
+            model_.experts()->ring(il, n_tok, x_norm_, router_ids_, stream_);
+
+            // Shared expert: gate_inp_shexp . x_norm, plus SwiGLU(gate, up) -> down
+            kernels::f32_rows_dot(x_norm_, lw.shexp_gate_inp, shexp_gate_, n_tok, 1, g.n_embd, stream_);
+            wgemm_q8_2(lw.shexp_gate, shexp_g_, g.n_ff_shexp, lw.shexp_up, shexp_u_, g.n_ff_shexp, act_pack_, n_tok,
+                       wgemm_ws_, stream_);
+            kernels::swiglu_scaled(shexp_g_, shexp_u_, nullptr, nullptr, shexp_h_, n_tok, g.n_ff_shexp, g.n_ff_shexp,
+                                   stream_);
+            kernels::wgemm::pack(shexp_h_, g.n_ff_shexp, g.n_ff_shexp, n_tok, act_pack_, stream_);
+            wgemm_q8(lw.shexp_down, act_pack_, n_tok, shexp_out_, g.n_embd, wgemm_ws_, stream_);
+
+            // GPU-resident routed experts
+            const int pairs = n_tok * g.n_used;
+            kernels::quantize_q8_1_rows(x_norm_, n_tok, g.n_embd, yq_scratch_, stream_);
+            kernels::moe_plan(router_ids_, n_tok, g.n_used, g.n_expert, model_.experts()->tab(il), moe_ptr_, moe_start_,
+                              moe_ngroups_, moe_dst_, moe_tok_, stream_);
+            const auto nl = kernels::native_expert_layout(lw.gu_type, lw.d_type, g.n_embd, g.n_ff_exp);
+            kernels::native_expert_grouped(nl, moe_ptr_, moe_start_, moe_ngroups_, moe_dst_, moe_tok_, pairs, pairs,
+                                           yq_scratch_, moe_scratch_, moe_out_, stream_);
+
+            // Merge CPU misses + reduce-add into residual x_
+            model_.experts()->merge(il, n_tok, router_ids_, moe_out_, stream_);
+            launch_moe_reduce_add(moe_out_, router_weights_, n_tok, g.n_used, (int) g.n_embd, shexp_out_, shexp_gate_,
+                                  x_, stream_);
         }
 
-        // Post-attention norm + MoE + shared expert
-        kernels::wgemm::norm_pack(x_, lw.post_attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
-
-        // Router (Softmax, weight_scale = 1.0)
-        kernels::RouterArgs ra;
-        ra.n_expert = g.n_expert;
-        ra.n_embd = g.n_embd;
-        ra.k = g.n_used;
-        ra.weight_scale = 1.0f;
-        ra.gate = kernels::RouterGate::Softmax;
-        if (model_.tier()->route_lossy()) {
-            ra.prior = model_.tier()->route_prior();
-            ra.held = model_.tier()->held_tabs(il);
+        if (model_.mtp().present && h_win_) {
+            cudaMemcpyAsync(h_win_, x_, (size_t) n_tok * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
         }
-        kernels::router(x_norm_, lw.gate_inp, nullptr, n_tok, ra, router_logits_, router_ids_, router_weights_, stream_);
 
-        // CPU misses ring (concurrent with GPU hits + shared expert)
-        model_.experts()->ring(il, n_tok, x_norm_, router_ids_, stream_);
+        kernels::wgemm::norm_pack(x_, model_.output_norm(), g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
+        wgemm_q8(model_.head(), act_pack_, n_tok, logits_, g.n_vocab, wgemm_ws_, stream_);
+    };
 
-        // Shared expert: gate_inp_shexp . x_norm, plus SwiGLU(gate, up) -> down
-        kernels::f32_rows_dot(x_norm_, lw.shexp_gate_inp, shexp_gate_, n_tok, 1, g.n_embd, stream_);
-        wgemm_q8_2(lw.shexp_gate, shexp_g_, g.n_ff_shexp, lw.shexp_up, shexp_u_, g.n_ff_shexp, act_pack_, n_tok,
-                   wgemm_ws_, stream_);
-        kernels::swiglu_scaled(shexp_g_, shexp_u_, nullptr, nullptr, shexp_h_, n_tok, g.n_ff_shexp, g.n_ff_shexp,
-                               stream_);
-        kernels::wgemm::pack(shexp_h_, g.n_ff_shexp, g.n_ff_shexp, n_tok, act_pack_, stream_);
-        wgemm_q8(lw.shexp_down, act_pack_, n_tok, shexp_out_, g.n_embd, wgemm_ws_, stream_);
-
-        // GPU-resident routed experts
-        const int pairs = n_tok * g.n_used;
-        kernels::quantize_q8_1_rows(x_norm_, n_tok, g.n_embd, yq_scratch_, stream_);
-        kernels::moe_plan(router_ids_, n_tok, g.n_used, g.n_expert, model_.experts()->tab(il), moe_ptr_, moe_start_,
-                          moe_ngroups_, moe_dst_, moe_tok_, stream_);
-        const auto nl = kernels::native_expert_layout(lw.gu_type, lw.d_type, g.n_embd, g.n_ff_exp);
-        kernels::native_expert_grouped(nl, moe_ptr_, moe_start_, moe_ngroups_, moe_dst_, moe_tok_, pairs, pairs,
-                                       yq_scratch_, moe_scratch_, moe_out_, stream_);
-
-        // Merge CPU misses + reduce-add into residual x_
-        model_.experts()->merge(il, n_tok, router_ids_, moe_out_, stream_);
-        launch_moe_reduce_add(moe_out_, router_weights_, n_tok, g.n_used, (int) g.n_embd, shexp_out_, shexp_gate_, x_,
-                              stream_);
-        moe_lookups_ += pairs;
+    auto it = dec_graphs_.find(graph_key);
+    if (it != dec_graphs_.end()) {
+        if (!it->second.launch(stream_, err)) return {model::Status::Error, "qwen35moe: " + err};
+    } else if (dec_direct_.insert(graph_key).second) {
+        launch_body();
+    } else {
+        core::CapturedGraph gr;
+        if (!gr.begin(stream_, err)) return {model::Status::Error, "qwen35moe: " + err};
+        launch_body();
+        if (!gr.end(stream_, err) || !gr.launch(stream_, err)) {
+            return {model::Status::Error, "qwen35moe: " + err};
+        }
+        dec_graphs_.emplace(graph_key, std::move(gr));
     }
 
+    moe_lookups_ += (int64_t) g.n_layers * n_tok * g.n_used;
     model_.experts()->end_window(n_tok, stream_);
     model_.experts()->issue_copies();
-
-    if (model_.mtp().present && h_win_) {
-        cudaMemcpyAsync(h_win_, x_, (size_t) n_tok * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
-    }
-
-    kernels::wgemm::norm_pack(x_, model_.output_norm(), g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
-    wgemm_q8(model_.head(), act_pack_, n_tok, logits_, g.n_vocab, wgemm_ws_, stream_);
 
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         return {model::Status::Error, "qwen35moe: CUDA error in decode"};

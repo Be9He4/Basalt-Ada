@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -12,7 +13,9 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace basalt::models::qwen35moe {
@@ -123,6 +126,9 @@ private:
     void* act_pack_ = nullptr;
     int32_t* tok_dev_ = nullptr;
     int32_t* pos_dev_ = nullptr;   // [max_win_ * 3]
+    int32_t* dec_cell0_dev_ = nullptr;
+    std::map<uint32_t, core::CapturedGraph> dec_graphs_;
+    std::set<uint32_t> dec_direct_;
     float* x_ = nullptr;
     float* x_norm_ = nullptr;
     float* q_full_ = nullptr;

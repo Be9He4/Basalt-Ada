@@ -558,6 +558,10 @@ model::Result Qwen35MoeModel::attach(const model::LoadRequest& req,
     if (!tier_->attach(err)) return {model::Status::Error, err};
     experts_ = TierExperts::make(*this, *tier_, tier_rows_, err);
     if (!experts_) return {model::Status::Error, err};
+    for (int il = 0; il < pack_.g.n_layers; ++il) {
+        prefill::mmq::load(layers_[(size_t) il].gu_type, 2 * pack_.g.n_ff_exp);
+        prefill::mmq::load(layers_[(size_t) il].d_type, pack_.g.n_embd);
+    }
     const int n_sess = std::max(1, req.sessions);
     for (int s = 0; s < n_sess; ++s) {
         auto sess = std::make_unique<Qwen35MoeSession>(*this, s);

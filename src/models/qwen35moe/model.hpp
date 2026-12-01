@@ -21,7 +21,7 @@ class CpuEncoder;
 namespace basalt::models::qwen35moe {
 
 constexpr int64_t kDefaultContext = 8192;
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
 
 struct Q8Mat {
     const int8_t* codes = nullptr;        // wgemm::q8_planes int8 codes [rows][K]
