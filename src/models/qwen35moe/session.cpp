@@ -914,8 +914,9 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
         zha_committed_pos_ = pos0 + n_tok;
     }
 
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in decode"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in decode: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in decode: ") + cudaGetErrorString(ce)};
     }
     if (model_.experts()->failed(err)) return {model::Status::Error, err};
     return {};
@@ -985,8 +986,9 @@ model::Result Qwen35MoeSession::decode_window(const model::DecodeRequest& r) {
                         (size_t) g.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_);
     }
 
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in decode sampling"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in decode sampling: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in decode sampling: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
@@ -1020,11 +1022,12 @@ model::Result Qwen35MoeSession::forward_mtp_tokens(const int32_t* tokens_dev, co
 
     // Layer 40 attention uses a fixed VRAM-only sliding window [0, kMtpCap).
     const int64_t row_elems = (int64_t) g.n_kv * g.head_dim;
-    if (mtp_kv_lo_ < 0 || pos0 < mtp_kv_lo_) {
+    const bool mtp_i8 = (model_.kv_format() == KvFormat::Int8 || model_.kv_format() == KvFormat::K8V4);
+    if (mtp_kv_lo_ < 0 || pos0 < mtp_kv_lo_ || pos0 - mtp_kv_lo_ >= kMtpCap) {
         mtp_kv_lo_ = pos0;
     } else if (pos0 - mtp_kv_lo_ + n_tok > kMtpCap) {
         const int64_t drop = kMtpCap - kMtpKeep;
-        if (model_.kv_format() == KvFormat::Int8) {
+        if (mtp_i8) {
             const size_t c_keep = kernels::kv_code_bytes((size_t) kMtpKeep * row_elems, false);
             const size_t s_keep = kernels::kv_scale_bytes((size_t) kMtpKeep * row_elems, false);
             const size_t c_off = kernels::kv_code_bytes((size_t) drop * row_elems, false);
@@ -1045,7 +1048,7 @@ model::Result Qwen35MoeSession::forward_mtp_tokens(const int32_t* tokens_dev, co
 
     kernels::wgemm::norm_pack(x_, lw.attn_norm, g.eps, g.n_embd, n_tok, act_pack_, x_norm_, stream_);
     kernels::KvInt8 q8{};
-    if (model_.kv_format() == KvFormat::Int8) {
+    if (mtp_i8) {
         q8.k = mtp_k_i8_;
         q8.v = mtp_v_i8_;
         q8.ks = mtp_ks_i8_;
@@ -1170,8 +1173,9 @@ model::Result Qwen35MoeSession::decode_kept(ModelSession* const* sessions, const
             }
             s->zha_committed_pos_ = committed_end;
         }
-        if (cudaStreamSynchronize(s->stream_) != cudaSuccess) {
-            return {model::Status::Error, "qwen35moe: CUDA error in decode_kept"};
+        if (const cudaError_t ce = cudaStreamSynchronize(s->stream_); ce != cudaSuccess) {
+            basalt::log::error("basalt qwen35moe", "CUDA error in decode_kept: %s", cudaGetErrorString(ce));
+            return {model::Status::Error, std::string("qwen35moe: CUDA error in decode_kept: ") + cudaGetErrorString(ce)};
         }
     }
     return {};
@@ -1815,8 +1819,9 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
     }
     if (zha_active()) zha_committed_pos_ = pos0 + n_tok;
 
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        return {model::Status::Error, "qwen35moe: CUDA error in prefill"};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        basalt::log::error("basalt qwen35moe", "CUDA error in prefill: %s", cudaGetErrorString(ce));
+        return {model::Status::Error, std::string("qwen35moe: CUDA error in prefill: ") + cudaGetErrorString(ce)};
     }
     return {};
 }
