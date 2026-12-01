@@ -211,6 +211,49 @@ bool Qwen35MoeSession::init(std::string& err) {
                     return false;
                 }
             }
+            if (model_.zha_enabled()) {
+                const int n_trunk = model_.n_attn_layers();
+                zha_max_far_pages_ = (int) std::max<int64_t>(1, (kv_far_cells_ + kZhaPage - 1) / kZhaPage);
+                zha_layers_.resize((size_t) n_trunk);
+                const size_t sum_bytes = (size_t) g.n_kv * (size_t) zha_max_far_pages_ * kZhaHeadDim * sizeof(uint16_t);
+                const size_t pool_elems = (size_t) g.n_kv * (size_t) kZhaPoolPages * kZhaPage * kZhaHeadDim;
+                const size_t p_cbytes = kernels::kv_code_bytes(pool_elems, false);
+                const size_t p_sbytes = kernels::kv_scale_bytes(pool_elems, false);
+                for (int i = 0; i < n_trunk; ++i) {
+                    ZhaLayer& zl = zha_layers_[(size_t) i];
+                    zl.k_min = reinterpret_cast<uint16_t*>(dev_alloc(sum_bytes, err, "zha k_min"));
+                    zl.k_max = reinterpret_cast<uint16_t*>(dev_alloc(sum_bytes, err, "zha k_max"));
+                    zl.pool.k = reinterpret_cast<int8_t*>(dev_alloc(p_cbytes, err, "zha pool k"));
+                    zl.pool.v = reinterpret_cast<int8_t*>(dev_alloc(p_cbytes, err, "zha pool v"));
+                    zl.pool.ks = reinterpret_cast<uint16_t*>(dev_alloc(p_sbytes, err, "zha pool ks"));
+                    zl.pool.vs = reinterpret_cast<uint16_t*>(dev_alloc(p_sbytes, err, "zha pool vs"));
+                    zl.owner = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha owner"));
+                    zl.stamp = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha stamp"));
+                    zl.pmap = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * (size_t) zha_max_far_pages_ * sizeof(int32_t), err, "zha pmap"));
+                    zl.clock_dev = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * sizeof(int32_t), err, "zha clock"));
+                    zl.built_dev = reinterpret_cast<int32_t*>(dev_alloc(sizeof(int32_t), err, "zha built"));
+                    if (!zl.k_min || !zl.k_max || !zl.pool.k || !zl.pool.v || !zl.pool.ks || !zl.pool.vs ||
+                        !zl.owner || !zl.stamp || !zl.pmap || !zl.clock_dev || !zl.built_dev) {
+                        return false;
+                    }
+                    zha_cache_clear(zl, g.n_kv, zha_max_far_pages_, kZhaPoolPages, true, stream_);
+                }
+                zha_work_.scores = reinterpret_cast<float*>(dev_alloc((size_t) max_win_ * g.n_head * zha_max_far_pages_ * sizeof(float), err, "zha scores"));
+                zha_work_.sel_pages = reinterpret_cast<int32_t*>(dev_alloc((size_t) max_win_ * g.n_head * kZhaDefaultTopK * sizeof(int32_t), err, "zha sel_pages"));
+                zha_work_.sel_counts = reinterpret_cast<int32_t*>(dev_alloc((size_t) max_win_ * g.n_head * sizeof(int32_t), err, "zha sel_counts"));
+                zha_work_.unique_pages = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * zha_max_far_pages_ * sizeof(int32_t), err, "zha unique_pages"));
+                zha_work_.unique_count = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * sizeof(int32_t), err, "zha unique_count"));
+                zha_work_.miss_pages = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha miss_pages"));
+                zha_work_.miss_slots = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * kZhaPoolPages * sizeof(int32_t), err, "zha miss_slots"));
+                zha_work_.miss_count = reinterpret_cast<int32_t*>(dev_alloc((size_t) g.n_kv * sizeof(int32_t), err, "zha miss_count"));
+                zha_work_.page_seen = reinterpret_cast<uint32_t*>(dev_alloc((size_t) g.n_kv * zha_max_far_pages_ * sizeof(uint32_t), err, "zha page_seen"));
+                zha_work_.part = reinterpret_cast<float*>(dev_alloc((size_t) max_win_ * g.n_head * kZhaSplits * (kZhaHeadDim + 2) * sizeof(float), err, "zha part"));
+                if (!zha_work_.scores || !zha_work_.sel_pages || !zha_work_.sel_counts || !zha_work_.unique_pages ||
+                    !zha_work_.unique_count || !zha_work_.miss_pages || !zha_work_.miss_slots ||
+                    !zha_work_.miss_count || !zha_work_.page_seen || !zha_work_.part) {
+                    return false;
+                }
+            }
         }
     } else {
         el_k_.resize((size_t) n_kv_layers_);
@@ -423,6 +466,13 @@ void Qwen35MoeSession::reset_if_pos0(int64_t pos) {
         for (auto& a : el_vs_) if (a) a->trim(0);
         kv_backed_ = 0;
     }
+    if (zha_active()) {
+        const Geometry& g = model_.geo();
+        for (auto& zl : zha_layers_) {
+            zha_cache_clear(zl, g.n_kv, zha_max_far_pages_, kZhaPoolPages, true, stream_);
+        }
+        zha_committed_pos_ = 0;
+    }
 }
 
 bool Qwen35MoeSession::ensure_kv(int64_t cells, std::string& err) {
@@ -557,6 +607,13 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
 
     std::string err;
     if (!ensure_kv(pos0 + n_tok, err)) return {model::Status::Error, err};
+    if (zha_active() && pos0 < zha_committed_pos_) {
+        const int from_page = (int) (std::max<int64_t>(0, pos0 - kv_resident_) / kZhaPage);
+        for (auto& zl : zha_layers_) {
+            zha_invalidate_pages(zl, from_page, g.n_kv, zha_max_far_pages_, kZhaPoolPages, stream_);
+        }
+        zha_committed_pos_ = pos0;
+    }
     if (!model_.experts()->begin_window(stream_, err)) return {model::Status::Error, err};
     if (model_.tier()->route_lossy()) model_.tier()->publish_held(stream_);
 
@@ -571,7 +628,9 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
             break;
         }
     }
-    const uint32_t graph_key = (bucket_idx << 5) | ((uint32_t) n_tok << 1) | (save_commit ? 1u : 0u);
+    const bool use_zha = zha_active() && pos0 > kv_resident_ + kZhaPage;
+    const uint32_t graph_key =
+        (bucket_idx << 5) | ((uint32_t) n_tok << 1) | (save_commit ? 1u : 0u) | (use_zha ? (1u << 10) : 0u);
 
     auto launch_body = [&]() {
         kernels::iq_embed_rows(kTypeBf16, model_.embedding(), (size_t) g.n_embd * 2, tok_dev_, n_tok, g.n_embd, x_,
@@ -652,9 +711,29 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
                                          g.n_head, g.n_kv, q_rot_, const_cast<uint16_t*>(k_cache),
                                          const_cast<uint16_t*>(v_cache), 0, stream_, g.head_dim, true, 0,
                                          dec_cell0_dev_, q8, far_kv);
-                kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, 0, n_tok, gqa_scratch_,
-                                         max_cells_bucket, nullptr, stream_, dec_cell0_dev_, q8, q_full_,
-                                         reinterpret_cast<uint16_t*>(act_pack_), far_kv);
+                if (use_zha) {
+                    ZhaLayer& zl = zha_layers_[(size_t) a_idx];
+                    zha_score_minmax(q_rot_, zl.k_min, zl.k_max, n_tok, g.n_head, g.n_kv, zha_max_far_pages_, 0,
+                                     dec_cell0_dev_, kv_resident_, kZhaRecent, zl.built_dev, zha_work_.scores, stream_);
+                    zha_select_topk_per_head(zha_work_.scores, n_tok, g.n_head, g.n_kv, zha_max_far_pages_, 0,
+                                             dec_cell0_dev_, kv_resident_, kZhaRecent, zl.built_dev, kZhaDefaultTopK,
+                                             kZhaDefaultTopK, zha_work_.sel_pages, zha_work_.sel_counts,
+                                             zha_work_.page_seen, zha_work_.unique_pages, zha_work_.unique_count,
+                                             stream_);
+                    zha_cache_assign_lru(zha_work_.unique_pages, zha_work_.unique_count, g.n_kv, zha_max_far_pages_,
+                                         kZhaPoolPages, zl.owner, zl.stamp, zl.pmap, zl.clock_dev, zha_work_.miss_pages,
+                                         zha_work_.miss_slots, zha_work_.miss_count, stream_);
+                    zha_gather_i8(far_kv.q8, g.n_kv, kZhaPoolPages, zha_work_.miss_pages, zha_work_.miss_slots,
+                                  zha_work_.miss_count, zl.pool, stream_);
+                    gqa_decode_attn_sparse_i8(q_rot_, q8, far_kv.q8, zl, zha_work_, g.n_head, g.n_kv, 0, dec_cell0_dev_,
+                                              n_tok, kv_resident_, kZhaRecent, kZhaPoolPages, zha_max_far_pages_,
+                                              kZhaDefaultTopK, q_full_, reinterpret_cast<uint16_t*>(act_pack_), nullptr,
+                                              stream_);
+                } else {
+                    kernels::gqa_decode_attn(q_rot_, k_cache, v_cache, g.n_head, g.n_kv, 0, n_tok, gqa_scratch_,
+                                             max_cells_bucket, nullptr, stream_, dec_cell0_dev_, q8, q_full_,
+                                             reinterpret_cast<uint16_t*>(act_pack_), far_kv);
+                }
                 wgemm_q8(lw.o, act_pack_, n_tok, x_, g.n_embd, wgemm_ws_, stream_, kernels::wgemm::Epilogue::Add);
             }
 
@@ -728,6 +807,24 @@ model::Result Qwen35MoeSession::forward_decode_trunk(const int32_t* tokens_host,
     moe_lookups_ += (int64_t) g.n_layers * n_tok * g.n_used;
     model_.experts()->end_window(n_tok, stream_);
     model_.experts()->issue_copies();
+
+    if (!save_commit && zha_active()) {
+        const int64_t far_end = pos0 + n_tok - kv_resident_;
+        if (far_end >= kZhaPage) {
+            const int done_pages = (int) (far_end / kZhaPage);
+            for (int a = 0; a < model_.n_attn_layers(); ++a) {
+                ZhaLayer& zl = zha_layers_[(size_t) a];
+                if (done_pages > zl.built_host) {
+                    const kernels::KvFar fk = kv_far_layer(a);
+                    zha_build_minmax_i8(fk.q8, (int64_t) zl.built_host * kZhaPage, zl.built_host,
+                                        done_pages - zl.built_host, g.n_kv, zha_max_far_pages_, zl.k_min, zl.k_max,
+                                        zl.built_dev, stream_);
+                    zl.built_host = done_pages;
+                }
+            }
+        }
+        zha_committed_pos_ = pos0 + n_tok;
+    }
 
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         return {model::Status::Error, "qwen35moe: CUDA error in decode"};
@@ -939,6 +1036,24 @@ model::Result Qwen35MoeSession::decode_kept(ModelSession* const* sessions, const
                             (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s->stream_);
             s->h_last_valid_ = true;
             s->h_last_pos_ = s->last_win_pos0_ + k - 1;
+        }
+        if (s->zha_active()) {
+            const int64_t committed_end = s->last_win_pos0_ + k;
+            const int64_t far_end = committed_end - s->kv_resident_;
+            if (far_end >= kZhaPage) {
+                const int done_pages = (int) (far_end / kZhaPage);
+                for (int a = 0; a < model_.n_attn_layers(); ++a) {
+                    ZhaLayer& zl = s->zha_layers_[(size_t) a];
+                    if (done_pages > zl.built_host) {
+                        const kernels::KvFar fk = s->kv_far_layer(a);
+                        zha_build_minmax_i8(fk.q8, (int64_t) zl.built_host * kZhaPage, zl.built_host,
+                                            done_pages - zl.built_host, g.n_kv, s->zha_max_far_pages_, zl.k_min,
+                                            zl.k_max, zl.built_dev, s->stream_);
+                        zl.built_host = done_pages;
+                    }
+                }
+            }
+            s->zha_committed_pos_ = committed_end;
         }
         if (cudaStreamSynchronize(s->stream_) != cudaSuccess) {
             return {model::Status::Error, "qwen35moe: CUDA error in decode_kept"};
@@ -1315,6 +1430,19 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
                                      const_cast<uint16_t*>(v_cache), pos0, stream_, g.head_dim, true, 0, nullptr, q8,
                                      far_kv);
             const kernels::KvFar read_far = stage_kv_far(a_idx, pos0, n_tok);
+            if (zha_active()) {
+                const int64_t far_end = pos0 + n_tok - kv_resident_;
+                if (far_end >= kZhaPage) {
+                    const int done_pages = (int) (far_end / kZhaPage);
+                    ZhaLayer& zl = zha_layers_[(size_t) a_idx];
+                    if (done_pages > zl.built_host) {
+                        zha_build_minmax_i8(far_kv.q8, (int64_t) zl.built_host * kZhaPage, zl.built_host,
+                                            done_pages - zl.built_host, g.n_kv, zha_max_far_pages_, zl.k_min, zl.k_max,
+                                            zl.built_dev, stream_);
+                        zl.built_host = done_pages;
+                    }
+                }
+            }
             kernels::gqa_prompt_attn(pf_q_rot_, k_cache, v_cache, g.n_head, g.n_kv, pos0, n_tok, pf_attn_out_, stream_,
                                      q8, pf_gqa_split_, pf_gqa_split_floats_, read_far);
             if (kv_far_cells_ > 0) stage_kv_prefetch(a_idx + 1, pos0);
@@ -1523,6 +1651,7 @@ model::Result Qwen35MoeSession::forward_prefill_rows(const int32_t* tokens_host,
         h_last_valid_ = true;
         h_last_pos_ = pos0 + n_tok - 1;
     }
+    if (zha_active()) zha_committed_pos_ = pos0 + n_tok;
 
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         return {model::Status::Error, "qwen35moe: CUDA error in prefill"};
@@ -1850,6 +1979,20 @@ model::Result Qwen35MoeSession::restore_cells(const std::vector<core::Conversati
             h2d(k_fp16_[(size_t) i], nb, far_n > 0 ? k_far_fp16_h_[(size_t) i] : nullptr, fb, src.k);
             h2d(v_fp16_[(size_t) i], nb, far_n > 0 ? v_far_fp16_h_[(size_t) i] : nullptr, fb, src.v);
         }
+    }
+    if (zha_active()) {
+        const int done_pages = (int) (far_n / kZhaPage);
+        for (int i = 0; i < model_.n_attn_layers(); ++i) {
+            ZhaLayer& zl = zha_layers_[(size_t) i];
+            zha_cache_clear(zl, g.n_kv, zha_max_far_pages_, kZhaPoolPages, true, stream_);
+            if (done_pages > 0) {
+                const kernels::KvFar fk = kv_far_layer(i);
+                zha_build_minmax_i8(fk.q8, 0, 0, done_pages, g.n_kv, zha_max_far_pages_, zl.k_min, zl.k_max,
+                                    zl.built_dev, stream_);
+                zl.built_host = done_pages;
+            }
+        }
+        zha_committed_pos_ = positions;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         return {model::Status::Error, "qwen35moe: CUDA error in restore_cells"};

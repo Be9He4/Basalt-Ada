@@ -41,6 +41,7 @@ public:
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
+        else if (a == "--zha") o.zha = true;
         else if (a == "--resident-budget-gib") o.resident_budget = (uint64_t) (std::atof(args.next("--resident-budget-gib")) * (double) (1ull << 30));
         else return false;
         return true;
@@ -60,6 +61,17 @@ public:
         if (o.kv_resident < 0) {
             basalt::log::error("basalt qwen35moe", "--kv-resident %lld: must be >= 0", (long long) o.kv_resident);
             return 2;
+        }
+        if (o.zha) {
+            if (o.kv != "int8") {
+                basalt::log::error("basalt qwen35moe", "--zha requires --kv int8");
+                return 2;
+            }
+            if (o.kv_resident <= 0) {
+                basalt::log::error("basalt qwen35moe", "--zha requires --kv-resident > 0");
+                return 2;
+            }
+            basalt::log::warn("basalt qwen35moe", "--zha enables approximate top-K far-KV trunk decode");
         }
         if (o.spec_given && (o.spec < 0 || o.spec > Qwen35MoeSession::kMaxSpec)) {
             basalt::log::error("basalt qwen35moe", "--spec %d: 0 (off) to %d", o.spec, Qwen35MoeSession::kMaxSpec);

@@ -1,5 +1,6 @@
 // src/models/qwen35moe/model.cpp - Qwen3.6 / qwen35moe model planning, loading, ExpertTier, MTP, and Vision.
 #include "models/qwen35moe/model.hpp"
+#include "models/qwen35moe/zha.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -386,13 +387,17 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     // Reserve VRAM for KV cache (resident portion), GDN state, and decode scratch; prefill & vision borrow from ExpertTier
     const int n_sess = std::max(1, req.sessions);
     kv_resident_ = (req.kv_resident > 0) ? std::min<int64_t>(req.kv_resident, ctx_) : ctx_;
+    zha_ = req.zha && kv_ == KvFormat::Int8 && kv_resident_ < ctx_;
     const uint64_t kv_per_tok = kv_bytes_per_token(g, n_attn_, mtp_.present, kv_);
     const uint64_t kv_vram_bytes = (uint64_t) n_sess * (uint64_t) kv_resident_ * kv_per_tok;
     const uint64_t kv_far_host_bytes = (uint64_t) n_sess * (uint64_t) (ctx_ - kv_resident_) * kv_per_tok;
+    const int zha_max_win = (req.spec >= 2) ? std::min(req.spec + 1, 5) : 1;
+    const uint64_t zha_vram =
+        zha_ ? (uint64_t) n_sess * zha_vram_bytes(ctx_ - kv_resident_, n_attn_, g.n_head, g.n_kv, zha_max_win) : 0;
     const uint64_t gdn_bytes = (uint64_t) n_sess * (uint64_t) n_gdn_ *
                                ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state +
                                 (uint64_t) g.gdn_conv_channels() * 3ull) * sizeof(float);
-    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + 224ull * kMiB;
+    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + zha_vram + 224ull * kMiB;
 
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto& el : pack_.experts) {
@@ -406,10 +411,11 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     core::gpu_mem_info(&vram_free, &vram_total);
     if (kv_far_host_bytes > 0) {
         basalt::log::info("basalt qwen35moe",
-                          "VRAM plan: free=%.2f GiB, kv=%.2f GiB VRAM (%lld/%lld cells, %s) + %.2f GiB RAM, gdn=%.0f MiB",
+                          "VRAM plan: free=%.2f GiB, kv=%.2f GiB VRAM (%lld/%lld cells, %s) + %.2f GiB RAM, gdn=%.0f MiB%s",
                           (double) vram_free / (double) kGiB, (double) kv_vram_bytes / (double) kGiB,
                           (long long) kv_resident_, (long long) ctx_, kv_ == KvFormat::Int8 ? "int8" : "fp16",
-                          (double) kv_far_host_bytes / (double) kGiB, (double) gdn_bytes / (double) kMiB);
+                          (double) kv_far_host_bytes / (double) kGiB, (double) gdn_bytes / (double) kMiB,
+                          zha_ ? " (zha=on)" : "");
     } else {
         basalt::log::info("basalt qwen35moe",
                           "VRAM plan: free=%.2f GiB, kv=%.2f GiB (%s, ctx=%lld), gdn=%.0f MiB",

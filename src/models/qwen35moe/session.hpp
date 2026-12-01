@@ -9,6 +9,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/qwen35moe/model.hpp"
+#include "models/qwen35moe/zha.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,6 +106,13 @@ private:
     cudaStream_t kv_stage_stream_ = nullptr;
     cudaEvent_t kv_stage_free_ = nullptr, kv_stage_ready_ = nullptr;
     size_t kv_bytes_total_ = 0;
+
+    // ZHA sparse far-KV state (trunk GQA layers only)
+    std::vector<ZhaLayer> zha_layers_;
+    ZhaWork zha_work_{};
+    int zha_max_far_pages_ = 0;
+    int64_t zha_committed_pos_ = 0;
+    bool zha_active() const { return model_.zha_enabled() && !zha_layers_.empty(); }
 
     // GDN recurrent state & conv history (contiguous across n_gdn_ layers)
     float* gdn_state_ = nullptr;   // [n_gdn_][state_stride_]

@@ -93,6 +93,7 @@ public:
     KvFormat kv_format() const { return kv_; }
     int64_t kv_resident() const { return kv_resident_; }
     int64_t kv_far_cells() const { return ctx_ - kv_resident_; }
+    bool zha_enabled() const { return zha_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
 
@@ -137,6 +138,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int64_t kv_resident_ = kDefaultContext;
+    bool zha_ = false;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
