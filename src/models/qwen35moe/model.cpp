@@ -137,24 +137,34 @@ bool Qwen35MoeModel::vision_attach(int tokens, std::string& err) {
 
     const core::OnDevice dev_guard(device_);
     size_t free_b = 0, total_b = 0;
-    core::gpu_mem_info(&free_b, &total_b);
+    const bool have_mem = (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
     const uint64_t floor = tier_ ? tier_->free_floor() : 0;
-    const uint64_t want = (uint64_t) need + 64ull * kMiB;
-    if (tier_ && free_b < want + floor) {
+    const uint64_t keep_free = floor > 0 ? std::min<uint64_t>(floor, 256ull * kMiB) : 128ull * kMiB;
+    const uint64_t want = (uint64_t) need + keep_free;
+    if (tier_ && (!have_mem || free_b < want)) {
         tier_->settle();
-        const uint64_t deficit = (want + floor) - free_b;
         const int64_t before = tier_->slots();
         tier_->shrink();
         if (tier_->partial_lend()) {
             size_t free_after = 0, total_after = 0;
-            core::gpu_mem_info(&free_after, &total_after);
-            if (free_after < want + floor && !tier_->lend((want + floor) - free_after)) tier_->lend_all();
+            if (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess && free_after < want) {
+                if (!tier_->lend(want - free_after)) tier_->lend_all();
+            }
         }
-        (void) deficit;
         vision_lent_ = true;
         basalt::log::info("basalt qwen35moe",
                           "vision: borrowed VRAM from expert tier (%lld -> %lld slots, need %.0f MiB for %d image tokens)",
                           (long long) before, (long long) tier_->slots(), (double) need / (double) kMiB, tokens);
+    }
+
+    size_t free_post = 0, total_post = 0;
+    if (core::gpu_mem_info(&free_post, &total_post) == cudaSuccess && (uint64_t) free_post < want) {
+        vision_detach();
+        err = "qwen35moe: insufficient VRAM budget for image encoder (" +
+              std::to_string((unsigned long long) (need >> 20)) + " MiB needed + " +
+              std::to_string((unsigned long long) (keep_free >> 20)) + " MiB reserve, " +
+              std::to_string((unsigned long long) (free_post >> 20)) + " MiB free)";
+        return false;
     }
 
     if (cudaMalloc(&enc_arena_, need) != cudaSuccess) {
@@ -382,7 +392,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
     const uint64_t gdn_bytes = (uint64_t) n_sess * (uint64_t) n_gdn_ *
                                ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state +
                                 (uint64_t) g.gdn_conv_channels() * 3ull) * sizeof(float);
-    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + 96ull * kMiB;
+    const uint64_t decode_reserve = kv_vram_bytes + gdn_bytes + 224ull * kMiB;
 
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto& el : pack_.experts) {
@@ -450,8 +460,9 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
     core::ExpertTier::Reserve res;
+    const uint64_t vision_room = cuda_enc_ ? (uint64_t) cuda_enc_->arena_bytes(1600) + 128ull * kMiB : 0;
     res.copies = decode_reserve;
-    res.homes = decode_reserve + 640ull * kMiB;
+    res.homes = decode_reserve + std::max<uint64_t>(1024ull * kMiB, vision_room);
     res.beside_homes = decode_reserve;
     res.modules = 128ull * kMiB;
     if (!tier_->open(res, tier_rows_, reads, err)) return fail(err);

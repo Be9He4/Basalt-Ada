@@ -1195,7 +1195,7 @@ struct I8Plan {
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
 I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
-    constexpr int kMaxSplits = 8;
+    constexpr int kMaxSplits = kGqaPromptMaxSplits;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);

@@ -108,6 +108,7 @@ void gqa_prompt_plan_device(int device);
 /// values rounded by the int8 cache's rule.  A prompt chunk reads them through the int8 kernel.
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream);
 /// Scratch floats gqa_prompt_attn needs to split a T-row chunk's cells `splits` ways (an int8 cache).
+inline constexpr int kGqaPromptMaxSplits = 8;
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
 /// `split_scratch` (optional, `split_floats` floats): lets an int8-cache launch split its cells over more blocks.
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,

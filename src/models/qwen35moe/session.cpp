@@ -995,7 +995,7 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
         const size_t sort_scr = kernels::moe_sort_scratch((int) max_pairs, g.n_expert);
         const size_t gdn_w = kernels::gdn_work_bytes(len, g.gdn_v_heads);
         const size_t gqa_split_f = model_.kv_format() == KvFormat::Int8
-                                       ? kernels::gqa_prompt_split_floats(len, g.n_head, 16)
+                                       ? kernels::gqa_prompt_split_floats(len, g.n_head, kernels::kGqaPromptMaxSplits)
                                        : 0;
 
         const size_t est =
@@ -1006,28 +1006,38 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
             q8_act_bytes + xq_bytes + hq_bytes + sort_scr + gdn_w + gqa_split_f * sizeof(float) +
             stage_bytes + grp_gu_bytes + grp_d_bytes + grp_bounds_bytes + kv_far_stage_bytes;
 
-        if (model_.tier() && !pf_tier_lent_) {
-            size_t free_b = 0, total_b = 0;
-            core::gpu_mem_info(&free_b, &total_b);
-            const uint64_t floor = model_.tier()->free_floor();
-            const uint64_t want = (uint64_t) est + 64ull * (1ull << 20);
-            if (free_b < want + floor) {
-                model_.tier()->settle();
-                const int64_t before = model_.tier()->slots();
-                model_.tier()->shrink();
-                if (model_.tier()->partial_lend()) {
-                    size_t free_after = 0, total_after = 0;
-                    core::gpu_mem_info(&free_after, &total_after);
-                    if (free_after < want + floor && !model_.tier()->lend((want + floor) - free_after)) {
+        const uint64_t floor = model_.tier() ? model_.tier()->free_floor() : 0;
+        const uint64_t keep_free = floor > 0 ? std::min<uint64_t>(floor, 256ull << 20) : (128ull << 20);
+        const uint64_t want = (uint64_t) est + keep_free;
+        size_t free_b = 0, total_b = 0;
+        bool have_mem = (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+
+        if (model_.tier() && !pf_tier_lent_ && (!have_mem || (uint64_t) free_b < want)) {
+            model_.tier()->settle();
+            const int64_t before = model_.tier()->slots();
+            model_.tier()->shrink();
+            if (model_.tier()->partial_lend()) {
+                size_t free_after = 0, total_after = 0;
+                if (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess && (uint64_t) free_after < want) {
+                    if (!model_.tier()->lend(want - (uint64_t) free_after)) {
                         model_.tier()->lend_all();
                     }
                 }
-                pf_tier_lent_ = true;
-                basalt::log::info("basalt qwen35moe",
-                                  "prefill: borrowed VRAM from expert tier (%lld -> %lld slots, need %.0f MiB for chunk=%lld)",
-                                  (long long) before, (long long) model_.tier()->slots(),
-                                  (double) est / (double) (1ull << 20), (long long) len);
             }
+            pf_tier_lent_ = true;
+            basalt::log::info("basalt qwen35moe",
+                              "prefill: borrowed VRAM from expert tier (%lld -> %lld slots, need %.0f MiB for chunk=%lld)",
+                              (long long) before, (long long) model_.tier()->slots(),
+                              (double) est / (double) (1ull << 20), (long long) len);
+            have_mem = (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+        }
+
+        if (have_mem && (uint64_t) free_b < want) {
+            err = "qwen35moe: insufficient VRAM budget for prefill chunk=" + std::to_string(len) + " (" +
+                  std::to_string((unsigned long long) (est >> 20)) + " MiB needed + " +
+                  std::to_string((unsigned long long) (keep_free >> 20)) + " MiB reserve, " +
+                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB free)";
+            return false;
         }
 
         auto palloc = [&](size_t bytes, const char* tag) -> void* {
@@ -1119,7 +1129,10 @@ bool Qwen35MoeSession::ensure_prefill_ws(int64_t chunk_len, std::string& err) {
 
     int64_t try_len = chunk_len;
     while (!try_alloc_chunk(try_len)) {
-        if (try_len <= 256) return false;
+        if (try_len <= 256) {
+            end_prompt();
+            return false;
+        }
         try_len = std::max<int64_t>(256, try_len / 2);
     }
 

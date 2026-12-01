@@ -66,6 +66,10 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
+/// Available local VRAM headroom (DXGI LOCAL Budget - CurrentUsage) for the adapter matching `luid` and `node_mask`.
+/// False when unavailable (e.g. non-Windows or unknown LUID).
+bool gpu_local_free_budget(const char* luid, uint32_t node_mask, uint64_t& free_bytes);
+
 // Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
 // without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)

@@ -899,9 +899,8 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
-bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
-    limit = 0;
-    why.clear();
+template <typename Fn>
+static bool query_dxgi_memory(const char* luid, uint32_t node_mask, DXGI_MEMORY_SEGMENT_GROUP group, Fn&& on_node) {
     if (!luid || !node_mask) return false;
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**) &factory))) return false;
@@ -916,26 +915,8 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
             for (UINT node = 0; node < 32; ++node) {
                 if (!(node_mask & (uint32_t(1) << node))) continue;
                 DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) continue;
-                uint64_t budget = info.Budget;
-                if (shared_mapping) {
-                    // Multiple mapping consumers stay within the OS's reservable working-set allowance.
-                    const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
-                    budget = available + std::min<uint64_t>(info.CurrentReservation, budget - available);
-                }
-                const uint64_t reserve = pin_reserve(budget);
-                const uint64_t free = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
-                const uint64_t allowance = free > reserve ? free - reserve : 0;
-                if (!found || allowance < limit) {
-                    limit = allowance;
-                    char buf[224];
-                    constexpr double GiB = 1073741824.0;
-                    std::snprintf(buf, sizeof buf,
-                                  "DXGI non-local budget %.2f GiB, mapping allowance %.2f GiB, used %.2f GiB, reserve %.2f GiB",
-                                  (double) info.Budget / GiB, (double) budget / GiB,
-                                  (double) info.CurrentUsage / GiB, (double) reserve / GiB);
-                    why = buf;
-                }
+                if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, group, &info))) continue;
+                on_node(info);
                 found = true;
             }
             budget_adapter->Release();
@@ -943,6 +924,50 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
         adapter->Release();
     }
     factory->Release();
+    return found;
+}
+
+bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
+    limit = 0;
+    why.clear();
+    bool has_limit = false;
+    const bool found = query_dxgi_memory(
+        luid, node_mask, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, [&](const DXGI_QUERY_VIDEO_MEMORY_INFO& info) {
+            uint64_t budget = info.Budget;
+            if (shared_mapping) {
+                // Multiple mapping consumers stay within the OS's reservable working-set allowance.
+                const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
+                budget = available + std::min<uint64_t>(info.CurrentReservation, budget - available);
+            }
+            const uint64_t reserve = pin_reserve(budget);
+            const uint64_t free = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
+            const uint64_t allowance = free > reserve ? free - reserve : 0;
+            if (!has_limit || allowance < limit) {
+                limit = allowance;
+                has_limit = true;
+                char buf[224];
+                constexpr double GiB = 1073741824.0;
+                std::snprintf(buf, sizeof buf,
+                              "DXGI non-local budget %.2f GiB, mapping allowance %.2f GiB, used %.2f GiB, reserve %.2f GiB",
+                              (double) info.Budget / GiB, (double) budget / GiB,
+                              (double) info.CurrentUsage / GiB, (double) reserve / GiB);
+                why = buf;
+            }
+        });
+    return found;
+}
+
+bool gpu_local_free_budget(const char* luid, uint32_t node_mask, uint64_t& free_bytes) {
+    free_bytes = 0;
+    bool has_val = false;
+    const bool found = query_dxgi_memory(
+        luid, node_mask, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, [&](const DXGI_QUERY_VIDEO_MEMORY_INFO& info) {
+            const uint64_t free = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
+            if (!has_val || free < free_bytes) {
+                free_bytes = free;
+                has_val = true;
+            }
+        });
     return found;
 }
 
@@ -1108,6 +1133,7 @@ void free_region(void* p, uint64_t bytes) {
 }
 
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool gpu_local_free_budget(const char*, uint32_t, uint64_t&) { return false; }
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,
