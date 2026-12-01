@@ -946,7 +946,7 @@ model::Result Qwen35MoeSession::decode_window(const model::DecodeRequest& r) {
     // Sample row tokens / next_token / logits
     kernels::SamplerParams sp = r.sampling ? *r.sampling : kernels::SamplerParams{};
     if (!r.sampling || sp.temperature <= 0.0f) sp.greedy = true;
-    sp.logit_bias = logit_bias_;
+    sp.logit_bias = logit_bias_on_ ? logit_bias_dev_ : nullptr;
 
     const int32_t* hist_ptr = nullptr;
     int hist_len = 0;
@@ -963,6 +963,8 @@ model::Result Qwen35MoeSession::decode_window(const model::DecodeRequest& r) {
         hist_ptr = history_dev_;
         hist_len = r.history_len;
     }
+    last_sampling_ = sp;
+    last_history_len_ = hist_len;
 
     if (r.row_tokens) {
         kernels::sample_tokens(logits_, r.n_tokens, (int) g.n_vocab, hist_ptr, hist_len, sp, pick_dev_, stream_);
@@ -1947,8 +1949,26 @@ model::Result Qwen35MoeSession::prefill_embeddings(const float* rows, int n_rows
     return {};
 }
 
+bool Qwen35MoeSession::upload_logit_bias(float*& dst_dev, const float* host_bias, std::string& err) {
+    const core::OnDevice dev_guard(model_.device());
+    const size_t bytes = (size_t) model_.geo().n_vocab * sizeof(float);
+    if (!dst_dev) {
+        dst_dev = reinterpret_cast<float*>(dev_alloc(bytes, err, "logit_bias"));
+        if (!dst_dev) return false;
+    }
+    if (const cudaError_t ce = cudaMemcpyAsync(dst_dev, host_bias, bytes, cudaMemcpyHostToDevice, stream_);
+        ce != cudaSuccess) {
+        err = std::string("qwen35moe: logit_bias H2D failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 model::Result Qwen35MoeSession::set_logit_bias(const float* bias) {
-    logit_bias_ = bias;
+    logit_bias_on_ = (bias != nullptr);
+    if (!logit_bias_on_) return {};
+    std::string err;
+    if (!upload_logit_bias(logit_bias_dev_, bias, err)) return {model::Status::Error, err};
     return {};
 }
 
@@ -1958,10 +1978,18 @@ model::Result Qwen35MoeSession::resample_row(int row, const float* bias, int32_t
     }
     const core::OnDevice dev_guard(model_.device());
     const Geometry& g = model_.geo();
-    kernels::SamplerParams sp;
-    sp.greedy = true;
-    sp.logit_bias = bias;
-    kernels::sample_tokens(logits_ + (size_t) row * g.n_vocab, 1, (int) g.n_vocab, nullptr, 0, sp, pick_dev_, stream_);
+    if (bias) {
+        std::string err;
+        if (!upload_logit_bias(mask_bias_dev_, bias, err)) return {model::Status::Error, err};
+    }
+    kernels::SamplerParams sp = last_sampling_;
+    sp.logit_bias = bias ? mask_bias_dev_ : nullptr;
+    sp.counter += (uint64_t) row;
+    sp.n_drawn = 0;
+    const int32_t* hist_ptr =
+        (last_history_len_ > 0 && history_dev_) ? history_dev_ + (size_t) row * last_history_len_ : nullptr;
+    kernels::sample_tokens(logits_ + (size_t) row * g.n_vocab, 1, (int) g.n_vocab, hist_ptr, last_history_len_, sp,
+                           pick_dev_, stream_);
     cudaMemcpyAsync(&token, pick_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
         basalt::log::error("basalt qwen35moe", "CUDA error in resample_row: %s", cudaGetErrorString(ce));

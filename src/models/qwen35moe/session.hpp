@@ -5,6 +5,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -69,6 +70,7 @@ public:
 
 private:
     void* dev_alloc(size_t bytes, std::string& err, const char* tag);
+    bool upload_logit_bias(float*& dst_dev, const float* host_bias, std::string& err);
     void reset_if_pos0(int64_t pos);
     bool ensure_kv(int64_t cells, std::string& err);
     bool ensure_prefill_ws(int64_t chunk_len, std::string& err);
@@ -182,8 +184,12 @@ private:
     int32_t* moe_tok_ = nullptr;
 
     // Logits & sampler
-    float* logits_ = nullptr;       // [max_win_, n_vocab]
-    const float* logit_bias_ = nullptr;
+    float* logits_ = nullptr;         // [max_win_, n_vocab]
+    float* logit_bias_dev_ = nullptr; // [n_vocab] device buffer for set_logit_bias
+    float* mask_bias_dev_ = nullptr;  // [n_vocab] device buffer for resample_row
+    bool logit_bias_on_ = false;
+    kernels::SamplerParams last_sampling_{};
+    int last_history_len_ = 0;
     int32_t* pick_dev_ = nullptr;   // [max_win_]
     int32_t* history_dev_ = nullptr;
     int history_cap_ = 0;
