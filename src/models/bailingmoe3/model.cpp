@@ -1,6 +1,7 @@
 // src/models/bailingmoe3/model.cpp - bailingmoe3 (Ling-3.2-Air) model loading and ExpertTier setup.
 #include "models/bailingmoe3/model.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -351,18 +352,44 @@ model::Result BailingMoe3Model::encode_image(const uint8_t* data, size_t bytes, 
             vis_arena_bytes_ = 0;
         }
         core::ExpertTier* tier = shared_tier_.tier.get();
-        for (int step = 0; step < 3; ++step) {
-            if (cudaMalloc(&vis_arena_, need) == cudaSuccess) break;
-            (void) cudaGetLastError();
-            if (!tier || step == 2) return {model::Status::Error, "bailingmoe3 vision: out of VRAM"};
+        const uint64_t floor = tier ? tier->free_floor() : 0;
+        const uint64_t keep_free = floor > 0 ? std::min<uint64_t>(floor, 256ull << 20) : (128ull << 20);
+        const uint64_t want = (uint64_t) need + keep_free;
+        const uint64_t lend_req = (floor >= keep_free) ? (uint64_t) need : (want - floor);
+        size_t free_b = 0, total_b = 0;
+        const bool have_mem = (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+        if (tier && (!have_mem || (uint64_t) free_b < want)) {
             cudaStreamSynchronize(stream);
-            if (step == 0) {
-                tier->shrink();
-            } else {
-                if (!tier->partial_lend() || !tier->lend(need)) tier->lend_all();
+            tier->settle();
+            tier->shrink();
+            shrunk = true;
+            size_t free_after = 0, total_after = 0;
+            const bool have_after = (core::gpu_mem_info(&free_after, &total_after) == cudaSuccess);
+            if (!have_after || (uint64_t) free_after < want) {
+                if (!tier->partial_lend() || !tier->lend(lend_req)) {
+                    tier->lend_all();
+                } else {
+                    size_t free_chk = 0, total_chk = 0;
+                    if (core::gpu_mem_info(&free_chk, &total_chk) == cudaSuccess && (uint64_t) free_chk < want) {
+                        tier->lend_all();
+                    }
+                }
                 lent = true;
             }
-            shrunk = true;
+        }
+        if (cudaMalloc(&vis_arena_, need) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (tier && !lent) {
+                cudaStreamSynchronize(stream);
+                tier->settle();
+                if (!shrunk) { tier->shrink(); shrunk = true; }
+                tier->lend_all();
+                lent = true;
+            }
+            if (cudaMalloc(&vis_arena_, need) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return {model::Status::Error, "bailingmoe3 vision: out of VRAM"};
+            }
         }
         vis_arena_bytes_ = need;
         if (!vis_enc_.attach(vis_arena_, vis_arena_bytes_, max_tokens, err)) {

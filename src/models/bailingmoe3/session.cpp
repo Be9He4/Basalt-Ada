@@ -519,7 +519,7 @@ public:
     uint64_t growth_bytes() const { return growth_bytes_; }
 
     size_t running_bytes() const override {
-        size_t tot = 0;
+        size_t tot = sizeof(int64_t);
         for (int l = 0; l < g_.n_layers; ++l) {
             if (!g_.is_kda(l)) continue;
             const auto& s = kda_[(size_t) l];
@@ -535,7 +535,8 @@ public:
         }
         rs.stream = stream_;
         rs.regions.clear();
-        rs.head.clear();
+        rs.head.resize(sizeof(int64_t));
+        std::memcpy(rs.head.data(), &rope_delta_, sizeof(int64_t));
         for (int l = 0; l < g_.n_layers; ++l) {
             if (!g_.is_kda(l)) continue;
             const auto& s = kda_[(size_t) l];
@@ -547,7 +548,10 @@ public:
         return {};
     }
 
-    model::Result running_restored(int64_t, const uint8_t*) override { return {}; }
+    model::Result running_restored(int64_t, const uint8_t* head) override {
+        if (head) std::memcpy(&rope_delta_, head, sizeof(int64_t));
+        return {};
+    }
 
     model::Result set_logit_bias(const float* bias) override {
         bias_on_ = (bias != nullptr);
