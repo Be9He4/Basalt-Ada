@@ -13,7 +13,11 @@ class BailingMoe3DialectTest(unittest.TestCase):
         self.assertIn("<|role_end|>", d.stop_texts)
 
         p = d.parser(thinking=True, tools=[{"type": "function", "function": {"name": "calc"}}], stream_tools=True)
-        ev = p.feed("step 1</think>answer<tool_call>calc\n<arg_key>x</arg_key>\n<arg_value>42</arg_value>\n</tool_call>")
+        self.assertEqual(p.state, "reasoning")
+        ev = p.feed("step 1")
+        self.assertEqual(p.state, "reasoning")
+        ev += p.feed("</think>answer<tool_call>calc\n<arg_key>x</arg_key>\n<arg_value>42</arg_value>\n</tool_call>")
+        self.assertEqual(p.state, "content")
         ev += p.finish()
         kinds = [e.kind for e in ev]
         self.assertIn("reasoning", kinds)

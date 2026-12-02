@@ -76,6 +76,20 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
+def _has_periodic_loop(buf: list[int], limit: int, max_period: int = 32) -> bool:
+    """True when `buf` ends in a back-to-back repeated block of period 2..max_period spanning at least max(limit, 4*p) tokens."""
+    if limit <= 0:
+        return False
+    n = len(buf)
+    last = buf[-1] if n else None
+    for p in range(2, max_period + 1):
+        span = max(limit, 4 * p)
+        if n >= span and last == buf[n - 1 - p]:
+            if all(buf[n - 1 - i] == buf[n - 1 - p - i] for i in range(1, span - p)):
+                return True
+    return False
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -1636,6 +1650,8 @@ class Service:
                     closed_early = False                # the thinking was already closed once
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    think_ids: list[int] = []           # recent thinking token ids for periodic loop detection
+                    think_keep = max(self.thinking_loop_tokens, 128) + 64
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev
@@ -1723,8 +1739,13 @@ class Service:
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
+                                    think_ids.append(t)
+                                    if len(think_ids) > think_keep:
+                                        del think_ids[:len(think_ids) - think_keep]
                                 else:
                                     run_n = 0
+                                    if think_ids:
+                                        think_ids.clear()
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -1754,7 +1775,9 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
+                                if (self.thinking_loop_tokens
+                                        and (run_n >= self.thinking_loop_tokens
+                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens))
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     break

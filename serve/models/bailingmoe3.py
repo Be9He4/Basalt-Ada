@@ -25,7 +25,7 @@ class BailingMoe3Parser:
     """Incremental parser for BailingMoE3 `<think>...</think>` and `<tool_call>name\\n<arg_key>...</arg_key>\\n<arg_value>...</arg_value>\\n</tool_call>`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
-        self.state = "think" if thinking else "content"
+        self.state = "reasoning" if thinking else "content"
         self.tools = tools or []
         self.stream_tools = stream_tools
         self.buf = ""
@@ -46,7 +46,7 @@ class BailingMoe3Parser:
     def finish(self) -> list[Event]:
         out: list[Event] = []
         if self.buf:
-            if self.state == "think":
+            if self.state == "reasoning":
                 out.append(Event("reasoning", self.buf))
             elif self.state == "content":
                 out.append(Event("content", self.buf))
@@ -60,7 +60,7 @@ class BailingMoe3Parser:
         return out
 
     def _step(self, out: list[Event]) -> bool:
-        if self.state == "think":
+        if self.state == "reasoning":
             end = self.buf.find(THINK_END)
             if end >= 0:
                 if end > 0:
