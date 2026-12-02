@@ -612,8 +612,22 @@ int main() {
         const int64_t refill = total_tokens - 1280;
         zha_mla_refill_ring_f32(d_leaves, d_ring, refill, 1280, zring, nullptr);
 
+        float* d_rowmax = nullptr;
+        float* d_pk = nullptr;
+        cudaMalloc(&d_rowmax, (size_t) 32 * n_heads * sizeof(float));
+        cudaMalloc(&d_pk, (size_t) max_chunks * sizeof(float));
+
         ZhaMlaCache cache{d_pool, P, d_owner, d_stamp, d_pmap, d_aux, 0};
-        ZhaMlaWork wk{d_score, d_rstar, d_sel, d_sel_list, d_sel_slot, d_sel_count, d_zha_sc};
+        ZhaMlaWork wk{};
+        wk.score = d_score;
+        wk.rstar = d_rstar;
+        wk.row_max = d_rowmax;
+        wk.pk = d_pk;
+        wk.sel = d_sel;
+        wk.sel_list = d_sel_list;
+        wk.sel_slot = d_sel_slot;
+        wk.sel_count = d_sel_count;
+        wk.split_scratch = d_zha_sc;
 
         for (int rows : {1, 4, 32}) {
             const int pos0 = total_tokens - rows;
@@ -675,6 +689,8 @@ int main() {
             cudaFree(d_q); cudaFree(d_o_ref); cudaFree(d_o_zha);
         }
 
+        cudaFree(d_rowmax);
+        cudaFree(d_pk);
         cudaFree(d_kv); cudaFreeHost(d_leaves); cudaFree(d_ring); cudaFree(d_sum); cudaFree(d_bhat); cudaFree(d_refs);
         cudaFree(d_pool); cudaFree(d_owner); cudaFree(d_stamp); cudaFree(d_pmap); cudaFree(d_aux);
         cudaFree(d_score); cudaFree(d_rstar); cudaFree(d_sel); cudaFree(d_sel_list); cudaFree(d_sel_slot);

@@ -35,7 +35,7 @@ namespace {
 
 constexpr int kMaxDecodeWindow = 8;
 constexpr int kAttRows = 128;
-constexpr int kPrefillChunk = 1024;
+constexpr int kPrefillChunk = 4096;
 constexpr size_t kCublasWorkspace = 4ull << 20;
 
 bool ck(cudaError_t e, const char* what, std::string& err) {
@@ -173,14 +173,15 @@ struct ActBufs {
 
         const size_t x_sz = (size_t) chunk_rows * (size_t) H;
         const size_t di_sz = (size_t) att_rows * (size_t) DI;
-        const size_t ff_sz = std::max((size_t) att_rows * (size_t) FF_MAX,
-                                      (size_t) chunk_rows * (size_t) g.n_ff_shexp);
-        const size_t max_x16 = std::max(
+        const size_t ff_sz = (size_t) att_rows * (size_t) FF_MAX;
+        const size_t max_x16 = std::max({
             (size_t) att_rows * max_in,
-            (size_t) NH * (size_t) att_rows * (size_t) std::max(g.qk_nope_dim, g.kv_lora_rank));
+            (size_t) chunk_rows * (size_t) H,
+            (size_t) NH * (size_t) att_rows * (size_t) std::max(g.qk_nope_dim, g.kv_lora_rank)});
 
         uint64_t b = 0;
-        b += 4ull * x_sz * sizeof(float);
+        b += 3ull * x_sz * sizeof(float);
+        b += (size_t) att_rows * (size_t) H * sizeof(float);
         b += 9ull * di_sz * sizeof(float);
         b += 2ull * (size_t) att_rows * (size_t) NH * sizeof(float);
         b += (size_t) att_rows * (size_t) NH * (size_t) QK_HEAD * sizeof(float);
@@ -201,7 +202,8 @@ struct ActBufs {
             const int max_dense_rows = std::max(chunk_rows, att_rows);
             b += basalt::prefill::mmq::q8_bytes(max_head_rows, g.kv_lora_rank);
             b += (size_t) max_head_rows * sizeof(int32_t) + (size_t) (NH + 1) * sizeof(int32_t);
-            b += basalt::prefill::mmq::q8_bytes(max_dense_rows, (int64_t) max_in);
+            b += std::max(basalt::prefill::mmq::q8_bytes(att_rows, (int64_t) max_in),
+                          basalt::prefill::mmq::q8_bytes(chunk_rows, (int64_t) H));
             b += (size_t) max_dense_rows * sizeof(int32_t) + 2ull * sizeof(int32_t);
         }
         return b;
@@ -219,15 +221,15 @@ struct ActBufs {
 
         const size_t x_sz = (size_t) chunk_rows * (size_t) H;
         const size_t di_sz = (size_t) att_rows * (size_t) DI;
-        const size_t ff_sz = std::max((size_t) att_rows * (size_t) FF_MAX,
-                                      (size_t) chunk_rows * (size_t) geo.n_ff_shexp);
-        const size_t max_x16 = std::max(
+        const size_t ff_sz = (size_t) att_rows * (size_t) FF_MAX;
+        const size_t max_x16 = std::max({
             (size_t) att_rows * max_in,
-            (size_t) NH * (size_t) att_rows * (size_t) std::max(geo.qk_nope_dim, geo.kv_lora_rank));
+            (size_t) chunk_rows * (size_t) H,
+            (size_t) NH * (size_t) att_rows * (size_t) std::max(geo.qk_nope_dim, geo.kv_lora_rank)});
 
         if (!dalloc(x, x_sz, "act x", err) ||
             !dalloc(norm, x_sz, "act norm", err) ||
-            !dalloc(res, x_sz, "act res", err) ||
+            !dalloc(res, (size_t) att_rows * (size_t) H, "act res", err) ||
             !dalloc(shared, x_sz, "act shared", err) ||
             !dalloc(q, di_sz, "act q", err) ||
             !dalloc(k, di_sz, "act k", err) ||
@@ -266,7 +268,10 @@ struct ActBufs {
             if (!ck(cudaMalloc(&mmq_xq, mmq::q8_bytes(max_head_rows, geo.kv_lora_rank)), "act mmq_xq", err) ||
                 !dalloc(heads_ids, max_head_rows, "act heads_ids", err) ||
                 !dalloc(heads_bounds, NH + 1, "act heads_bounds", err) ||
-                !ck(cudaMalloc(&mmq_dense_xq, mmq::q8_bytes(max_dense_rows, (int64_t) max_in)), "act mmq_dense_xq", err) ||
+                !ck(cudaMalloc(&mmq_dense_xq,
+                               std::max(mmq::q8_bytes(att_rows, (int64_t) max_in),
+                                        mmq::q8_bytes(chunk_rows, (int64_t) H))),
+                    "act mmq_dense_xq", err) ||
                 !dalloc(mmq_dense_ids, max_dense_rows, "act mmq_dense_ids", err) ||
                 !dalloc(mmq_dense_bounds, 2, "act mmq_dense_bounds", err)) {
                 release();
@@ -1459,7 +1464,7 @@ private:
                 const int aw = std::min(kAttRows, rows - a0);
                 float* x_sub = d_x_ + (size_t) a0 * H;
                 float* norm_sub = d_norm_ + (size_t) a0 * H;
-                float* res_sub = d_res_ + (size_t) a0 * H;
+                float* res_sub = d_res_;
 
                 rms_norm_f32(x_sub, (const float*) attn_norm->ptr, norm_sub, aw, H, g_.rms_eps, stream_);
                 mmq_xq_ptr_ = nullptr;
@@ -1612,7 +1617,7 @@ private:
                     const int fw = std::min(kAttRows, rows - f0);
                     float* x_sub = d_x_ + (size_t) f0 * H;
                     float* norm_sub = d_norm_ + (size_t) f0 * H;
-                    float* res_sub = d_res_ + (size_t) f0 * H;
+                    float* res_sub = d_res_;
 
                     rms_norm_f32(x_sub, (const float*) ffn_norm->ptr, norm_sub, fw, H, g_.rms_eps, stream_);
                     mmq_xq_ptr_ = nullptr;
@@ -1682,14 +1687,23 @@ private:
                                      tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_);
         }
 
-        // Shared expert
+        // Shared expert (tiled in <= kAttRows to bound scratch VRAM)
         const float sh_clamp = (l < (int) g_.swiglu_clamp_shexp.size()) ? g_.swiglu_clamp_shexp[(size_t) l] : 0.0f;
-        if (!linear_mm_q8(m_.tensor(l, "ffn_gate_shexp.weight"), d_norm_, d_ff_gate_, rows, H, g_.n_ff_shexp, err) ||
-            !linear_mm_q8(m_.tensor(l, "ffn_up_shexp.weight"), d_norm_, d_ff_up_, rows, H, g_.n_ff_shexp, err))
-            return false;
-        swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, rows, g_.n_ff_shexp, sh_clamp, stream_);
-        if (!linear_mm(m_.tensor(l, "ffn_down_shexp.weight"), d_ff_act_, d_shared_, rows, g_.n_ff_shexp, H, err))
-            return false;
+        const DevTensor* w_sh_gate = m_.tensor(l, "ffn_gate_shexp.weight");
+        const DevTensor* w_sh_up = m_.tensor(l, "ffn_up_shexp.weight");
+        const DevTensor* w_sh_down = m_.tensor(l, "ffn_down_shexp.weight");
+        for (int s0 = 0; s0 < rows; s0 += kAttRows) {
+            const int sw = std::min(kAttRows, rows - s0);
+            const float* norm_sub = d_norm_ + (size_t) s0 * H;
+            float* sh_sub = d_shared_ + (size_t) s0 * H;
+            if (rows > kMaxDecodeWindow) mmq_xq_ptr_ = nullptr;
+            if (!linear_mm_q8(w_sh_gate, norm_sub, d_ff_gate_, sw, H, g_.n_ff_shexp, err) ||
+                !linear_mm_q8(w_sh_up, norm_sub, d_ff_up_, sw, H, g_.n_ff_shexp, err))
+                return false;
+            swiglu_clamped_f32(d_ff_gate_, d_ff_up_, d_ff_act_, sw, g_.n_ff_shexp, sh_clamp, stream_);
+            if (!linear_mm(w_sh_down, d_ff_act_, sh_sub, sw, g_.n_ff_shexp, H, err))
+                return false;
+        }
 
         if (rows > kMaxDecodeWindow && prefill_moe_.can_run(l)) {
             return prefill_moe_.run(l, rows, d_norm_, d_ids_, d_weights_, d_shared_, d_x_, stream_, mmq_ctx_, err);

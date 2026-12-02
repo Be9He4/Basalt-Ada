@@ -37,6 +37,8 @@ struct ZhaMlaCache {
 struct ZhaMlaWork {
     float* score = nullptr;    // [sub_rows * n_heads * max_chunks]
     uint8_t* rstar = nullptr;  // [sub_rows * n_heads * max_chunks]
+    float* row_max = nullptr;  // [sub_rows * n_heads] (prompt 2-stage select)
+    float* pk = nullptr;       // [max_chunks] (prompt 2-stage select)
     uint8_t* sel = nullptr;    // [max_chunks]
     int* sel_list = nullptr;   // [max_chunks]
     int* sel_slot = nullptr;   // [max_chunks]

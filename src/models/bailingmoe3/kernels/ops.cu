@@ -294,6 +294,34 @@ void moe_combine_mapped_f32(const float* pair_rows, const int32_t* pair_map, con
     check("moe_combine_mapped_f32");
 }
 
+__global__ void __launch_bounds__(256)
+moe_scatter_add_kernel(const float* __restrict__ plan_out, const int32_t* __restrict__ plan_pairs,
+                       const float* __restrict__ weights, float* __restrict__ dst, int n_rows, int top_k,
+                       int n_embd) {
+    const int64_t total = (int64_t) n_rows * n_embd;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t) gridDim.x * blockDim.x) {
+        const int i = (int) (idx / n_embd);
+        const int c = (int) (idx % n_embd);
+        const int32_t p = plan_pairs[i];
+        const float w = weights[p];
+        if (w != 0.0f) {
+            const int tok = p / top_k;
+            atomicAdd(&dst[(size_t) tok * n_embd + c], plan_out[idx] * w);
+        }
+    }
+}
+
+void moe_scatter_add_f32(const float* plan_out, const int32_t* plan_pairs, const float* weights, float* dst,
+                         int n_rows, int top_k, int n_embd, void* stream) {
+    const int64_t n = (int64_t) n_rows * n_embd;
+    if (n <= 0) return;
+    const int blocks = (int) std::min<int64_t>(4096, (n + 255) / 256);
+    moe_scatter_add_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(plan_out, plan_pairs, weights, dst, n_rows, top_k,
+                                                                    n_embd);
+    check("moe_scatter_add_f32");
+}
+
 void f32_to_f16(const float* src, void* dst, int64_t count, void* stream) {
     if (count <= 0) return;
     const int blocks = (int) std::min<int64_t>(4096, (count + 255) / 256);

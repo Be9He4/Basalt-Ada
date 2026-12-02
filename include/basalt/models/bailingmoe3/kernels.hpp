@@ -29,6 +29,9 @@ void moe_combine_f32(const float* routed_rows, const float* weights, const float
 void moe_combine_mapped_f32(const float* pair_rows, const int32_t* pair_map, const float* weights, const float* shared,
                             const float* residual, float* out, int rows, int top_k, int n_embd, void* stream);
 
+void moe_scatter_add_f32(const float* plan_out, const int32_t* plan_pairs, const float* weights, float* dst,
+                         int n_rows, int top_k, int n_embd, void* stream);
+
 // ---- KDA (Kimi Delta Attention) ----------------------------------------------------------------------------------------
 
 void kda_conv1d_silu_w_f32(float* conv_hist, const float* x, const float* w, float* y, int rows, int d_inner, int k_conv,

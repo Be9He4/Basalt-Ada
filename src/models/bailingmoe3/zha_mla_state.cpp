@@ -181,10 +181,14 @@ bool ZhaMlaSession::init(const ZhaMlaConfig& cfg, const Geometry& g, int64_t max
         const size_t hs = (size_t) kZhaMlaSubRows * (size_t) g.n_heads * (size_t) max_chunks_;
         const size_t sz_score = hs * sizeof(float);
         const size_t sz_rstar = hs;
+        const size_t sz_rowmax = (size_t) kZhaMlaSubRows * (size_t) g.n_heads * sizeof(float);
+        const size_t sz_pk = (size_t) max_chunks_ * sizeof(float);
         auto align256 = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
         const size_t o_score = 0;
         const size_t o_rstar = align256(sz_score);
-        const size_t off = o_rstar + align256(sz_rstar);
+        const size_t o_rowmax = o_rstar + align256(sz_rstar);
+        const size_t o_pk = o_rowmax + align256(sz_rowmax);
+        const size_t off = o_pk + align256(sz_pk);
 
         const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
         if (gran > 0) {
@@ -196,12 +200,16 @@ bool ZhaMlaSession::init(const ZhaMlaConfig& cfg, const Geometry& g, int64_t max
                 wk_vmm_mapped_ = false;
                 wk_prompt_.score = reinterpret_cast<float*>(va + o_score);
                 wk_prompt_.rstar = reinterpret_cast<uint8_t*>(va + o_rstar);
+                wk_prompt_.row_max = reinterpret_cast<float*>(va + o_rowmax);
+                wk_prompt_.pk = reinterpret_cast<float*>(va + o_pk);
             }
         }
         if (!wk_vmm_va_) {
             wk_prompt_.score = static_cast<float*>(dev_alloc(sz_score, err));
             wk_prompt_.rstar = static_cast<uint8_t*>(dev_alloc(sz_rstar, err));
-            if (!wk_prompt_.score || !wk_prompt_.rstar) return false;
+            wk_prompt_.row_max = static_cast<float*>(dev_alloc(sz_rowmax, err));
+            wk_prompt_.pk = static_cast<float*>(dev_alloc(sz_pk, err));
+            if (!wk_prompt_.score || !wk_prompt_.rstar || !wk_prompt_.row_max || !wk_prompt_.pk) return false;
         }
         wk_prompt_.sel = static_cast<uint8_t*>(dev_alloc((size_t) max_chunks_, err));
         wk_prompt_.sel_list = static_cast<int*>(dev_alloc((size_t) max_chunks_ * sizeof(int), err));

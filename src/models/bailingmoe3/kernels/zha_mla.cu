@@ -239,16 +239,18 @@ zha_mla_build_kernel(const float* __restrict__ refs, const uint8_t* __restrict__
 
 // ---- 3. Summary Scoring + Pooled Histogram Selection + Clock-Cache Pool ------------------------------------------------
 
+constexpr int kScoreTile = 8;
+
 __global__ void __launch_bounds__(256)
 zha_mla_score_kernel(const float* __restrict__ q_full, const uint8_t* __restrict__ sum_kv,
                      const float* __restrict__ bhat, int nf, int R, int n_heads, int max_chunks, float scale,
                      float* __restrict__ score, uint8_t* __restrict__ rstar) {
-    const int c = 1 + (int) blockIdx.x;
+    const int c0 = 1 + (int) blockIdx.x * kScoreTile;
     const int t = (int) blockIdx.y;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nw = blockDim.x >> 5;
-    if (c > nf) return;
+    if (c0 > nf) return;
 
     for (int h = warp; h < n_heads; h += nw) {
         const float* qh = q_full + ((size_t) t * n_heads + h) * kZhaMlaDim;
@@ -258,52 +260,41 @@ zha_mla_score_kernel(const float* __restrict__ q_full, const uint8_t* __restrict
 #pragma unroll
         for (int p = 0; p < 2; ++p) q_p[p] = qh[kZhaMlaLatent + p * 32 + lane];
 
-        float best_s = -INFINITY;
-        int best_r = 0;
-        for (int r = 0; r < R; ++r) {
-            const auto* sr = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r) * kZhaMlaDim);
-            float dot = 0.0f;
+        for (int dc = 0; dc < kScoreTile; ++dc) {
+            const int c = c0 + dc;
+            if (c > nf) break;
+            float best_s = -INFINITY;
+            int best_r = 0;
+            for (int r = 0; r < R; ++r) {
+                const auto* sr = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r) * kZhaMlaDim);
+                float dot = 0.0f;
 #pragma unroll
-            for (int g = 0; g < 16; ++g) dot += q_c[g] * fp8_to_f32(sr[g * 32 + lane]);
+                for (int g = 0; g < 16; ++g) dot += q_c[g] * fp8_to_f32(sr[g * 32 + lane]);
 #pragma unroll
-            for (int p = 0; p < 2; ++p) dot += q_p[p] * fp8_to_f32(sr[kZhaMlaLatent + p * 32 + lane]);
-            const float s = warp_sum(dot) * scale + bhat[(size_t) c * R + r];
-            if (s > best_s) {
-                best_s = s;
-                best_r = r;
+                for (int p = 0; p < 2; ++p) dot += q_p[p] * fp8_to_f32(sr[kZhaMlaLatent + p * 32 + lane]);
+                const float s = warp_sum(dot) * scale + bhat[(size_t) c * R + r];
+                if (s > best_s) {
+                    best_s = s;
+                    best_r = r;
+                }
             }
-        }
-        if (lane == 0) {
-            const size_t idx = ((size_t) t * n_heads + h) * max_chunks + c;
-            score[idx] = best_s;
-            rstar[idx] = (uint8_t) best_r;
+            if (lane == 0) {
+                const size_t idx = ((size_t) t * n_heads + h) * max_chunks + c;
+                score[idx] = best_s;
+                rstar[idx] = (uint8_t) best_r;
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(1024)
-zha_mla_select_kernel(const float* __restrict__ score, int rows, int n_heads, int max_chunks, int nf,
-                      float budget, int min_chunks, int max_sel, int pool_p,
-                      const int* __restrict__ pmap, float stick,
-                      uint8_t* __restrict__ sel, int* __restrict__ sel_list, int* __restrict__ sel_count) {
-    extern __shared__ float pk[];
+__device__ __forceinline__ void
+select_from_pk_body(float* __restrict__ pk, int max_chunks, int nf, float budget, int min_chunks, int max_sel,
+                    int pool_p, const int* __restrict__ pmap, float stick,
+                    uint8_t* __restrict__ sel, int* __restrict__ sel_list, int* __restrict__ sel_count) {
     __shared__ float red[32];
     __shared__ int hist[1024], sums[32];
     __shared__ int found, above_s;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nt = blockDim.x;
-    const int nh = rows * n_heads;
-
-    for (int i = tid; i < nf; i += nt) pk[i] = -INFINITY;
-    __syncthreads();
-
-    for (int q = 0; q < nh; ++q) {
-        const float* sq = score + (size_t) q * max_chunks;
-        float m = -INFINITY;
-        for (int i = tid; i < nf; i += nt) m = fmaxf(m, sq[1 + i]);
-        const float top = block_max(m, red);
-        for (int i = tid; i < nf; i += nt) pk[i] = fmaxf(pk[i], sq[1 + i] - top);
-        __syncthreads();
-    }
 
     float mn = INFINITY, mx = -INFINITY;
     for (int i = tid; i < nf; i += nt) {
@@ -381,6 +372,67 @@ zha_mla_select_kernel(const float* __restrict__ score, int rows, int n_heads, in
     }
     __syncthreads();
     for (int c = nf + 1 + tid; c < max_chunks; c += nt) sel[c] = 0;
+}
+
+__global__ void __launch_bounds__(1024)
+zha_mla_select_kernel(const float* __restrict__ score, int rows, int n_heads, int max_chunks, int nf,
+                      float budget, int min_chunks, int max_sel, int pool_p,
+                      const int* __restrict__ pmap, float stick,
+                      uint8_t* __restrict__ sel, int* __restrict__ sel_list, int* __restrict__ sel_count) {
+    extern __shared__ float pk[];
+    __shared__ float red[32];
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const int nh = rows * n_heads;
+
+    for (int i = tid; i < nf; i += nt) pk[i] = -INFINITY;
+    __syncthreads();
+
+    for (int q = 0; q < nh; ++q) {
+        const float* sq = score + (size_t) q * max_chunks;
+        float m = -INFINITY;
+        for (int i = tid; i < nf; i += nt) m = fmaxf(m, sq[1 + i]);
+        const float top = block_max(m, red);
+        for (int i = tid; i < nf; i += nt) pk[i] = fmaxf(pk[i], sq[1 + i] - top);
+        __syncthreads();
+    }
+
+    select_from_pk_body(pk, max_chunks, nf, budget, min_chunks, max_sel, pool_p, pmap, stick, sel, sel_list, sel_count);
+}
+
+__global__ void __launch_bounds__(256)
+zha_mla_rowmax_kernel(const float* __restrict__ score, int max_chunks, int nf, float* __restrict__ row_max) {
+    __shared__ float red[32];
+    const int q = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float* sq = score + (size_t) q * max_chunks;
+    float m = -INFINITY;
+    for (int i = tid; i < nf; i += 256) m = fmaxf(m, sq[1 + i]);
+    const float top = block_max(m, red);
+    if (tid == 0) row_max[q] = top;
+}
+
+__global__ void __launch_bounds__(256)
+zha_mla_peak_reduce_kernel(const float* __restrict__ score, const float* __restrict__ row_max, int nh, int max_chunks,
+                           float* __restrict__ pk_out) {
+    __shared__ float red[32];
+    const int c = 1 + (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float mx = -INFINITY;
+    for (int q = tid; q < nh; q += 256) mx = fmaxf(mx, score[(size_t) q * max_chunks + c] - row_max[q]);
+    const float top = block_max(mx, red);
+    if (tid == 0) pk_out[c - 1] = top;
+}
+
+__global__ void __launch_bounds__(1024)
+zha_mla_select_from_pk_kernel(const float* __restrict__ pk_in, int max_chunks, int nf,
+                              float budget, int min_chunks, int max_sel, int pool_p,
+                              const int* __restrict__ pmap, float stick,
+                              uint8_t* __restrict__ sel, int* __restrict__ sel_list, int* __restrict__ sel_count) {
+    extern __shared__ float pk[];
+    const int tid = threadIdx.x, nt = blockDim.x;
+    for (int i = tid; i < nf; i += nt) pk[i] = pk_in[i];
+    __syncthreads();
+    select_from_pk_body(pk, max_chunks, nf, budget, min_chunks, max_sel, pool_p, pmap, stick, sel, sel_list, sel_count);
 }
 
 __global__ void __launch_bounds__(256)
@@ -880,29 +932,54 @@ zha_mla_attend_prefill_kernel(const float* __restrict__ q_full,
             const size_t sidx0 = ((size_t) t * n_heads + h0 + row) * max_chunks + c;
             const size_t sidx1 = ((size_t) t * n_heads + h0 + row + 8) * max_chunks + c;
             const float sc0 = score[sidx0], sc1 = score[sidx1];
-            const int r0 = rstar[sidx0], r1 = rstar[sidx1];
+            const bool do0 = (sc0 > m_row0 - 18.0f);
+            const bool do1 = (sc1 > m_row1 - 18.0f);
+            if (!do0 && !do1) continue;
 
-            const float nm0 = fmaxf(m_row0, sc0);
-            const float a0 = (m_row0 <= -1e29f) ? 0.0f : expf(m_row0 - nm0);
-            const float e0 = expf(sc0 - nm0);
-            m_row0 = nm0;
-            l_row0 = l_row0 * a0 + e0;
-
-            const float nm1 = fmaxf(m_row1, sc1);
-            const float a1 = (m_row1 <= -1e29f) ? 0.0f : expf(m_row1 - nm1);
-            const float e1 = expf(sc1 - nm1);
-            m_row1 = nm1;
-            l_row1 = l_row1 * a1 + e1;
-
-            const auto* sv0 = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r0) * kZhaMlaDim);
-            const auto* sv1 = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r1) * kZhaMlaDim);
+            float e0 = 0.0f, e1 = 0.0f;
+            const __nv_fp8_storage_t* sv0 = nullptr;
+            const __nv_fp8_storage_t* sv1 = nullptr;
+            if (do0) {
+                if (sc0 > m_row0) {
+                    const float a0 = (m_row0 <= -1e29f) ? 0.0f : expf(m_row0 - sc0);
+                    m_row0 = sc0;
+                    l_row0 = l_row0 * a0 + 1.0f;
+                    e0 = 1.0f;
+#pragma unroll
+                    for (int j = 0; j < 8 * G; ++j) { acc[j][0] *= a0; acc[j][1] *= a0; }
+                } else {
+                    e0 = expf(sc0 - m_row0);
+                    l_row0 += e0;
+                }
+                const int r0 = rstar[sidx0];
+                sv0 = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r0) * kZhaMlaDim);
+            }
+            if (do1) {
+                if (sc1 > m_row1) {
+                    const float a1 = (m_row1 <= -1e29f) ? 0.0f : expf(m_row1 - sc1);
+                    m_row1 = sc1;
+                    l_row1 = l_row1 * a1 + 1.0f;
+                    e1 = 1.0f;
+#pragma unroll
+                    for (int j = 0; j < 8 * G; ++j) { acc[j][2] *= a1; acc[j][3] *= a1; }
+                } else {
+                    e1 = expf(sc1 - m_row1);
+                    l_row1 += e1;
+                }
+                const int r1 = rstar[sidx1];
+                sv1 = reinterpret_cast<const __nv_fp8_storage_t*>(sum_kv + ((size_t) c * R + r1) * kZhaMlaDim);
+            }
 #pragma unroll
             for (int j = 0; j < 8 * G; ++j) {
                 const int d = dq * 64 * G + j * 8 + (lane & 3) * 2;
-                acc[j][0] = acc[j][0] * a0 + fp8_to_f32(sv0[d]) * e0;
-                acc[j][1] = acc[j][1] * a0 + fp8_to_f32(sv0[d + 1]) * e0;
-                acc[j][2] = acc[j][2] * a1 + fp8_to_f32(sv1[d]) * e1;
-                acc[j][3] = acc[j][3] * a1 + fp8_to_f32(sv1[d + 1]) * e1;
+                if (sv0) {
+                    acc[j][0] += fp8_to_f32(sv0[d]) * e0;
+                    acc[j][1] += fp8_to_f32(sv0[d + 1]) * e0;
+                }
+                if (sv1) {
+                    acc[j][2] += fp8_to_f32(sv1[d]) * e1;
+                    acc[j][3] += fp8_to_f32(sv1[d + 1]) * e1;
+                }
             }
         }
     }
@@ -975,12 +1052,21 @@ void zha_mla_attend_f32(const ZhaMlaParams& z, const float* q_full, const uint8_
     const int64_t recent_start = (nf > 0) ? (int64_t) (nf + 1) * z.C : 0;
 
     if (nf > 0) {
-        zha_mla_score_kernel<<<dim3((unsigned) nf, (unsigned) rows), 256, 0, s>>>(
+        zha_mla_score_kernel<<<dim3((unsigned) ((nf + kScoreTile - 1) / kScoreTile), (unsigned) rows), 256, 0, s>>>(
             q_full, sum_kv, bhat, nf, z.R, n_heads, max_chunks, scale, wk.score, wk.rstar);
         const size_t sel_smem = (size_t) nf * sizeof(float);
-        zha_mla_select_kernel<<<1, 1024, sel_smem, s>>>(
-            wk.score, rows, n_heads, max_chunks, nf, z.budget, z.min_chunks, z.max_sel, cache.P,
-            cache.pmap, (rows <= 8) ? z.stick : 0.0f, wk.sel, wk.sel_list, wk.sel_count);
+        const int nh = rows * n_heads;
+        if (nh > 256 && wk.row_max && wk.pk) {
+            zha_mla_rowmax_kernel<<<(unsigned) nh, 256, 0, s>>>(wk.score, max_chunks, nf, wk.row_max);
+            zha_mla_peak_reduce_kernel<<<(unsigned) nf, 256, 0, s>>>(wk.score, wk.row_max, nh, max_chunks, wk.pk);
+            zha_mla_select_from_pk_kernel<<<1, 1024, sel_smem, s>>>(
+                wk.pk, max_chunks, nf, z.budget, z.min_chunks, z.max_sel, cache.P,
+                cache.pmap, (rows <= 8) ? z.stick : 0.0f, wk.sel, wk.sel_list, wk.sel_count);
+        } else {
+            zha_mla_select_kernel<<<1, 1024, sel_smem, s>>>(
+                wk.score, rows, n_heads, max_chunks, nf, z.budget, z.min_chunks, z.max_sel, cache.P,
+                cache.pmap, (rows <= 8) ? z.stick : 0.0f, wk.sel, wk.sel_list, wk.sel_count);
+        }
 
         ++cache.now;
         zha_mla_reset_miss_kernel<<<1, 1, 0, s>>>(cache.aux);

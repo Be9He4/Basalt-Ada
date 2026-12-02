@@ -46,6 +46,7 @@ private:
         uint8_t* gu = nullptr;
         uint8_t* down = nullptr;
         int32_t* tok = nullptr;
+        int32_t* pairs = nullptr;
         int32_t* bounds = nullptr;
         uint8_t* host = nullptr;   // lazy pinned host bounce buffer for file-only experts
         cudaEvent_t copied = nullptr;
@@ -66,12 +67,11 @@ private:
     cudaStream_t copy_stream_ = nullptr;
     cudaEvent_t ev_ids_ = nullptr;
     cudaEvent_t ev_xnorm_ = nullptr;
-    cudaEvent_t ev_map_ = nullptr;
+    cudaEvent_t ev_cpu_pairs_ = nullptr;
     Stage stage_[2];
 
-    float* pair_rows_ = nullptr;
+    float* plan_out_ = nullptr;
     int32_t* pair_ident_ = nullptr;
-    int32_t* pair_map_ = nullptr;
     void* xq_all_ = nullptr;
     void* xq1_ = nullptr;
     float* gu_ = nullptr;
@@ -80,9 +80,10 @@ private:
 
     // Pinned host buffers
     int32_t* h_ids_ = nullptr;
-    int32_t* h_pair_map_ = nullptr;
     int32_t* h_launch_tok_ = nullptr;
+    int32_t* h_launch_pairs_ = nullptr;
     int32_t* h_launch_bounds_ = nullptr;
+    int32_t* h_cpu_pairs_ = nullptr;
     float* cpu_x_ = nullptr;
     float* cpu_rows_ = nullptr;
     std::vector<uint8_t> cpu_act_;
