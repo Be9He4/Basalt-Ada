@@ -568,8 +568,17 @@ public:
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "bailingmoe3: resample_row out of range"};
         std::string err;
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = bias;
+        if (bias) {
+            if (!d_resample_bias_ && !dalloc(d_resample_bias_, (size_t) g_.n_vocab, "d_resample_bias", err))
+                return {model::Status::Error, err};
+            if (!ck(cudaMemcpyAsync(d_resample_bias_, bias, (size_t) g_.n_vocab * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "resample_bias h2d", err))
+                return {model::Status::Error, err};
+        }
+        sp.logit_bias = bias ? d_resample_bias_ : nullptr;
         sp.counter = sampling_.counter + (uint64_t) row;
+        sp.n_drawn = 0;
         const int* hist_row = (history_len_ > 0 && d_hist_) ? (d_hist_ + (size_t) row * (size_t) history_len_) : nullptr;
         kernels::sample_tokens(d_logits_ + (size_t) row * (size_t) g_.n_vocab, 1, g_.n_vocab, hist_row, history_len_,
                                sp, d_picks_, stream_);
@@ -1871,6 +1880,7 @@ private:
         dfree(d_picks_);
         dfree(d_hist_);
         dfree(d_bias_);
+        dfree(d_resample_bias_);
         dfree(d_lp_scratch_);
         dfree(d_lp_out_);
         dfree(d_mla_scratch_);
@@ -2006,6 +2016,7 @@ private:
     int32_t* d_hist_ = nullptr;
     size_t hist_cap_ = 0;
     float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
     bool bias_on_ = false;
     float* d_lp_scratch_ = nullptr;
     float* d_lp_out_ = nullptr;
