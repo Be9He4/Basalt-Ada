@@ -879,7 +879,8 @@ int main() {
         const int rows = 2, n_heads = 2, qk_nope = 4, qk_rope = 64, kv_lora = 512, cap = 8;
         const int qk_head = qk_nope + qk_rope, stride = kv_lora + qk_rope;
         const float theta = 6000000.0f, eps = 1e-6f;
-        std::vector<float> hq((size_t) rows * n_heads * qk_head, 0.25f);
+        std::vector<float> hq((size_t) rows * n_heads * qk_head);
+        for (size_t idx = 0; idx < hq.size(); ++idx) hq[idx] = 0.1f + 0.01f * (float) (idx % 17);
         std::vector<float> hkv((size_t) rows * stride, 0.5f);
         std::vector<float> hnw(kv_lora, 1.0f);
         const int32_t pos3d[6] = {10, 12, 17, 10, 13, 19};
@@ -903,10 +904,13 @@ int main() {
                 const int rp = (i < 24) ? pos3d[r * 3 + ((i & 1) ? 2 : 1)] : pos3d[r * 3];
                 const float inv = std::pow(theta, -2.0f * (float) i / (float) qk_rope);
                 const float ang = (float) rp * inv;
-                const float e0 = 0.25f * std::cos(ang) - 0.25f * std::sin(ang);
-                const float e1 = 0.25f * std::sin(ang) + 0.25f * std::cos(ang);
-                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + i] - e0));
-                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + 32 + i] - e1));
+                const size_t qbase = (size_t) r * n_heads * qk_head + qk_nope;
+                const float x0 = hq[qbase + 2 * i];
+                const float x1 = hq[qbase + 2 * i + 1];
+                const float e0 = x0 * std::cos(ang) - x1 * std::sin(ang);
+                const float e1 = x0 * std::sin(ang) + x1 * std::cos(ang);
+                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + 2 * i] - e0));
+                mx = std::max(mx, std::fabs(qp[r * n_heads * qk_rope + 2 * i + 1] - e1));
             }
         }
         if (mx > 1e-5f || std::isnan(mx)) {

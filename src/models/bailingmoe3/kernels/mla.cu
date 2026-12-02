@@ -1,4 +1,4 @@
-// src/models/bailingmoe3/kernels/mla.cu - Gated MLA kernels: NeoX RoPE, kv_a RMSNorm + KV cache write (FP16/FP8),
+// src/models/bailingmoe3/kernels/mla.cu - Gated MLA kernels: interleaved NORM RoPE, kv_a RMSNorm + KV cache write (FP16/FP8),
 // query assembly, single-launch split-K decode attention (mqa_chunk.cuh), and Tensor-Core prefill attention.
 #include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/models/bailingmoe3/kernels.hpp"
@@ -44,7 +44,7 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
     return smem[0];
 }
 
-__device__ __forceinline__ void neox_rope_pair(float x0, float x1, int pair, int pos, float theta, float& y0, float& y1,
+__device__ __forceinline__ void rope_norm_pair(float x0, float x1, int pair, int pos, float theta, float& y0, float& y1,
                                                int rope_dim) {
     const float inv = powf(theta, -2.0f * (float) pair / (float) rope_dim);
     const float ang = (float) pos * inv;
@@ -77,9 +77,9 @@ mla_q_split_rope_kernel(const float* __restrict__ q_all, int base_pos, const int
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
         const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
-        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, rp, rope_theta, y0, y1, qk_rope);
-        dst_p[i] = y0;
-        dst_p[half + i] = y1;
+        rope_norm_pair(src[qk_nope + 2 * i], src[qk_nope + 2 * i + 1], i, rp, rope_theta, y0, y1, qk_rope);
+        dst_p[2 * i] = y0;
+        dst_p[2 * i + 1] = y1;
     }
 }
 
@@ -108,9 +108,9 @@ mla_kv_norm_rope_cache_kernel(const float* __restrict__ kv_all, const float* __r
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float y0, y1;
             const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
-            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
-            dst[kv_lora + i] = __nv_cvt_float_to_fp8(y0, __NV_SATFINITE, __NV_E4M3);
-            dst[kv_lora + half + i] = __nv_cvt_float_to_fp8(y1, __NV_SATFINITE, __NV_E4M3);
+            rope_norm_pair(src[kv_lora + 2 * i], src[kv_lora + 2 * i + 1], i, rp, rope_theta, y0, y1, qk_rope);
+            dst[kv_lora + 2 * i] = __nv_cvt_float_to_fp8(y0, __NV_SATFINITE, __NV_E4M3);
+            dst[kv_lora + 2 * i + 1] = __nv_cvt_float_to_fp8(y1, __NV_SATFINITE, __NV_E4M3);
         }
     } else {
         auto* dst = reinterpret_cast<__half*>(kv_cache) + dst_off;
@@ -120,9 +120,9 @@ mla_kv_norm_rope_cache_kernel(const float* __restrict__ kv_all, const float* __r
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float y0, y1;
             const int rp = mrope_pair_pos(pos_3d, r, base_pos, i);
-            neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
-            dst[kv_lora + i] = __float2half_rn(y0);
-            dst[kv_lora + half + i] = __float2half_rn(y1);
+            rope_norm_pair(src[kv_lora + 2 * i], src[kv_lora + 2 * i + 1], i, rp, rope_theta, y0, y1, qk_rope);
+            dst[kv_lora + 2 * i] = __float2half_rn(y0);
+            dst[kv_lora + 2 * i + 1] = __float2half_rn(y1);
         }
     }
 }

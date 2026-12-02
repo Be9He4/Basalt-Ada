@@ -70,7 +70,7 @@ __device__ __forceinline__ float block_min(float v, float* smem) {
     return -block_max(-v, smem);
 }
 
-__device__ __forceinline__ void neox_rope_pair(float x0, float x1, int pair, int64_t pos, float theta,
+__device__ __forceinline__ void rope_norm_pair(float x0, float x1, int pair, int64_t pos, float theta,
                                                float& y0, float& y1, int rope_dim) {
     const float inv = powf(theta, -2.0f * (float) pair / (float) rope_dim);
     const float ang = (float) pos * inv;
@@ -114,9 +114,9 @@ mla_q_split_rope_zha_kernel(const float* __restrict__ q_all, int64_t base_pos, c
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
         const int64_t rp = zha_mrope_pair_pos(pos_3d, r, base_pos, i);
-        neox_rope_pair(src[qk_nope + i], src[qk_nope + half + i], i, rp, rope_theta, y0, y1, qk_rope);
-        dst_p[i] = y0;
-        dst_p[half + i] = y1;
+        rope_norm_pair(src[qk_nope + 2 * i], src[qk_nope + 2 * i + 1], i, rp, rope_theta, y0, y1, qk_rope);
+        dst_p[2 * i] = y0;
+        dst_p[2 * i + 1] = y1;
     }
 }
 
@@ -147,13 +147,13 @@ mla_kv_norm_rope_zha_kernel(const float* __restrict__ kv_all, const float* __res
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float y0, y1;
         const int64_t rp = zha_mrope_pair_pos(pos_3d, r, base_pos, i);
-        neox_rope_pair(src[kv_lora + i], src[kv_lora + half + i], i, rp, rope_theta, y0, y1, qk_rope);
+        rope_norm_pair(src[kv_lora + 2 * i], src[kv_lora + 2 * i + 1], i, rp, rope_theta, y0, y1, qk_rope);
         const __nv_fp8_storage_t c0 = __nv_cvt_float_to_fp8(y0, __NV_SATFINITE, __NV_E4M3);
         const __nv_fp8_storage_t c1 = __nv_cvt_float_to_fp8(y1, __NV_SATFINITE, __NV_E4M3);
-        dst_l[kv_lora + i] = c0;
-        dst_l[kv_lora + half + i] = c1;
-        dst_r[kv_lora + i] = c0;
-        dst_r[kv_lora + half + i] = c1;
+        dst_l[kv_lora + 2 * i] = c0;
+        dst_l[kv_lora + 2 * i + 1] = c1;
+        dst_r[kv_lora + 2 * i] = c0;
+        dst_r[kv_lora + 2 * i + 1] = c1;
     }
 }
 
