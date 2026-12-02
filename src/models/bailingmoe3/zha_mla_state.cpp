@@ -230,6 +230,12 @@ bool ZhaMlaSession::init(const ZhaMlaConfig& cfg, const Geometry& g, int64_t max
         wk_dec_.split_scratch = dev_alloc(kDecSplitScratchBytes, err);
         if (!wk_dec_.score || !wk_dec_.rstar || !wk_dec_.split_scratch) return false;
         cudaMemset(wk_dec_.split_scratch, 0, kDecSplitScratchBytes);
+        try {
+            zha_mla_init_dec_scratch(wk_dec_.split_scratch, nullptr);
+        } catch (const std::exception& e) {
+            err = std::string("bailingmoe3 ZHA: ") + e.what();
+            return false;
+        }
     }
 
     slots_.resize((size_t) g.n_layers);

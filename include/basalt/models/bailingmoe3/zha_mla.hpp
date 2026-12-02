@@ -55,6 +55,7 @@ void zha_mla_refill_ring_f32(const uint8_t* leaves_fp8, uint8_t* ring_fp8, int64
                              void* stream);
 
 void zha_mla_cache_clear(ZhaMlaCache& cache, int max_chunks, void* stream);
+void zha_mla_init_dec_scratch(void* split_scratch, void* stream);
 
 void zha_mla_build_f32(const float* refs, const uint8_t* src_fp8, int64_t src_ring, int c0, int c1, int C, int R,
                        float scale, uint8_t* sum_kv, float* bhat, void* stream);

@@ -17,7 +17,7 @@
 namespace basalt::models::bailingmoe3 {
 namespace {
 
-constexpr float kRoutePriorBare = 0.05f;
+constexpr float kRoutePriorBare = 0.01f;
 
 class Adapter final : public model::ModelAdapter {
 public:

@@ -110,6 +110,7 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
                     float prior_lambda) {
     __shared__ float s_score[1024];
     __shared__ float s_route[1024];
+    __shared__ float s_route_biased[1024];
     __shared__ float s_grp[64];
     __shared__ uint8_t s_keep[64];
     const int r = blockIdx.x;
@@ -122,9 +123,11 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
         const float sc = isnan(sc_raw) ? 0.0f : sc_raw;
         const float b = bias ? bias[e] : 0.0f;
         const float pr = (prior_lambda != 0.0f && held.held(e)) ? prior_lambda : 0.0f;
-        const float sr = sc + b + pr;
+        const float sr = sc + b;
+        const float srb = sr + pr;
         s_score[e] = sc;
         s_route[e] = isnan(sr) ? -1e30f : sr;
+        s_route_biased[e] = isnan(srb) ? -1e30f : srb;
     }
     __syncthreads();
 
@@ -163,7 +166,7 @@ group_router_kernel(const float* __restrict__ logits, const float* __restrict__ 
                     for (int p = 0; p < k; ++p)
                         if (row_ids[p] == e) { taken = true; break; }
                     if (taken) continue;
-                    const float v = s_route[e];
+                    const float v = s_route_biased[e];
                     if (v > best_v) { best_v = v; best_e = e; }
                 }
             }

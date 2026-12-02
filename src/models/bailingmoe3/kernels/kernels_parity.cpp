@@ -602,6 +602,7 @@ int main() {
         const size_t zha_sc_bytes = (8 * 32 * 64 * 2 + 8 * 32 * 64 * kv_lora + 8 * 4 + 32) * 4;
         cudaMalloc(&d_zha_sc, zha_sc_bytes);
         cudaMemset(d_zha_sc, 0, zha_sc_bytes);
+        zha_mla_init_dec_scratch(d_zha_sc, nullptr);
 
         cudaMemcpy(d_kv, h_kv.data(), (size_t) cap * full, cudaMemcpyHostToDevice);
         std::memcpy(d_leaves, h_kv.data(), (size_t) cap * full);
@@ -689,6 +690,43 @@ int main() {
             cudaFree(d_q); cudaFree(d_o_ref); cudaFree(d_o_zha);
         }
 
+        // 7c. Negative-score ZHA exact decode parity (catches non--INFINITY sink in split_scratch)
+        {
+            const int pos0 = total_tokens - 1;
+            std::vector<uint8_t> neg_kv((size_t) cap * full, 0x38);  // 1.0f in FP8 E4M3
+            cudaMemcpy(d_kv, neg_kv.data(), (size_t) cap * full, cudaMemcpyHostToDevice);
+            std::memcpy(d_leaves, neg_kv.data(), (size_t) cap * full);
+            zha_mla_build_f32(d_refs, d_leaves, 0, 0, built, C, R, scale, d_sum, d_bhat, nullptr);
+            zha_mla_refill_ring_f32(d_leaves, d_ring, refill, 1280, zring, nullptr);
+
+            std::vector<float> h_q((size_t) n_heads * full, -0.08f);  // dot ~ -3.33 < 0
+            float *d_q = nullptr, *d_o_ref = nullptr, *d_o_zha = nullptr;
+            cudaMalloc(&d_q, h_q.size() * 4);
+            cudaMalloc(&d_o_ref, (size_t) n_heads * kv_lora * 4);
+            cudaMalloc(&d_o_zha, (size_t) n_heads * kv_lora * 4);
+            cudaMemcpy(d_q, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice);
+
+            mla_attend_f32(d_q, d_kv, pos0, 1, n_heads, kv_lora, qk_rope, cap, true, scale, d_o_ref,
+                           d_ref_sc, nullptr);
+            zha_mla_cache_clear(cache, max_chunks, nullptr);
+            ZhaMlaParams zp_exact;
+            zp_exact.C = C; zp_exact.R = R; zp_exact.recent = 1024; zp_exact.budget = 1.0f; zp_exact.max_sel = 63;
+            zha_mla_attend_f32(zp_exact, d_q, d_leaves, d_ring, zring, d_sum, d_bhat, built, max_chunks,
+                               pos0, 1, n_heads, scale, cache, wk, d_o_zha, nullptr);
+
+            std::vector<float> o_ref((size_t) n_heads * kv_lora), o_zha((size_t) n_heads * kv_lora);
+            cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o_zha.data(), d_o_zha, o_zha.size() * 4, cudaMemcpyDeviceToHost);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < o_ref.size(); ++i) max_err = std::max(max_err, std::fabs(o_ref[i] - o_zha[i]));
+            if (max_err > 1e-3f || std::isnan(max_err)) {
+                std::fprintf(stderr, "FAIL zha_mla_attend_neg_scores: max_err=%g\n", max_err);
+                return 1;
+            }
+            std::printf("  zha_mla_attend_neg_scores: max_err=%g PASS\n", max_err);
+            cudaFree(d_q); cudaFree(d_o_ref); cudaFree(d_o_zha);
+        }
+
         cudaFree(d_rowmax);
         cudaFree(d_pk);
         cudaFree(d_kv); cudaFreeHost(d_leaves); cudaFree(d_ring); cudaFree(d_sum); cudaFree(d_bhat); cudaFree(d_refs);
@@ -747,6 +785,24 @@ int main() {
         if (std::fabs(w[1] - exp_w1) > 1e-5f) {
             std::fprintf(stderr, "FAIL group_router_route_prior weight: got %g expected %g\n", w[1], exp_w1);
             return 1;
+        }
+
+        // Unbiased group selection: held experts in losing group 3 must NOT hijack winning groups 0 and 1
+        std::fill(logits.begin(), logits.end(), -10.0f);
+        logits[0] = 0.25f; logits[1] = 0.25f;   // group 0: unheld
+        logits[16] = 0.20f; logits[17] = 0.20f; // group 1: unheld
+        logits[48] = 0.15f; logits[49] = 0.15f; // group 3: lower unbiased score, but held
+        std::fill(tab.begin(), tab.end(), -1);
+        tab[48] = 0; tab[49] = 0;
+        cudaMemcpy(d_logits, logits.data(), ne * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tab, tab.data(), ne * sizeof(int32_t), cudaMemcpyHostToDevice);
+        group_router_select_f32(d_logits, nullptr, held, 1, ne, top_k, n_grp, topk_grp, scale, d_ids, d_w, 0.08f, nullptr);
+        cudaMemcpy(ids.data(), d_ids, top_k * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        for (int k = 0; k < top_k; ++k) {
+            if (ids[k] >= 48) {
+                std::fprintf(stderr, "FAIL group_router_route_prior group_hijack: picked %d\n", ids[k]);
+                return 1;
+            }
         }
         std::printf("  group_router_route_prior: PASS\n");
         cudaFree(d_logits); cudaFree(d_tab); cudaFree(d_ids); cudaFree(d_w);

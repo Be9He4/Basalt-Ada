@@ -363,8 +363,9 @@ select_from_pk_body(float* __restrict__ pk, int max_chunks, int nf, float budget
         sel[0] = 1;
         sel_list[0] = 0;
         int cnt = 1;
+        const int max_cnt = min(pool_p, 1 + max_sel);
         for (int c = 1; c <= nf; ++c) {
-            const bool keep = (cnt < pool_p) && (pk[c - 1] >= thr);
+            const bool keep = (cnt < max_cnt) && (pk[c - 1] >= thr);
             sel[c] = keep ? 1 : 0;
             if (keep) sel_list[cnt++] = c;
         }
@@ -1018,6 +1019,11 @@ void zha_mla_refill_ring_f32(const uint8_t* leaves_fp8, uint8_t* ring_fp8, int64
     check("zha_mla_refill_ring_f32");
 }
 
+__global__ void zha_init_sinks_kernel(float* sinks, int n_heads) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_heads) sinks[i] = -INFINITY;
+}
+
 void zha_mla_cache_clear(ZhaMlaCache& cache, int max_chunks, void* stream) {
     if (cache.P <= 0 || !cache.owner) return;
     cudaStream_t s = (cudaStream_t) stream;
@@ -1027,6 +1033,15 @@ void zha_mla_cache_clear(ZhaMlaCache& cache, int max_chunks, void* stream) {
     cudaMemsetAsync(cache.aux, 0, (size_t) (cache.P + 2) * sizeof(int), s);
     cache.now = 0;
     check("zha_mla_cache_clear");
+}
+
+void zha_mla_init_dec_scratch(void* split_scratch, void* stream) {
+    if (!split_scratch) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    DecSplitScratch sc = unpack_dec_scratch(split_scratch);
+    cudaMemsetAsync(sc.counters, 0, kDecCountersCount * sizeof(int), s);
+    zha_init_sinks_kernel<<<1, 32, 0, s>>>(sc.sinks, 32);
+    check("zha_mla_init_dec_scratch");
 }
 
 void zha_mla_build_f32(const float* refs, const uint8_t* src_fp8, int64_t src_ring, int c0, int c1, int C, int R,

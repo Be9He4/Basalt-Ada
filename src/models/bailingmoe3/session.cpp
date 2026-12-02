@@ -550,6 +550,11 @@ public:
 
     model::Result running_restored(int64_t, const uint8_t* head) override {
         if (head) std::memcpy(&rope_delta_, head, sizeof(int64_t));
+        pend_T_ = 0;
+        pend_pos_ = 0;
+        pend_toks_.clear();
+        mtp_tail_pos_ = -1;
+        mtp_kv_committed_ = -1;
         return {};
     }
 
