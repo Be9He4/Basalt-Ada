@@ -83,7 +83,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 /// codes decoded to the fp16 the fp16 path reads; not NVFP4).
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block = false, KvInt8 q8 = {});
+                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, bool causal = false);
 struct GqaWindowSeg {
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;

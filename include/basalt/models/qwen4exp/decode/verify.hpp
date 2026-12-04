@@ -33,6 +33,8 @@
 
 #include <cuda_runtime.h>
 
+namespace basalt::core { class QfnDflash2; }
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -206,6 +208,7 @@ public:
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
     /// Skip exact head scoring below this row for the next window.
     void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
+    void set_dflash2(QfnDflash2* d) { dflash2_ = d; if (next_) next_->set_dflash2(d); }
     /// On: a sampled window also leaves draft_prob(t), the probability row t's final distribution gives the window's
     /// token t + 1 (t < T - 1), for relaxed acceptance.  The picks are unchanged.  Off by default; set per request.
     void set_draft_probe(bool on) { draft_probe_ = on; if (next_) next_->set_draft_probe(on); }
@@ -543,6 +546,7 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    QfnDflash2* dflash2_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;

@@ -111,6 +111,7 @@ void QfnRequest::decode_stats_begin() {
 inline int QfnRequest::draft_window() {
     int T = 1;
         if (held.on) T = held.T;
+        else if (runtime_.dflash2_on) T = std::min(runtime_.S_mtp, 1 + runtime_.dflash2.max_drafts());
         else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
     return T;
@@ -430,6 +431,17 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             held.T = TB;
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
+        } else if (will_draft && runtime_.dflash2_on) {
+            after_launch();
+            drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+                      runtime_.dflash2.draft(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
+                                             drafts.data(), dprob.data(), runtime_.main_stream, runtime_.err,
+                                             req_temperature, req_sp.seed);
+            if (!drafted) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                draft_failed = true;
+                return false;
+            }
         } else if (will_draft && runtime_.mtp_on) {
             runtime_.mtp.set_launch_hook(after_launch);
             pair_hint = pair_req && full_ema >= kPairFull;

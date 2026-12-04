@@ -2,6 +2,7 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -183,6 +184,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     stamp(l, 1);
+    if (v_.dflash2_ != nullptr) {
+        if (const int slot = v_.dflash2_->tap_slot((int) l); slot >= 0) {
+            cudaMemcpyAsync(v_.dflash2_->verify_tap_ptr(slot), v_.mixed_,
+                            (size_t) n * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        }
+    }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

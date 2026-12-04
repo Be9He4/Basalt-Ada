@@ -228,6 +228,7 @@ void QfnRequest::draft_begin() {
         runtime_.mtp.set_prompt_len(n);
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
+    if (runtime_.dflash2_on) runtime_.dflash2.reset(resume);
 }
 
 void QfnRequest::prompt_parts_reset() {

@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -441,6 +442,20 @@ int sessions(Context& context) {
         return 1;
     }
 
+    basalt::core::QfnDflash2 dflash2;
+    const bool dflash2_on = o.dflash2;
+    if (dflash2_on) {
+        const basalt::core::OnDevice on0(0);
+        if (!dflash2.load(model_file, g, &native_head, std::max({o.spec, o.batch, 2}), *context.reads, err)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+        context.after->push_back([&dflash2](std::string& e) {
+            const basalt::core::OnDevice on(0);
+            return dflash2.finish(e);
+        });
+    }
+
 
     context.stages = &stages;
     context.last_st = &last_st;
@@ -454,6 +469,8 @@ int sessions(Context& context) {
     context.mtp = &mtp;
     context.mtp_on = &mtp_on;
     context.mtp_kv = &mtp_kv;
+    context.dflash2 = &dflash2;
+    context.dflash2_on = &dflash2_on;
     context.n_vocab = &n_vocab;
     context.grammar_vocab = &grammar_vocab;
     context.native_head = &native_head;

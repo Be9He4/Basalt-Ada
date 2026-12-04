@@ -130,19 +130,23 @@ bool NativeHead::finish(std::string& err) {
 }
 
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
-    if (!loaded() || !mixed || !logits || !stream) {
-        err = "native head requires loaded weights, device buffers and an explicit stream";
+    return run_rows(mixed, 1, scratch_, logits, stream, err);
+}
+
+bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, float* logits, void* stream, std::string& err) const {
+    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > 8) {
+        err = "native head requires loaded weights, device buffers, scratch, n_rows in 1..8 and an explicit stream";
         return false;
     }
     try {
         if (type_ == 13) {
-            basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
+            basalt::kernels::native_q5_k_f32(weights_, mixed, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
         } else if (planes_) {
-            basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            basalt::kernels::q80p_mmvq(weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+            basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
+            basalt::kernels::q80p_mmvq(weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
         } else {
-            basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            basalt::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+            basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
+            basalt::kernels::native_mmvq(type_, weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
         }
     } catch (const std::exception& error) {
         err = std::string("native head launch: ") + error.what();

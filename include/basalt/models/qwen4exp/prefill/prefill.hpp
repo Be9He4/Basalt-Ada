@@ -42,7 +42,7 @@ struct PrefillStats {
 };
 
 }  // namespace basalt::prefill
-namespace basalt::core { class MtpDrafter; }
+namespace basalt::core { class MtpDrafter; class QfnDflash2; }
 namespace basalt::prefill {
 
 class Prefill {
@@ -78,6 +78,7 @@ public:
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
+    void set_dflash2(core::QfnDflash2* d) { dflash2_ = d; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -215,6 +216,7 @@ private:
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
+    core::QfnDflash2* dflash2_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     Prefill* next_ = nullptr;

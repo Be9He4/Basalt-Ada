@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/core/loader.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
@@ -76,6 +77,8 @@ struct Context {
     basalt::core::MtpDrafter* mtp = nullptr;
     const bool* mtp_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
+    basalt::core::QfnDflash2* dflash2 = nullptr;
+    const bool* dflash2_on = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
     basalt::core::NativeHead* native_head = nullptr;

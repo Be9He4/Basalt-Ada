@@ -1,5 +1,6 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -45,6 +46,9 @@ int Prefill::Run::Chunk::finish() {
         });
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
+    }
+    if (owner.next_ == nullptr && owner.dflash2_ != nullptr) {
+        if (!owner.dflash2_->commit_prefill(p0, T, run.pos0 + run.n, m.cs, err)) return -1;
     }
     if (owner.on_chunk || owner.on_stage_chunk) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

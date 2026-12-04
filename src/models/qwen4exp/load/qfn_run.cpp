@@ -2,6 +2,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -31,7 +32,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+        const bool has_dflash2 = basalt::core::QfnDflash2::present(model_file);
+        if (o.drafter == "dflash2") {
+            if (!has_dflash2) return fatal_start_error(o.model + " has no dflash2/data section (--drafter dflash2)");
+            const bool split_req = o.gpus.mode == basalt::program::GpuMode::Split && !o.gpus.diag_same;
+            if (split_req || o.batch > 0)
+                return fatal_start_error("--drafter dflash2 currently requires single GPU without --batch");
+            o.dflash2 = true;
+        } else if (o.drafter == "mtp") {
+            if (!has_mtp) return fatal_start_error(o.model + " has no mtp section (--drafter mtp)");
+            o.mtp = o.model;
+        } else {
+            // auto: prefer dflash2 when present on single GPU without --batch; otherwise mtp
+            const bool split_req = o.gpus.mode == basalt::program::GpuMode::Split && !o.gpus.diag_same;
+            if (has_dflash2 && !split_req && o.batch <= 0) o.dflash2 = true;
+            else if (has_mtp) o.mtp = o.model;
+        }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (!o.expert_profile.empty()) {
