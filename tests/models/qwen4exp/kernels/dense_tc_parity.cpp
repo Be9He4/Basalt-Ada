@@ -421,8 +421,8 @@ int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 9) {
-        std::printf("dense_tc needs thread-block clusters; skipped\n");
+    if (major < 8) {
+        std::printf("dense_tc needs sm_80+; skipped\n");
         return 77;
     }
     cudaStream_t s;
@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
     if (!only_bench) {
         if (!pair_only)
             for (const Case& c : CASES)
-                if (c.type != 21 || c.n_in % 2048 == 0) ok = parity(c, s) && ok;
+                if (c.type != 21 || (major >= 9 && c.n_in % 2048 == 0)) ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
                                 {20, 17}, {25, 26}, {25, 4}, {0, 26}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;

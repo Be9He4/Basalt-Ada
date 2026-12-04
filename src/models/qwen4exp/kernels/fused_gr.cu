@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -49,8 +50,11 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
     return acc;
 }
 
+template <int N_, int LR_>
 __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
-    __shared__ __align__(16) float xn[D];
+    constexpr int D_ = N_ * HC;
+    constexpr int DB = LR_ / WARPS;
+    __shared__ __align__(16) float xn[D_];
     __shared__ float part[WARPS][HC];
     __shared__ float s_rs[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -59,8 +63,8 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
     float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = t * 4; i < D; i += THREADS * 4) {
-        const int c = i / N, d = i - c * N;
+    for (int i = t * 4; i < D_; i += THREADS * 4) {
+        const int c = i / N_, d = i - c * N_;
         float4 r = *reinterpret_cast<const float4*>(a.R + i);
         if (a.apply) {
             const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
@@ -82,21 +86,21 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     if (t < HC) {
         float s = 0.0f;
         for (int w = 0; w < WARPS; ++w) s += part[w][t];
-        s_rs[t] = rsqrtf(s / (float) N + a.eps);
+        s_rs[t] = rsqrtf(s / (float) N_ + a.eps);
         if (blockIdx.x == 0) a.rs[t] = s_rs[t];
     }
     __syncthreads();
-    for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
+    for (int i = t; i < D_; i += THREADS) xn[i] *= s_rs[i / N_];
     __syncthreads();
-    // 2. one warp per output row: 10240 bf16 = 1280 chunks of 8, 40 per lane.
-    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
-    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    // 2. one warp per output row.
+    const bool inject_block = (int) blockIdx.x == DB;
+    const int row = inject_block ? warp : (int) blockIdx.x * WARPS + warp;
     if (inject_block && (a.w_inject == nullptr || warp >= HC)) return;
-    const uint16_t* wrow = (inject_block ? a.w_inject : a.w_down) + (size_t) row * D;
+    const uint16_t* wrow = (inject_block ? a.w_inject : a.w_down) + (size_t) row * D_;
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
     float acc = 0.0f;
 #pragma unroll 4
-    for (int j = lane; j < D / 8; j += 32) acc += dot8(__ldg(w4 + j), xn + j * 8);
+    for (int j = lane; j < D_ / 8; j += 32) acc += dot8(__ldg(w4 + j), xn + j * 8);
     acc = warp_sum(acc);
     if (lane != 0) return;
     if (inject_block) {
@@ -107,19 +111,21 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     }
 }
 
+template <int N_, int LR_>
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
-    __shared__ __align__(16) float lo[LR];
+    __shared__ __align__(16) float lo[LR_];
     __shared__ float g[HC][UP_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UP_COLS;
-    for (int k = t; k < LR; k += THREADS) lo[k] = a.lo[k];
+    for (int k = t; k < LR_; k += THREADS) lo[k] = a.lo[k];
     __syncthreads();
-    // 128 rows (4 streams x 32 columns), 16 per warp: 320 bf16 = 40 chunks of 8.
     for (int r = warp; r < HC * UP_COLS; r += WARPS) {
-        const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * LR);
+        const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N_ + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * LR_);
         float acc = dot8(__ldg(w4 + lane), lo + lane * 8);
-        if (lane < LR / 8 - 32) acc += dot8(__ldg(w4 + 32 + lane), lo + (32 + lane) * 8);
+        if constexpr (LR_ / 8 > 32) {
+            if (lane < LR_ / 8 - 32) acc += dot8(__ldg(w4 + 32 + lane), lo + (32 + lane) * 8);
+        }
         acc = warp_sum(acc);
         if (lane == 0) {
             float rv = a.R[i];
@@ -662,6 +668,118 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 }
 
 
+// Generic BF16 hyper-connection read for non-2560 geometries (e.g. N=2048, LR=256 in Qwen4-35B-A3B MTP / fallback).
+__global__ void __launch_bounds__(THREADS) gr_norm_gen_kernel(GrMulti m, int n) {
+    __shared__ float part[WARPS][HC];
+    __shared__ float s_rs[HC];
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    const int d_tot = n * HC;
+    float* xn = m.xn + (size_t) blockIdx.x * d_tot;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = t * 4; i < d_tot; i += THREADS * 4) {
+        const int c = i / n, d = i - c * n;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+            *reinterpret_cast<float4*>(a.R_out + i) = r;
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        const float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) n + a.eps);
+        a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int i = t; i < d_tot; i += THREADS) xn[i] *= s_rs[i / n];
+}
+
+__global__ void __launch_bounds__(THREADS) gr_down_gen_kernel(GrMulti m, int n, int lr) {
+    const int d_tot = n * HC;
+    const int down_blocks = (lr + WARPS - 1) / WARPS;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const bool inject_block = (int) blockIdx.x == down_blocks;
+    const int row = inject_block ? warp : (int) blockIdx.x * WARPS + warp;
+    if (inject_block) {
+        if (m.a[0].w_inject == nullptr || warp >= HC) return;
+    } else if (row >= lr) {
+        return;
+    }
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) row * d_tot;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[kFusedGrMaxT];
+#pragma unroll
+    for (int t = 0; t < kFusedGrMaxT; ++t) acc[t] = 0.0f;
+    for (int j = lane; j < d_tot / 8; j += 32) {
+        const uint4 w = __ldg(w4 + j);
+        for (int t = 0; t < m.T; ++t) acc[t] += dot8(w, m.xn + (size_t) t * d_tot + j * 8);
+    }
+    for (int t = 0; t < m.T; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) {
+            if (inject_block) {
+                m.a[t].inject_out[row] = v;
+            } else {
+                const float x = v / (float) HC;
+                m.a[t].lo[row] = x / (1.0f + __expf(-x));
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_up_gen_kernel(GrMulti m, int n, int lr) {
+    const int d_tot = n * HC;
+    const int d0 = (int) blockIdx.x * UP_COLS;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    __shared__ float g[kFusedGrMaxT][HC][UP_COLS];
+    for (int r = warp; r < HC * UP_COLS; r += WARPS) {
+        const int c = r / UP_COLS, dd = r - c * UP_COLS, col = d0 + dd;
+        if (col >= n) continue;
+        const int i = c * n + col;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * lr);
+        float acc[kFusedGrMaxT];
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+        for (int j = lane; j < lr / 8; j += 32) {
+            const uint4 w = __ldg(w4 + j);
+            for (int k = 0; k < m.T; ++k) acc[k] += dot8(w, m.a[k].lo + j * 8);
+        }
+        for (int k = 0; k < m.T; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (lane == 0) {
+                const float x = m.xn[(size_t) k * d_tot + i];
+                g[k][c][dd] = x * sigmoidf_(v);
+            }
+        }
+    }
+    __syncthreads();
+    if (t < UP_COLS && d0 + t < n) {
+        for (int k = 0; k < m.T; ++k) {
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) s += g[k][c][t];
+            m.a[k].mixed[d0 + t] = s / (float) HC;
+        }
+    }
+}
+
 // per device: the variant `fused_gr_check` chose (0 = not checked yet)
 std::atomic<int> g_variant[64];
 
@@ -688,12 +806,28 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             std::exit(1);
         }
     }
-    if (hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;
+    const auto& geo = basalt::core::active_geometry();
+    const int cur_n = (int) geo.n_embd;
+    const int cur_lr = (int) geo.hc_lr;
+    if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream)) return;
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
-    // v1, or the bitwise-equal v2 / v3 this card's check accepted
-    launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+    if (cur_n != N || cur_lr != LR) {
+        if (cur_n % 8 != 0 || cur_lr % 8 != 0) {
+            basalt::log::error("basalt", "fused_gr_read_multi: unsupported geometry (n_embd %d, hc_lr %d)", cur_n, cur_lr);
+            std::exit(1);
+        }
+        gr_norm_gen_kernel<<<(unsigned) n_tok, THREADS, 0, st>>>(m, cur_n);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        const int down_blocks = (cur_lr + WARPS - 1) / WARPS;
+        gr_down_gen_kernel<<<(unsigned) (down_blocks + 1), THREADS, 0, st>>>(m, cur_n, cur_lr);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        gr_up_gen_kernel<<<(unsigned) ((cur_n + UP_COLS - 1) / UP_COLS), THREADS, 0, st>>>(m, cur_n, cur_lr);
+    } else {
+        // v1, or the bitwise-equal v2 / v3 this card's check accepted
+        launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read_multi: %s", cudaGetErrorString(e));
@@ -702,7 +836,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
+    return hc == HC && ((n_embd == N && hc_lr == LR) || (n_embd % 8 == 0 && hc_lr % 8 == 0));
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
@@ -712,10 +846,21 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: invalid arguments");
         std::exit(1);
     }
-    if (hc8_gr_read_multi(&a, 1, N, HC, stream)) return;
+    const auto& geo = basalt::core::active_geometry();
+    const int cur_n = (int) geo.n_embd;
+    const int cur_lr = (int) geo.hc_lr;
+    if (hc8_gr_read_multi(&a, 1, cur_n, HC, stream)) return;
     cudaStream_t st = (cudaStream_t) stream;
-    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
-    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    if (cur_n == 2560 && cur_lr == 320) {
+        gr_down_kernel<2560, 320><<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
+        gr_up_kernel<2560, 320><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    } else if (cur_n == 2048 && cur_lr == 256) {
+        gr_down_kernel<2048, 256><<<(256 / WARPS) + 1, THREADS, 0, st>>>(a);
+        gr_up_kernel<2048, 256><<<2048 / UP_COLS, THREADS, 0, st>>>(a);
+    } else {
+        basalt::log::error("basalt", "fused_gr_read: unsupported geometry (n_embd %d, hc_lr %d)", cur_n, cur_lr);
+        std::exit(1);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
@@ -837,7 +982,10 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
                 m.T = T;
                 launch_multi(m, v + 1, st, nullptr, 0);
             }
-            if (T == 1) fused_gr_read(a[3][0], st);
+            if (T == 1) {
+                gr_down_kernel<2560, 320><<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a[3][0]);
+                gr_up_kernel<2560, 320><<<UP_BLOCKS, THREADS, 0, st>>>(a[3][0]);
+            }
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 why[0] = "a kernel of the check failed";
                 ok = false;
@@ -873,6 +1021,7 @@ int fused_gr_variant() {
 }
 
 void fused_gr_check() {
+    if (basalt::core::active_geometry().n_embd != N) return;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;

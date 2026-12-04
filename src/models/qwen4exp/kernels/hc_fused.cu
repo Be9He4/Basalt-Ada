@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
@@ -188,48 +189,84 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
+    (void) bar; (void) count;
+#endif
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+#else
+    (void) bar; (void) bytes;
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned done = 0;
     while (!done) {
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done) : "r"(smem_u32(bar)), "r"(ph) : "memory");
     }
+#else
+    (void) bar; (void) ph;
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
+#else
+    (void) bar;
+#endif
 }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) bar;
+#endif
 }
 // A 2D tensor copy (box of the map) at element coordinates (x, y) into shared memory, completing on bar.
 __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) bar;
+#endif
 }
 __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) z; (void) bar;
+#endif
 }
 __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(w), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) z; (void) w; (void) bar;
+#endif
 }
 __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 16-byte aligned, multiple of 16
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
     for (size_t o = 0; o < bytes; o += 65536) {
         const unsigned sz = (unsigned) (bytes - o < 65536 ? bytes - o : 65536);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    (void) p; (void) bytes;
+#endif
 }
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all
 template <bool DBG>
@@ -416,6 +453,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
     const CnRows w = cn_rows(a, d);
     if (w.q == nullptr) return false;
     const int warp = tid >> 5, lane = tid & 31;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (4 * warp >= w.nrows) {
         if (lane == 0) mbar_arrive(&bars[warp]);
         return true;
@@ -428,6 +466,25 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
         tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
         tma_2d(smem + CN_WB + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
     }
+#else
+    (void) bars; (void) tm;
+    if (4 * warp >= w.nrows) return true;
+    for (int r = 0; r < 4; ++r) {
+        const char* src_q = reinterpret_cast<const char*>(w.q + (size_t) (4 * warp + r) * D + w.hs * CN_W);
+        char* dst_q = smem + (4 * warp + r) * CN_W;
+        for (int c = lane; c < CN_W / 16; c += 32) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst_q + c * 16)), "l"(src_q + c * 16) : "memory");
+        }
+        if (lane < CN_SB / 16) {
+            const char* src_s = reinterpret_cast<const char*>(w.s + (size_t) (4 * warp + r) * (D / G8) + w.hs * (CN_W / G8));
+            char* dst_s = smem + CN_WB + warp * CN_SWT + r * CN_SB;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst_s + lane * 16)), "l"(src_s + lane * 16) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     return true;
 }
 // x of the half-stream for every token into shared memory as two planes per token ([T][2][CN_W / 8] float4: floats 0-3,
@@ -488,7 +545,13 @@ template <int T>
 __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp) {
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     mbar_wait(&bars[warp], ph);
+#else
+    (void) bars; (void) ph;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncwarp();
+#endif
     const int soff = CN_WB + warp * CN_SWT;
     const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF);
     float acc[4 * T];
@@ -628,6 +691,40 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
     tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
 }
 
+// Cooperative cp.async.cg equivalent of hc_up_tma for sm_80/sm_89 (all THREADS participate).
+__device__ void hc_up_cp(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
+    constexpr int NK = LR / 16;   // 20 16-byte k-chunks
+    for (int idx = tid; idx < NK * HC * UPCM_SL; idx += THREADS) {
+        const int k = idx / (HC * UPCM_SL);
+        const int slot = idx - k * (HC * UPCM_SL);
+        const int c = slot / UPCM_SL;
+        const int dd = slot - c * UPCM_SL;
+        char* dst = smem + k * UPCM_CH + slot * 16;
+        if (dd < sl.nc) {
+            const char* src = reinterpret_cast<const char*>(a.q_up + ((size_t) c * N + (sl.c0 + dd)) * LR + k * 16);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst)), "l"(src) : "memory");
+        } else {
+            *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+        }
+    }
+    for (int idx = tid; idx < HC * UPCM_SL * 2; idx += THREADS) {
+        const int slot = idx >> 1;
+        const int half16 = idx & 1;
+        const int c = slot / UPCM_SL;
+        const int dd = slot - c * UPCM_SL;
+        char* dst = reinterpret_cast<char*>(sc + slot * SU8) + half16 * 16;
+        if (dd < sl.nc) {
+            const char* src = reinterpret_cast<const char*>(a.s_up + ((size_t) c * N + (sl.c0 + dd)) * SU8) + half16 * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst)), "l"(src) : "memory");
+        } else {
+            *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+        }
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
 // Before the down items are done: R' for the slice and R' * w_norm.
 template <int T>
 __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
@@ -697,8 +794,8 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 #pragma unroll
     for (int s = 0; s < NG8; ++s) {
         uint32_t q[4];
-        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-            : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks) : "memory");
         float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};   // the group's hi and lo chains
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -974,8 +1071,11 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 
 template <int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) char smem[];
+#if __CUDA_ARCH__ >= 900
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
+#endif
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
     __shared__ __align__(8) uint64_t lbar;   // an up item's copy of the down items' sums
     __shared__ float s_ssp[MAXT * WARPS];   // the sums of squares per (token, warp)
@@ -988,10 +1088,12 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     const Items it(nb, L.nu, a.w_router != nullptr);
     stamp<DBG>(dbg, b, 0, tid);
     if (tid == 0) {
+#if __CUDA_ARCH__ >= 900
         mbar_init(&bars[0], 1);
         mbar_init(&bars[1], 1);
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
         mbar_init(&lbar, 1);
+#endif
         s_item = (int) atomicAdd(&sy->q.v, 1u);
         s_tag = *reinterpret_cast<const volatile unsigned*>(&sy->epoch.v) + 1u;   // the read's tag: its counter set's use count
     }
@@ -1009,7 +1111,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     if (L.early) pdl_launch_dependents();
     pdl_wait();
     stamp<DBG>(dbg, b, 1, tid);
-    unsigned up_ph = 0, rt_ph = 0, dn_ph = 0, lo_ph = 0;
+#if __CUDA_ARCH__ >= 900
+    unsigned up_ph = 0, rt_ph = 0;
+#endif
+    unsigned dn_ph = 0, lo_ph = 0;
     while (item < it.end) {
         if (item < it.up) {
             const int d = item;
@@ -1028,27 +1133,42 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const UpSlice sl = up_slice(item - it.up, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
+#if __CUDA_ARCH__ >= 900
             if (tid == 0) hc_up_tma(sl, smem, sc8, &tms[4], &bars[0]);   // ahead of R'
+#else
+            hc_up_cp(a, sl, tid, smem, sc8);
+#endif
             hc_up_pre<T>(a, sl, tid, smem);
             // the down items' sums by two bulk copies once they are done (after the slice's shared memory)
             const int lst_off = (((up_smem_bytes<T>(sl.nc) + 15) & ~15) + 127) & ~127;
+#if __CUDA_ARCH__ >= 900
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
+#else
+            const bool lst = false;
+#endif
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
             if (tid == 0) {
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 stamp<DBG>(dbg, b, 11, 0);
+#if __CUDA_ARCH__ >= 900
                 if (lst) {
                     asm volatile("fence.proxy.async;" ::: "memory");
                     mbar_expect_tx(&lbar, lst_p + lst_s);
                     bulk_g2s(lsm, L.cnp, lst_p, &lbar);
                     bulk_g2s(lsm + T * CN_HS * CN_ROWS, L.cns, lst_s, &lbar);
                 }
+#endif
             }
+#if __CUDA_ARCH__ >= 900
             mbar_wait(&bars[0], up_ph);
             stamp<DBG>(dbg, b, 10, tid);
             up_ph ^= 1u;
+#else
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            stamp<DBG>(dbg, b, 10, tid);
+#endif
             __syncthreads();
             stamp<DBG>(dbg, b, 2, tid);
             hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
@@ -1091,8 +1211,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
             char* const rt_p = smem + RT_MAX_ROWS * N * 2;
+            const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+#if __CUDA_ARCH__ >= 900
             if (tid == 0) {   // the rows into shared memory while the up slices run
-                const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
                 mbar_expect_tx(&bars[1], bytes + (sh ? N * 2 : 0));
                 bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
                 if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, N * 2, &bars[1]);
@@ -1100,6 +1221,27 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
             mbar_wait(&bars[1], rt_ph);
             rt_ph ^= 1u;
+#else
+            {
+                const unsigned n16 = bytes >> 4;
+                const char* src_r = reinterpret_cast<const char*>(a.w_router + (size_t) e0 * N);
+                for (unsigned q = (unsigned) tid; q < n16; q += THREADS) {
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"(smem_u32(smem + (q << 4))), "l"(src_r + ((size_t) q << 4)) : "memory");
+                }
+                if (sh) {
+                    const char* src_sh = reinterpret_cast<const char*>(a.w_gate_sh);
+                    for (unsigned q = (unsigned) tid; q < (unsigned) (N * 2 / 16); q += THREADS) {
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                     ::"r"(smem_u32(smem + bytes + (q << 4))), "l"(src_sh + ((size_t) q << 4)) : "memory");
+                    }
+                }
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+#endif
             stamp<DBG>(dbg, b, 4, tid);
             hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
                               tag, sh);
@@ -1140,6 +1282,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             __threadfence();
         }
     }
+#elif defined(__CUDA_ARCH__)
+    (void) L;
+    __trap();
+#endif
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1165,6 +1311,7 @@ namespace {
 struct DevInfo {
     std::atomic<bool> checked{false};
     bool ok = false;
+    int major = 0;
     int sms = 0;
     float* t10 = nullptr;                 // [NE] fixed logits for the top-10's dry run, then [sms][2 * KT] float scratch
     unsigned long long* lg = nullptr;     // [NSLOT][MAXT][NE] tagged router logits (zero: no tag)
@@ -1185,12 +1332,14 @@ const DevInfo& dev_info() {
     if (!d.checked.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_dev_mu);
         if (!d.checked.load(std::memory_order_relaxed)) {
-            int major = 0, sms = 0, optin = 0;
+            int major = 0, minor = 0, sms = 0, optin = 0;
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            d.major = major;
             d.sms = sms;
-            d.ok = major == 12 && optin >= SMEM + 1024 &&
+            d.ok = ((major == 8 && minor >= 9) || major >= 9) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
@@ -1407,7 +1556,10 @@ size_t hc8_bytes() {
     return g_hc8_bytes;
 }
 
-bool hc_fused_supported() { return dev_info().ok; }
+bool hc_fused_supported() {
+    const auto& g = basalt::core::active_geometry();
+    return dev_info().ok && g.n_embd == N && g.hc == HC && g.hc_lr == LR;
+}
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
@@ -1521,12 +1673,14 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     L.cnp = d.cn + (size_t) L.slot * CN_SLOT;
     L.cns = L.cnp + CN_PART;
     L.lg64 = d.lg + (size_t) L.slot * MAXT * NE;
-    CUtensorMap maps[6];
-    if (!cn_maps(L.a, maps)) {
-        basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
-        std::exit(1);
+    if (d.major >= 9) {
+        CUtensorMap maps[6];
+        if (!cn_maps(L.a, maps)) {
+            basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
+            std::exit(1);
+        }
+        std::memcpy(L.tm, maps, sizeof L.tm);
     }
-    std::memcpy(L.tm, maps, sizeof L.tm);
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);

@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -394,8 +395,14 @@ const DevInfo& dev_info() {
 bool built() { return true; }
 bool available() { return dev_info().cc >= 80; }
 // The fused prompt kernels run wherever they are available.
-bool enabled() { return available(); }
-bool requested() { return available(); }
+bool enabled() {
+    const auto& g = basalt::core::active_geometry();
+    return available() && g.n_embd == 2560 && g.n_ff == 640;
+}
+bool requested() {
+    const auto& g = basalt::core::active_geometry();
+    return available() && g.n_embd == 2560 && g.n_ff == 640;
+}
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
 size_t group_bytes(int64_t n, int n_expert) {   // + 64: moe_fused_iq.cu's v2 item counters, past the tiles

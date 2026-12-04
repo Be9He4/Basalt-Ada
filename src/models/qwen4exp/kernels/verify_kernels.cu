@@ -427,6 +427,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // the next layer's weights into L2 while the combine waits for the pool (only when the layer has entries off CUDA0)
     if (stop == nullptr || pf.n[0] == 0 || (int) blockIdx.x >= kLazyPfBlocks) return;
     if (threadIdx.y == 0) {
@@ -472,6 +473,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (!tier_wait(ld_acquire(stop))) break;
     }
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
+#else
+    (void) stop;
+    (void) stop_value;
+    (void) pf;
+#endif
 }
 
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)

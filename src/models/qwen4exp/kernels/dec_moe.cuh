@@ -869,9 +869,10 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     } else {
         const int warp = tid >> 5, lane = tid & 31, r = rb * 8 + warp;
         if (r >= L.n_embd) return;
+        const int hb = (int) (L.n_ff / 32);
         const uint8_t* wr = rows + (size_t) warp * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
@@ -879,7 +880,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 tail_scale<TD>(s1, sc);
                 if (lane == 0) s_out[(e - e0) * ROWS + warp] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
                 row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                 tail_scale<TD>(s2, sc);
@@ -887,7 +888,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
                 tail_scale<TD>(s, sc);
@@ -1062,13 +1063,13 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(13) X(14)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8)   // IQ3_S / IQ4_XS gate/up, Q8_0 down
+    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8)
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
@@ -1401,7 +1402,7 @@ constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL 
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
 // path below covers the same formats).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
 
 struct DmTmaShared {
@@ -1657,7 +1658,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};

@@ -532,7 +532,7 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             experts = S.Experts(model)
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        mtp = (S.MtpFromGguf(a.mtp_source, a.mtp_dense) if Path(a.mtp_source).is_file() else S.Mtp(a.mtp_source, a.mtp_dense)) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -646,7 +646,7 @@ def convert(a) -> None:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
                     import multiprocessing
-                    workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
+                    workers = max(1, min(getattr(a, "workers", 16), mtp.n_expert))
                     if workers > 1:
                         with multiprocessing.Pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)

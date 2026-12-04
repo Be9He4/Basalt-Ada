@@ -33,12 +33,12 @@
 
 namespace basalt::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+constexpr int MAX_N = 2560, H = 4, HISTORY = 9;
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
 }
-__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale, int N) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
@@ -65,13 +65,13 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
         gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
     }
 }
-__global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+__global__ void broadcast_kernel(const float* value, const float* gate, float* gated, int N, int D) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
-                                    const float* gated, float* conv, float* result) {
+                                    const float* gated, float* conv, float* result, int D) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float sum = 0;
@@ -95,7 +95,7 @@ __device__ float norm_warp_sum(float value) {
     return value;
 }
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                               float* __restrict__ output) {
+                               float* __restrict__ output, int N) {
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * N;
@@ -119,7 +119,7 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
     const float scale = rsqrtf(mean + NG_RMS_EPS);
     for (int col = tid; col < N; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
-__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T, int N, int D) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
@@ -127,7 +127,7 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T) {
+                                           float* hidden, const float* gated, int T, int D) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
@@ -144,7 +144,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
-__global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+__global__ void history_batch_kernel(float* history, const float* normalized, int T, int D) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h[HISTORY];
@@ -192,10 +192,10 @@ struct PleWinRows {
 // row (t, h): block (h, t) of 1024 threads
 __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int t) {
     __shared__ float sums[32];
-    __shared__ float kq[2][N];
+    __shared__ float kq[2][MAX_N];
     __shared__ float s_gate;
-    const int tid = threadIdx.x, n = a.n_cols;
-    const size_t row = size_t(t) * D + size_t(h) * N;
+    const int tid = threadIdx.x, n = a.n_cols, D = n * H;
+    const size_t row = size_t(t) * D + size_t(h) * n;
     const float weight = __fmaf_rn(2.0f, post_sigmoid(__fmaf_rn(a.inject[t * H + h], a.inv_hc, 0.0f)), 0.0f);
     float hid[3], kx[3], x[3];
 #pragma unroll
@@ -203,7 +203,7 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
         const int col = tid + j * 1024;
         hid[j] = 0.0f; kx[j] = 0.0f;
         if (col < n) {
-            hid[j] = __fmaf_rn(a.bo[size_t(t) * N + col], weight, a.R[row + col]);
+            hid[j] = __fmaf_rn(a.bo[size_t(t) * n + col], weight, a.R[row + col]);
             a.R[row + col] = hid[j];
             kx[j] = a.key[row + col];
         }
@@ -212,13 +212,13 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int col = tid + j * 1024;
-        if (col < n) kq[0][col] = scale * kx[j] * a.norm_key[size_t(h) * N + col];
+        if (col < n) kq[0][col] = scale * kx[j] * a.norm_key[size_t(h) * n + col];
     }
     scale = win_rms_scale(hid, n, a.epsilon, sums);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int col = tid + j * 1024;
-        if (col < n) kq[1][col] = scale * hid[j] * a.norm_query[size_t(h) * N + col];
+        if (col < n) kq[1][col] = scale * hid[j] * a.norm_query[size_t(h) * n + col];
     }
     __syncthreads();
     if (tid < 512) {   // gate_kernel's 512 threads
@@ -226,7 +226,7 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int d = tid + j * 512;
-            const float p = d < N ? __fmul_rn(kq[0][d], kq[1][d]) : 0.0f;
+            const float p = d < n ? __fmul_rn(kq[0][d], kq[1][d]) : 0.0f;
             s8[j] += p;
         }
         float sum = 0;
@@ -253,7 +253,7 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
         const int col = tid + j * 1024;
         x[j] = 0.0f;
         if (col < n) {
-            x[j] = __fmul_rn(a.value[size_t(t) * N + col], gate);
+            x[j] = __fmul_rn(a.value[size_t(t) * n + col], gate);
             a.gated[row + col] = x[j];
         }
     }
@@ -261,13 +261,13 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int col = tid + j * 1024;
-        if (col < n) a.normalized[row + col] = scale * x[j] * a.norm_conv[size_t(h) * N + col];
+        if (col < n) a.normalized[row + col] = scale * x[j] * a.norm_conv[size_t(h) * n + col];
     }
 }
 __global__ void __launch_bounds__(1024) ple_win_rows_kernel(PleWinRows a) { ple_win_rows_dev(a, blockIdx.x, blockIdx.y); }
 // channel c: the T rows' conv and residual in order, each row's advanced history copied out, the last kept
 __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, const float* normalized,
-                                                 const uint16_t* weights, float* history, float* snap, int T, int c) {
+                                                 const uint16_t* weights, float* history, float* snap, int T, int c, int D) {
     if (c >= D) return;
     float hist[HISTORY], wk[4];
 #pragma unroll
@@ -298,20 +298,20 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = last[r];
 }
 __global__ void __launch_bounds__(128) ple_win_conv_kernel(float* R, const float* gated, const float* normalized,
-                                                          const uint16_t* weights, float* history, float* snap, int T) {
-    ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
+                                                          const uint16_t* weights, float* history, float* snap, int T, int D) {
+    ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x, D);
 }
 
 // the rows are segments of different sequences: a segment's first row runs its rows' conv in order over the history
 // held at that row, the others are idle
 __global__ void __launch_bounds__(128) ple_win_conv_seg_kernel(float* R, const float* gated, const float* normalized,
                                                               const uint16_t* weights, float* history, float* snap,
-                                                              const SegRow* __restrict__ rows) {
+                                                              const SegRow* __restrict__ rows, int D) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t t = r.row0;
     ple_win_conv_dev(R + t * D, gated + t * D, normalized + t * D, weights, history + t * HISTORY * D,
-                     snap + t * HISTORY * D, r.n, blockIdx.x * blockDim.x + threadIdx.x);
+                     snap + t * HISTORY * D, r.n, blockIdx.x * blockDim.x + threadIdx.x, D);
 }
 
 struct Span { const void* p; size_t bytes; size_t alignment; };
@@ -334,11 +334,12 @@ void native_ple_postops(const float* projected_key, const float* hidden,
                         const float* value, const float* history,
                         const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
     if (!stream) throw std::invalid_argument("native PLE postops require an explicit stream");
-    const Span inputs[] = {{projected_key,D*4,4}, {hidden,D*4,4}, {value,N*4,4},
-        {history,HISTORY*D*4,4}, {w.norm_key,D*4,4}, {w.norm_query,D*4,4},
-        {w.norm_conv,D*4,4}, {w.conv1d_f16,4*D*2,2}};
-    const Span outputs[] = {{b.key,D*4,4}, {b.query,D*4,4}, {b.gate,H*4,4},
-        {b.gated,D*4,4}, {b.normalized,D*4,4}, {b.conv,D*4,4}, {b.result,D*4,4}};
+    const int N = ple_n_embd(), D = ple_hc_dim();
+    const Span inputs[] = {{projected_key,(size_t)D*4,4}, {hidden,(size_t)D*4,4}, {value,(size_t)N*4,4},
+        {history,(size_t)HISTORY*D*4,4}, {w.norm_key,(size_t)D*4,4}, {w.norm_query,(size_t)D*4,4},
+        {w.norm_conv,(size_t)D*4,4}, {w.conv1d_f16,(size_t)4*D*2,2}};
+    const Span outputs[] = {{b.key,(size_t)D*4,4}, {b.query,(size_t)D*4,4}, {b.gate,(size_t)H*4,4},
+        {b.gated,(size_t)D*4,4}, {b.normalized,(size_t)D*4,4}, {b.conv,(size_t)D*4,4}, {b.result,(size_t)D*4,4}};
     for (const auto& span : inputs) validate(span);
     for (const auto& span : outputs) validate(span);
     for (size_t i = 0; i < 7; ++i) {
@@ -352,11 +353,11 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<cudaStream_t>(stream);
-    gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
-    broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
+    gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)),N);
+    broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated,N,D);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
-    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
+    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result,D);
     launch_check();
 }
 
@@ -364,6 +365,7 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     if (!stream || a.T <= 0 || !a.R || !a.block_out || !a.inject || !a.key || !a.value || !a.history || !a.hist_snap ||
         !a.scratch || !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
         throw std::invalid_argument("native PLE window: null input or empty window");
+    const int N = ple_n_embd(), D = ple_hc_dim();
     auto st = static_cast<cudaStream_t>(stream);
     PleWinRows r;
     r.R = a.R; r.bo = a.block_out; r.inject = a.inject; r.key = a.key; r.value = a.value;
@@ -373,9 +375,9 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     ple_win_rows_kernel<<<dim3(H, unsigned(a.T)), 1024, 0, st>>>(r);
     if (a.segs)
         ple_win_conv_seg_kernel<<<dim3(D / 128, unsigned(a.T)), 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16,
-                                                                              a.history, a.hist_snap, a.segs);
+                                                                              a.history, a.hist_snap, a.segs, D);
     else
-        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T);
+        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T, D);
     launch_check();
 }
 
@@ -383,16 +385,17 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
                               float* query_norm, float* gated, float* gate, int T, void* stream) {
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate)
         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
+    const int N = ple_n_embd(), D = ple_hc_dim();
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
-    history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
+    rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N);
+    rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)), N);
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T, N, D);
+    rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, D);
+    history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, D);
     launch_check();
 }
 } // namespace basalt::kernels

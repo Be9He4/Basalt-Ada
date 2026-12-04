@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "../meta.hpp"
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
@@ -44,13 +45,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
             if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
             else {
-                basalt::log::info("basalt generate", "no expert profile for %s", key.empty() ? "this model" : key.c_str());
-                if (o.resident_cpu_experts) {
-                    basalt::log::error("basalt generate", "expert profile not found: %s; ship data/profiles with the engine "
-                                       "(or pass --mmap-experts without --resident-experts)",
-                                       key.empty() ? "the model names no architecture or layer and expert counts" : prof.c_str());
-                    return 2;
-                }
+                basalt::log::info("basalt generate", "no expert profile for %s; using uniform round-robin initial placement",
+                                  key.empty() ? "this model" : key.c_str());
             }
         }
         // the 8-bit hyper-connection copies
@@ -173,7 +169,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
     // windows only (--spec) and its dense projections, head and embedding come from the source tensors.
     {
-        const basalt::core::ModelGeometry g0;
+        basalt::core::ModelGeometry g0;
+        try {
+            basalt::GgufFile model_gguf(o.native_shards.front());
+            g0 = basalt::models::qwen4exp::geometry_from_gguf(model_gguf);
+            basalt::core::set_active_geometry(g0);
+        } catch (const std::exception& e) {
+            return fatal_start_error(std::string("reading geometry: ") + e.what());
+        }
         std::vector<uint8_t> text;
         bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err) &&
                          basalt::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,

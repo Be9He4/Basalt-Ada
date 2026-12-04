@@ -88,7 +88,9 @@ public:
 
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
     /// computes the rows of its own); before init, which sizes the buffers by it.
-    static constexpr int64_t kStreamAllMinDefault = 6144;
+    /// At T >= 1024 with top-10 of 512 experts (>=10,240 routes), >99.99% of experts are routed, so continuous
+    /// cross-layer streaming + fused int8 MoE wins over per-layer synchronized MMQ staging.
+    static constexpr int64_t kStreamAllMinDefault = 1024;
     static void set_stream_all_min(int64_t tokens);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at

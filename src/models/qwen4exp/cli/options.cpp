@@ -40,7 +40,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.prefill_auto_max = 32768;
         o.prefill_chunk = o.prefill_auto_max;
     }
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
+    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
@@ -58,10 +58,6 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 
 std::optional<int> prepare_input_options(Options& o) {
     bool have_tokens = !o.tokens.empty();
-    if (o.prefill_auto && o.expert_profile.empty()) {
-        o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
-        o.prefill_chunk = 2048;
-    }
     if (!have_tokens && o.serve) {   // requests bring their own tokens
         o.tokens = {o.turn_token};
         o.max_new = 1;

@@ -505,6 +505,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         STP(tid == 0, ST_O_DONE);
     }
 #undef STP
+#elif defined(__CUDA_ARCH__)
+    (void) p;
+    __trap();
 #endif
 }
 
@@ -576,10 +579,15 @@ void mid_chain_init() {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+#if BASALT_CUDA_CC >= 90
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
         basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
+#else
+    basalt::log::info("basalt", "mid_chain: sm_90+ TMA only (%d SMs, %d B optin smem); using hc_fused + dense_tc on sm_89", sms, optin);
+    return;
+#endif
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
