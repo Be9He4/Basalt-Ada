@@ -343,12 +343,24 @@ private:
     std::vector<int32_t> prof_rank{};
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    static constexpr int kAdaptBounce = 32;
+    static constexpr int kMaxSsdSwaps = 24;
+    static constexpr int kMaxRamPromos = 4;
+    struct XSwap {
+        int32_t layer, in, out, lout, slot;
+        uint64_t off;
+        bool xchg, promo, p2p;
+        int32_t evict_l = -1, evict_e = -1;
+        int16_t bounce_slot = -1;
+    };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
+    uint8_t* adapt_bounce{};
+    int adapt_bounce_cap{};
+    size_t adapt_bounce_stride{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
     int64_t xq_noplace{};

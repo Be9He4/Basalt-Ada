@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -39,6 +40,14 @@ bool MtpDrafter::is_hc8_matrix(const Tensor& t) {
            t.name.find("input_mix_weight_") != std::string::npos && (uint64_t) t.rows * (uint64_t) t.cols * 2 == t.bytes;
 }
 
+int MtpDrafter::vram_slots_for_device(int64_t n_expert) {
+    if (n_expert != 512) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && total_b > 0 && total_b <= (16ull << 30))
+        return kMtpVramSlots;
+    return 0;
+}
+
 bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err) {
     uint64_t dense = files.dense.size();
     if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
@@ -51,7 +60,12 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+    const uint64_t blob = g.s2_blob_bytes();
+    const int64_t ne = files.experts.size() >= blob
+                           ? (int64_t) (files.experts.size() / blob)
+                           : g.n_expert;
+    const int slots = vram_slots_for_device(ne);
+    out = dense + (uint64_t) (slots > 0 ? slots : ne) * blob;
     return true;
 }
 

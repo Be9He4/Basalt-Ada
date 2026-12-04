@@ -44,15 +44,24 @@ class Qwen4Exp(Arch):
 
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
-        lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
+        glic = (kv.get("general.license") or "").strip()
+        if glic and glic.lower() == "apache-2.0":
+            lic = {"name": "Apache-2.0"}
+        else:
+            lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
         if kv.get("general.quantized_by"):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
-        # the quant comes from the file name; without a tag the name carries none rather than a guessed one
-        return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
+        stem = gguf_stem(first_gguf)
+        tag = re.search(r"flash-next[-.](.+)$", stem, re.I)
+        if tag:
+            return f"Qwen3.8-Flash-Next {tag.group(1)}"
+        gname = (kv.get("general.name") or "").strip()
+        if gname and stem.lower().startswith(gname.lower() + "-"):
+            return f"{gname} {stem[len(gname) + 1:]}"
+        return gname or "Qwen3.8-Flash-Next"
 
 
 register(Qwen4Exp())

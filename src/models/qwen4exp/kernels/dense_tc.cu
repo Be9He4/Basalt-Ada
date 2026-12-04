@@ -60,7 +60,7 @@ __host__ __device__ constexpr int one_row_stride(int row_bytes) {
 __device__ __align__(4) int8_t dtc_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                                 1,    13,   25,  38,  53,  69,  89,  113};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
@@ -352,7 +352,7 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned
 template<int TYPE, int S, int MT, int KS>
 __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
@@ -456,7 +456,7 @@ template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -742,7 +742,7 @@ __host__ __device__ constexpr int pair_sb(int type) {
     if constexpr (LQ) return sb_bytes_lq(type);
     else return sb_bytes(type);
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template<int TYPE>
 __device__ __forceinline__ void pair_terms(float (&acc)[4], const uint8_t* rowA, const uint8_t* rowB, int wp, int hb,
                                            int n, int g, int t, const uint8_t* __restrict__ x, int nb32, int nchunk,
@@ -843,6 +843,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
     if (m0.type == 21 || m1.type == 21)
         for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto issue = [&](int i) {
         const int tile = blk + i * nblk;
         const bool second = tile >= nt0;
@@ -863,6 +864,29 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
     }
+#else
+    (void) bar;
+    auto issue = [&](int i) {
+        const int tile = blk + i * nblk;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int lt = second ? tile - nt0 : tile;
+        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+        const int rows = min(16, m.n_out - lt * 16);
+        const uint32_t n16 = (uint32_t) ((rows * row_bytes + 15) & ~15) >> 4;
+        uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
+        const uint8_t* src = m.w + (size_t) lt * 16 * row_bytes;
+        for (uint32_t q = (uint32_t) tid; q < n16; q += 256u) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"((uint32_t) __cvta_generic_to_shared(dst + (q << 4))),
+                          "l"(src + ((size_t) q << 4)) : "memory");
+        }
+    };
+    if (0 < mine) issue(0);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    if (1 < mine) issue(1);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     __syncthreads();
     pdl_wait();
     XFrag xs[3];
@@ -877,6 +901,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const PairMat& m = second ? m1 : m0;
         const int row0 = (second ? tile - nt0 : tile) * 16;
         const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         {
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
@@ -885,6 +910,10 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
             } while (!done);
         }
+#else
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncthreads();
+#endif
         const uint8_t* slot = slots + (size_t) (i & 1) * slot_bytes;
         const uint8_t* rowA = slot + g * row_bytes;
         const uint8_t* rowB = slot + (g + 8) * row_bytes;
@@ -936,10 +965,15 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (tid == 0 && i + 2 < mine) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             issue(i + 2);
         }
+#else
+        if (i + 2 < mine) issue(i + 2);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
         if (tid < 16 * kMaxCols) {
             const int row = tid / kMaxCols, col = tid % kMaxCols;
             if (col < ncols && row0 + row < m.n_out) {
@@ -952,13 +986,16 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         }
         if (!DB) __syncthreads();   // the sums are read (DB: the next tile writes the other buffer)
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 #endif
 
 template<bool XR, bool DB, bool LQ>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                             int n_in, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -1085,19 +1122,23 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+#if BASALT_CUDA_CC >= 90
     const bool aligned = ((uintptr_t) w & 15) == 0;
     if (one_ok<TYPE>(w, n_in, n_out)) {
         launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
         return;
     }
+#endif
     if constexpr (TYPE == 21) {
         basalt::log::error("basalt", "dense_tc: IQ3_S n_in %d n_out %d needs the one-tile path", n_in, n_out);
         std::exit(1);
     } else {
+#if BASALT_CUDA_CC >= 90
     if (aligned && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) {
         launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
         return;
     }
+#endif
     const bool few = (n_out + 15) / 16 < sm_count();
     if (n_in % 1024 == 0 && few) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
     else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
@@ -1109,20 +1150,39 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
+#if BASALT_CUDA_CC >= 80
     return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
+#else
+    (void) t; (void) n_in;
+    return false;
+#endif
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
+#if BASALT_CUDA_CC >= 90
     if (t == 21) return n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
+#elif BASALT_CUDA_CC >= 80
+    (void) n_out; (void) w;
+    return t != 21 && dense_tc_supported(t, n_in);
+#else
+    (void) t; (void) n_in; (void) n_out; (void) w;
+    return false;
+#endif
 }
 
 bool dense_tc_type_on(int t) noexcept {
+#if BASALT_CUDA_CC >= 80
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
+#else
+    (void) t;
+    return false;
+#endif
 }
 
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if BASALT_CUDA_CC >= 80
     if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out, ncols);
@@ -1144,17 +1204,28 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#else
+    (void) type; (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    basalt::log::error("basalt", "dense_tc: not supported on this CUDA architecture");
+    std::exit(1);
+#endif
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+#if BASALT_CUDA_CC >= 80
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
+#else
+    (void) t0; (void) t1; (void) n_in;
+    return false;
+#endif
 }
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+#if BASALT_CUDA_CC >= 80
     if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
@@ -1198,16 +1269,32 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#else
+    (void) t0; (void) w0; (void) y0; (void) n_out0; (void) t1; (void) w1; (void) y1; (void) n_out1;
+    (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
+    basalt::log::error("basalt", "dense_tc_pair: not supported on this CUDA architecture");
+    std::exit(1);
+#endif
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
+#if BASALT_CUDA_CC >= 90
     if (((uintptr_t) w & 15) != 0 || bytes < 16) return;
     launch_pdl(dense_tc_l2_kernel, dim3(16), dim3(32), 0, (cudaStream_t) stream, (const uint8_t*) w, bytes);
+#else
+    (void) w; (void) bytes; (void) stream;
+#endif
 }
 
 int dense_tc_pair_mask() { return g_pair; }
 
-int dense_tc_mask() { return 29; }   // DEC_DTC 1 | 4 | 8 | 16 (see src/core/verify/)
+int dense_tc_mask() {
+#if BASALT_CUDA_CC >= 80
+    return 29;   // DEC_DTC 1 | 4 | 8 | 16 (see src/core/verify/)
+#else
+    return 0;
+#endif
+}
 
 #endif
 }  // namespace basalt::kernels

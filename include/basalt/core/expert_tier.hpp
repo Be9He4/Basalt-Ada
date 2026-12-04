@@ -49,6 +49,7 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        int up_type = -1;         ///< up rows' ggml type (-1: same as gu_type)
     };
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals

@@ -289,6 +289,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
+    if (avx2 && !soft && f.swiglu_limit <= 0.f && f.tail == 0 && f.gu_type == GGML_TYPE_Q6_K && nt >= 2) {
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1);
+        return;
+    }
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
@@ -339,6 +343,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
+    if (cpu_avx2_ok() && !f.tail && f.d_type == GGML_TYPE_Q6_K && nt >= 2) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     for (int r = r0; r < r1; ++r) {

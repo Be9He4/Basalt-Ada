@@ -13,8 +13,9 @@ namespace basalt::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 320, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t HC = 4;
+extern int64_t N, D, LR, K, NE, FF, NH, QDIM, C, ZV, HV;
+void sync_geometry(const core::ModelGeometry& g);
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
@@ -45,6 +46,7 @@ bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+    if ((int64_t) T < 8192) return std::min(g_ring_depth, 128);
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }

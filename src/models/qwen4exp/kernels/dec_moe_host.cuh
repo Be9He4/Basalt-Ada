@@ -46,8 +46,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
 #undef DM_OK
         default: break;
     }
-    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    return (tg || t1) && td && (t1 || gu2_usable(L)) && L.n_ff == 640 && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
+    return (tg || t1) && td && (t1 || gu2_usable(L)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
 
@@ -65,7 +65,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
-    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
+    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
         const int nb = std::max(1, std::min(items, resident)) + (a.ring_on ? 1 : 0);
@@ -82,6 +82,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     switch (L.gu_type) {
         case 8:  go(dm_glue_gu1_kernel<8>, dm_glue1_blocks<8>()); break;
         case 40: go(dm_glue_gu1_kernel<40>, dm_glue1_blocks<40>()); break;
+        case 12: go(dm_glue_gu1_kernel<12>, dm_glue1_blocks<12>()); break;
         case 13: go(dm_glue_gu1_kernel<13>, dm_glue1_blocks<13>()); break;
         case 14: go(dm_glue_gu1_kernel<14>, dm_glue1_blocks<14>()); break;
         case 16: go(dm_glue_gu_kernel<16>, dm_glue_blocks<16>()); break;
@@ -282,7 +283,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    return pair && gu && d && (n_ff == 640 || n_ff == 512) && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
 static const void* dm_peer_fn(bool q2, bool mix = false) {
@@ -427,7 +428,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         check("dec_moe_vram");
         return;
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
+#if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA path is built on sm_90+ only
     if (kind == 1) {
         if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
             (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||

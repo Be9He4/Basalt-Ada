@@ -84,7 +84,19 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t l = LE; l <= g.n_layers; ++l) {
             seq_start[(size_t) l] = seq.size();
         }
-        m.stager->start(std::move(js));
+        std::function<bool(int32_t, int32_t)> skip_cb;
+        if (route_snapshot.counts != nullptr) {
+            int32_t ready_l = -1;
+            skip_cb = [this, ready_l](int32_t layer, int32_t expert) mutable -> bool {
+                if (layer > ready_l) {
+                    if (layer > route_snapshot.recorded.load(std::memory_order_acquire)) return false;
+                    if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return false;
+                    ready_l = layer;
+                }
+                return route_snapshot.counts[(size_t) layer * (size_t) g.n_expert + (size_t) expert] == 0;
+            };
+        }
+        m.stager->start(std::move(js), std::move(skip_cb));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
@@ -109,6 +121,7 @@ bool Prefill::Run::Chunk::start_stream() {
                     });
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                bool did_copy = !skip;
                 if (!skip) {
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
@@ -119,15 +132,20 @@ bool Prefill::Run::Chunk::start_stream() {
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                        m.stager->issued_one(en.job, m.copy);
+                        if (hb != nullptr) {
+                            cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                            m.stager->issued_one(en.job, m.copy);
+                        } else {
+                            m.stager->skipped_one(en.job);
+                            did_copy = false;
+                        }
                     }
                 }
                 // Preserve the ring dependency even when routing proves the copy is unnecessary.
                 cudaEventRecord(m.copied[sl], m.copy);
                 m.stage_live[sl] = true;
                 iss_ms += ms_since(th);
-                if (!skip) ++iss_streamed;
+                if (did_copy) ++iss_streamed;
                 a_issued.store(idx + 1, std::memory_order_release);
             }
         });

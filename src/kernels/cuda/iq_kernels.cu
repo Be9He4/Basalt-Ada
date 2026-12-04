@@ -3033,7 +3033,7 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
 }
 
 // the types dq_dispatch dequantizes; every host entry point accepts them for every role, and a down-only format
-// (e.g. IQ4_NL, Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
+// (e.g. Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 46;
@@ -3216,6 +3216,57 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         }
         native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+}
+
+// Computes either gate (IsUp=false, at +0 with L.gu_row) or up (IsUp=true, at +L.up_off with L.up_row) for mixed layers.
+template<int T, bool IsUp>
+__global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                              const int32_t* __restrict__ grp_start,
+                                                              const int32_t* __restrict__ n_groups,
+                                                              const int32_t* __restrict__ ent_tok,
+                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                              float* __restrict__ dst) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<T, kStageIqGrid<T>>::value];
+    const uint32_t* s_grid = stage_iq_grid<T, kStageIqGrid<T>>(s_grid_buf, threadIdx.x, 256);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * GU_ROWS + warp;
+    if (r >= L.n_ff) return;
+    const size_t row_bytes = IsUp ? L.up_row : L.gu_row;
+    const size_t w_off = (IsUp ? L.up_off : 0) + (size_t) r * row_bytes;
+    const int nb = (int) (L.n_embd / Fmt<T>::qk), xb = (int) (L.n_embd / 32);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        [[maybe_unused]] const float sc = expert_out_scale<T>(grp_ptr[g], L, IsUp ? 1 : 0);
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = { ent_tok[e] * xb };
+                float s1[1];
+                row_dot_multi<T, 1, true, kStageIqGrid<T>>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+                tail_scale<T>(s1, sc);
+                if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+            } else if (n == 2) {
+                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                float s2[2];
+                row_dot_multi<T, 2, true, kStageIqGrid<T>>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+                tail_scale<T>(s2, sc);
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+            } else {
+                int off[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                float s[GRP_NC];
+                row_dot_multi<T, GRP_NC, false, kStageIqGrid<T>>(wr, xq, off, n, nb, lane, s, s_grid);
+                tail_scale<T>(s, sc);
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
+            }
+        }
+    }
 }
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
@@ -3459,13 +3510,8 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
-    bool mix = up_type < 0 || up_type == gu_type;
-    switch (gu_type * 100 + up_type) {
-#define MIX_OK(TG, TU) case TG * 100 + TU: mix = true; break;
-        GU_MIX(MIX_OK)
-#undef MIX_OK
-        default: break;
-    }
+    const int qu = (up_type < 0 || up_type == gu_type) ? qg : gu_qk(up_type);
+    const bool mix = up_type < 0 || up_type == gu_type || (qu > 0 && is_iq(up_type) && n_embd % qu == 0);
     return mix && qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
@@ -3642,19 +3688,32 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
-    if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
-        if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
-            basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
-                               L.gu_type, L.up_type);
-            std::exit(1);
-        }
-        const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
-        switch (L.gu_type * 100 + L.up_type) {
+    if (L.up_type != L.gu_type) {
+        bool fused_mix = false;
+        if (!v1 && g_gu2 && !g_old_kernels && gu2_usable(L)) {
+            const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
+            switch (L.gu_type * 100 + L.up_type) {
 #define GU_MIX_CASE(TG, TU) case TG * 100 + TU: \
-            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            GU_MIX(GU_MIX_CASE)
+                native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); fused_mix = true; break;
+                GU_MIX(GU_MIX_CASE)
 #undef GU_MIX_CASE
-            default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
+                default: break;
+            }
+        }
+        if (!fused_mix) {
+            const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), ggu.y);
+            switch (L.gu_type) {
+#define GU_H0(T) case T: native_gu_half_kernel<T, false><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate); break;
+                GU_FMTS(GU_H0)
+#undef GU_H0
+                default: basalt::log::error("basalt", "native_expert_grouped: gate %d", L.gu_type); std::exit(1);
+            }
+            switch (L.up_type) {
+#define GU_H1(T) case T: native_gu_half_kernel<T, true><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, up); break;
+                GU_FMTS(GU_H1)
+#undef GU_H1
+                default: basalt::log::error("basalt", "native_expert_grouped: up %d", L.up_type); std::exit(1);
+            }
         }
 #if BASALT_CUDA_CC >= 90
     } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&

@@ -117,6 +117,10 @@ bool Verifier::dm_stage_places(std::string& err) {
     if (d == nullptr || d->stage_src == nullptr) return true;
     const uint64_t gen = warm_src_->places_generation();
     if (gen == d->stage_gen) return true;
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("verify: the staged share's sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     const ModelGeometry& g = *g_;
     const int64_t LE = g.n_layers * g.n_expert;
     bool changed = false;

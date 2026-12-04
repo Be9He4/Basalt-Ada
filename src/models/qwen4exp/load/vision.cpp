@@ -18,7 +18,7 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     basalt::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     {
@@ -106,7 +106,7 @@ int vision(Context& context) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        ss.ple.consts = basalt::kernels::ple_consts_from_gguf(o.native_shards.front());
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -114,7 +114,7 @@ int vision(Context& context) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ple_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;

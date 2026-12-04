@@ -81,6 +81,19 @@ alignas(32) const uint8_t k_shuffle[256] = {
     14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
 inline __m256i get_scale_shuffle_k4(int i) { return _mm256_loadu_si256((const __m256i*) k_shuffle + i); }
 
+inline __m128i get_scale_shuffle_k6(int i) {
+    alignas(16) static const uint8_t k_shuffle_k6[128] = {
+         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+         6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+        12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+        14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15};
+    return _mm_loadu_si128((const __m128i*) k_shuffle_k6 + i);
+}
+
 // ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__)
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
@@ -188,9 +201,72 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
     for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__)
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m256i m2 = _mm256_set1_epi8(3);
+    const __m256i m32s = _mm256_set1_epi8(32);
+    __m256 acc[MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float xd = h2f(x[i].d);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        __m256i sumi[MAXT];
+        for (int t = 0; t < nt; ++t) sumi[t] = _mm256_setzero_si256();
+        int is = 0;
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i sc_0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle_k6(is + 0)));
+            const __m256i sc_1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle_k6(is + 1)));
+            const __m256i sc_2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle_k6(is + 2)));
+            const __m256i sc_3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle_k6(is + 3)));
+            is += 4;
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) qh); qh += 32;
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m2), 4);
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 2), m2), 4);
+            const __m256i q4h_2 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 4), m2), 4);
+            const __m256i q4h_3 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 6), m2), 4);
+            const __m256i q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m4), q4h_0);
+            const __m256i q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m4), q4h_1);
+            const __m256i q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m4), q4h_2);
+            const __m256i q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m4), q4h_3);
+            for (int t = 0; t < nt; ++t) {
+                const int8_t* q8 = ((const block_q8_K*) act[t])[i].qs + j * 128;
+                const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (q8 + 0));
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (q8 + 64));
+                const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (q8 + 96));
+                const __m256i q8s_0 = _mm256_maddubs_epi16(m32s, q8_0);
+                const __m256i q8s_1 = _mm256_maddubs_epi16(m32s, q8_1);
+                const __m256i q8s_2 = _mm256_maddubs_epi16(m32s, q8_2);
+                const __m256i q8s_3 = _mm256_maddubs_epi16(m32s, q8_3);
+                __m256i p16_0 = _mm256_sub_epi16(_mm256_maddubs_epi16(q4_0, q8_0), q8s_0);
+                __m256i p16_1 = _mm256_sub_epi16(_mm256_maddubs_epi16(q4_1, q8_1), q8s_1);
+                __m256i p16_2 = _mm256_sub_epi16(_mm256_maddubs_epi16(q4_2, q8_2), q8s_2);
+                __m256i p16_3 = _mm256_sub_epi16(_mm256_maddubs_epi16(q4_3, q8_3), q8s_3);
+                p16_0 = _mm256_madd_epi16(sc_0, p16_0);
+                p16_1 = _mm256_madd_epi16(sc_1, p16_1);
+                p16_2 = _mm256_madd_epi16(sc_2, p16_2);
+                p16_3 = _mm256_madd_epi16(sc_3, p16_3);
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p16_0, p16_1));
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p16_2, p16_3));
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const float d = ((const block_q8_K*) act[t])[i].d * xd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case 14: q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 7: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;
@@ -199,7 +275,7 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 }  // namespace
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
     // each row is read once for all `nt` (<= 8) tokens: the router (2.6 MB per layer) streams once per prediction

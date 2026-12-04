@@ -3250,6 +3250,26 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_a_periodic_phrase_loop_in_thinking_wraps_up(self):
+        phrase = "center 00 "  # 10 bytes = 10 ByteTokenizer tokens (period 10)
+        self.engine.THOUGHT = "Let me see. " + phrase * 30
+        self.engine.ANSWER = phrase * 30
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
+        self.assertEqual(msg["content"], phrase * 30)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(len(self.engine.prompts), 2)
+
+        # Disabled when thinking_loop_tokens = 0
+        self.svc.thinking_loop_tokens = 0
+        self.engine.prompts.clear()
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 1)
+
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""
         self.svc.answer_room = 0

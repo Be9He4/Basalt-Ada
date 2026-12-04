@@ -573,15 +573,21 @@ void check(const char* what) {
 
 }  // namespace
 
+static int g_gdn_hv = 48;
+
+void gdn_prompt_set_v_heads(int v_heads) { g_gdn_hv = (v_heads == 32 || v_heads == 48) ? v_heads : 48; }
+int gdn_prompt_v_heads() { return g_gdn_hv; }
+
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
     return state == S && k_heads == HK && (v_heads == 32 || v_heads == 48) && conv_taps == 4;
 }
 
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream,
                int h_v) {
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
     if (T > 0) {
-        const unsigned grid = (unsigned) ((T * h_v + 255) / 256);
-        if (h_v == 32)
+        const unsigned grid = (unsigned) ((T * hv + 255) / 256);
+        if (hv == 32)
             gdn_gates_kernel<32><<<grid, 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
         else
             gdn_gates_kernel<48><<<grid, 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
@@ -603,8 +609,9 @@ void conv_impl(float* history, const In* qkv, const float* conv_w, In* h, int64_
 }
 
 uint64_t gdn_work_bytes(int64_t T, int h_v) {
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
     const int64_t chunks = (T + CK - 1) / CK;
-    return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) h_v * sizeof(Control));
+    return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) hv * sizeof(Control));
 }
 
 namespace {
@@ -648,11 +655,13 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
 }  // namespace
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, void* stream, int h_v) {
-    if (h_v == 32) conv_impl<float, 32>(history, qkv, conv_w, h, T, stream);
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
+    if (hv == 32) conv_impl<float, 32>(history, qkv, conv_w, h, T, stream);
     else conv_impl<float, 48>(history, qkv, conv_w, h, T, stream);
 }
 void gdn_conv(float* history, const uint16_t* qkv, const float* conv_w, uint16_t* h, int64_t T, void* stream, int h_v) {
-    if (h_v == 32)
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
+    if (hv == 32)
         conv_impl<__nv_bfloat16, 32>(history, reinterpret_cast<const __nv_bfloat16*>(qkv), conv_w,
                                      reinterpret_cast<__nv_bfloat16*>(h), T, stream);
     else
@@ -663,13 +672,15 @@ void gdn_conv(float* history, const uint16_t* qkv, const float* conv_w, uint16_t
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
                     GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int h_v) {
-    if (h_v == 32) recurrence_impl<float, 32>(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale);
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
+    if (hv == 32) recurrence_impl<float, 32>(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale);
     else recurrence_impl<float, 48>(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale);
 }
 void gdn_recurrence_bf16(float* state, const uint16_t* h, const float* gate, const float* beta, const uint16_t* z,
                          const float* gamma, float eps, void* work, float* y, int64_t T, void* stream, GdnGate act,
                          uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int h_v) {
-    if (h_v == 32)
+    const int hv = h_v > 0 ? h_v : g_gdn_hv;
+    if (hv == 32)
         recurrence_impl<__nv_bfloat16, 32>(state, reinterpret_cast<const __nv_bfloat16*>(h), gate, beta,
                                            reinterpret_cast<const __nv_bfloat16*>(z), gamma, eps, work, y, nullptr, T,
                                            stream, act, nullptr, y8, y8_scale, yn16, rowmax);

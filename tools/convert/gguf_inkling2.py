@@ -30,14 +30,14 @@ from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter, Stream, TENSOR_ALIGN  # noqa: E402
 
 TYPE_ID = {
-    "F32": 0, "F16": 1, "Q4_0": 2, "Q5_0": 6, "Q8_0": 8,
+    "F32": 0, "F16": 1, "Q4_0": 2, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8,
     "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
     "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19,
     "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
     "IQ1_M": 29, "BF16": 30, "MXFP4": 39, "NVFP4": 40, "Q2_0": 42,
 }
 SUPPORTED_EXPERT_TYPES = {
-    "Q5_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K",
+    "Q5_0", "Q5_1", "Q8_0", "Q4_K", "Q5_K", "Q6_K",
     "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S",
     "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS",
     "IQ1_M", "MXFP4", "NVFP4", "Q2_0",
@@ -426,7 +426,19 @@ def build(a) -> None:
                     parts.append(q8)
                     spec_list.append((t.name, "Q8_0", [int(d) for d in t.shape], len(q8)))
                 elif re.fullmatch(r"blk\.\d+\.loop_(?:q|k|v|ffn)_ctrl_(?:down|gain|forget)\.weight", t.name):
-                    f32 = np.frombuffer(_read_gguf_raw(gguf_path, main_g.data_start, t.offset, nbytes), dtype="<f4")
+                    raw = _read_gguf_raw(gguf_path, main_g.data_start, t.offset, nbytes)
+                    if t.type_name == "F32":
+                        f32 = np.frombuffer(raw, dtype="<f4")
+                    elif t.type_name == "F16":
+                        f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
+                    elif t.type_name == "BF16":
+                        f32 = S._bf16_to_f32(np.frombuffer(raw, dtype="<u2"))
+                    elif t.type_name == "Q8_0":
+                        from ggufq import GGMLQuantizationType, dequantize
+                        f32 = dequantize(np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34),
+                                         GGMLQuantizationType.Q8_0).reshape(-1)
+                    else:
+                        raise S.ConvertError(f"{t.name}: unsupported loop ctrl type {t.type_name}")
                     bf16 = _f32_to_bf16_bytes(f32)
                     parts.append(bf16)
                     spec_list.append((t.name, "BF16", [int(d) for d in t.shape], len(bf16)))

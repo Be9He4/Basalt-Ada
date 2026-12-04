@@ -70,9 +70,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &m.stage : nullptr);
     }
     split_q(m.Qf, m.q, T, m.cs);
-    rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
-    rope(m.q, T, 24, 256, 6144, p0, basalt::kernels::rope_scaling(), m.cs);
-    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+    rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
+    rope(m.q, T, NH, 256, QDIM, p0, basalt::kernels::rope_scaling(), m.cs);
+    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
     rope(m.q_idx, T, 4, 128, 512, p0, basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -93,7 +93,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
-    const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
+    const uint64_t tp_bytes = (uint64_t) T * QDIM * sizeof(float);
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
     const bool tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
@@ -161,11 +161,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                             m.attn, T, m.cs))
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
             const int64_t nb = std::min(m.attn_batch, T - t0);
-            basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+            basalt::kernels::qsa_decode_attn_batch(m.q + t0 * QDIM, pools, m.sel_ids + t0 * m.cap,
                                                    m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
-                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                                   s, m.attn_scratch, m.attn + t0 * QDIM, nb, m.cs);
         }
-    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
     ++qsa_index;

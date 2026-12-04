@@ -214,6 +214,94 @@ def add_dspark(a) -> None:
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
 
 
+def add_vision_mmproj(a) -> None:
+    """--mmproj with --into: attach a vision projector GGUF as vision/mmproj."""
+    pack = Path(a.into)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
+    mm_path = Path(a.mmproj)
+    if not mm_path.is_file():
+        die(f"missing input: {mm_path}")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
+    meta["vision"] = {"mmproj": "vision/mmproj", "mmproj_bytes": mm_path.stat().st_size, "source": str(mm_path)}
+    try:
+        append_section(str(pack), "vision/mmproj", str(mm_path),
+                       json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+    except (ValueError, FileExistsError) as e:
+        die(str(e))
+    m = ModelFile(str(pack))
+    if not m.verify("vision/mmproj") or not m.verify("meta"):
+        die(f"{pack}: vision/mmproj verification failed; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections, vision/mmproj={mm_path.stat().st_size} B")
+
+
+def add_mtp_gguf(a) -> None:
+    """--mtp-gguf with --into: attach quantized blk.<L>.* non-expert tensors as mtp/gguf."""
+    pack = Path(a.into)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
+    src_path = Path(a.mtp_gguf)
+    if not src_path.is_file():
+        die(f"missing input: {src_path}")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
+    mtp = meta.get("mtp")
+    if not mtp or not mtp.get("layers"):
+        die(f"{pack} has no mtp.layers in meta")
+    mtp_ids = set(int(x) for x in mtp["layers"])
+    src = S.SourceModel([str(src_path)])
+    items = []
+    for n, (g, t, _) in sorted(src.where.items()):
+        mm = re.match(r"blk\.(\d+)\.", n)
+        if not mm or int(mm.group(1)) not in mtp_ids:
+            continue
+        if S.is_expert(n) or t.type_name in S.FLOAT:
+            continue
+        sp, off, nb = src.abs_range(n)
+        items.append((n, sp, off, nb, t))
+    if not items:
+        die(f"no quantized MTP dense tensors found in {src_path}")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp) / "mtp_gguf.bin"
+        offsets = {}
+        with open(tmp_path, "wb") as out_f, open(src_path, "rb") as in_f:
+            pos = 0
+            for n, _, off, nb, _ in items:
+                pad = (-pos) % TENSOR_ALIGN
+                if pad:
+                    out_f.write(b"\0" * pad)
+                    pos += pad
+                offsets[n] = pos
+                in_f.seek(off)
+                rem = nb
+                while rem > 0:
+                    buf = in_f.read(min(rem, 4 << 20))
+                    if not buf:
+                        die(f"unexpected EOF reading {n}")
+                    out_f.write(buf)
+                    rem -= len(buf)
+                pos += nb
+        mtp["tensors"] = {
+            n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape], "bytes": nb,
+                "offset": offsets[n]}
+            for n, _, _, nb, t in items
+        }
+        secs = list(mtp.get("sections", []))
+        if "mtp/gguf" not in secs:
+            secs.append("mtp/gguf")
+        mtp["sections"] = secs
+        try:
+            append_section(str(pack), "mtp/gguf", str(tmp_path),
+                           json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        except (ValueError, FileExistsError) as e:
+            die(str(e))
+    m = ModelFile(str(pack))
+    if not m.verify("mtp/gguf") or not m.verify("meta"):
+        die(f"{pack}: mtp/gguf verification failed; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections, {len(items)} mtp/gguf tensors")
+
+
 def json_safe(v):
     """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
     if isinstance(v, float) and not math.isfinite(v):
@@ -433,8 +521,10 @@ def convert(a) -> None:
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
+        mtp_quant = []
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
+            mtp_quant = [x for x in tensors if in_mtp(x[0])]
             tensors = [x for x in tensors if not in_mtp(x[0])]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
@@ -442,7 +532,7 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             experts = S.Experts(model)
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        mtp = (S.MtpFromGguf(a.mtp_source, a.mtp_dense) if Path(a.mtp_source).is_file() else S.Mtp(a.mtp_source, a.mtp_dense)) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -541,6 +631,12 @@ def convert(a) -> None:
                 m_dense, m_experts = mtp_gguf
                 job.chunks("mtp/dense", m_dense.chunks())
                 job.bytes("mtp/dense.index", m_dense.index_text())
+                mtp_tensor_offsets = {}
+                if mtp_quant:
+                    t_mtp = time.time()
+                    mtp_offs = w.add_parts("mtp/gguf", [(src, off, size) for _, src, off, size, _ in mtp_quant], TENSOR_ALIGN)
+                    job._report("mtp/gguf", w.entries[-1][2], time.time() - t_mtp)
+                    mtp_tensor_offsets = dict(zip((x[0] for x in mtp_quant), mtp_offs))
                 job.chunks("mtp/experts", m_experts.chunks(), m_experts.total)
                 job.bytes("mtp/experts.layout", m_experts.layout_text())
             if mtp is not None:
@@ -550,7 +646,7 @@ def convert(a) -> None:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
                     import multiprocessing
-                    workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
+                    workers = max(1, min(getattr(a, "workers", 16), mtp.n_expert))
                     if workers > 1:
                         with multiprocessing.Pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
@@ -597,10 +693,16 @@ def convert(a) -> None:
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
             if mtp_gguf is not None:
+                mtp_secs = ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"]
+                if mtp_quant:
+                    mtp_secs.append("mtp/gguf")
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
-                               "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
+                               "sections": mtp_secs,
                                "dense_shapes": {n: [int(d) for d in model.where[n][1].shape] for n in model.where if in_mtp(n)
                                                 and not S.is_expert(n)},
+                               "tensors": {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
+                                               "bytes": nb, "offset": mtp_tensor_offsets[n]}
+                                           for n, _, _, nb, t in mtp_quant},
                                "experts": {"layers": m_experts.layers, "gate_type_id": m_experts.layout[0][1],
                                            "down_type_id": m_experts.layout[0][2], "bytes": m_experts.total}}
             if hf_dir is not None:
@@ -903,7 +1005,8 @@ def main():
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark or --dfly: add it to this pack, whose other sections stay as they are")
+    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly or --mtp-gguf: add it to this pack, whose other sections stay as they are")
+    ap.add_argument("--mtp-gguf", metavar="GGUF", help="with --into and --undo-dir: attach quantized MTP dense tensors from source GGUF as mtp/gguf")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
@@ -943,11 +1046,15 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj or --roll-back, and nothing else")
         if a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
+        elif a.mtp_gguf:
+            add_mtp_gguf(a)
+        elif a.mmproj:
+            add_vision_mmproj(a)
         else:
             add_dspark(a)
         return

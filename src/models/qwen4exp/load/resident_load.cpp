@@ -60,21 +60,39 @@ int resident_load(Context& context) {
             return 1;
         }
         // The experts no GPU tier holds, and the RAM there is for them: when the copy cannot hold them all, the rest
-        // are read from the file through the OS file cache, which keeps its floor free beside the reserve.  Every
-        // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
-        // the driver's tracking of its own pages.
+        // are read from the file. With async DirectDecode active, off-RAM decode reads stay in a fixed scratch ring
+        // rather than faulting mapped pages into the working set, so the OS file cache floor is not held back from RAM.
         src.set_file_cache(*context.file_cache);
+        uint64_t plan_budget = o.resident_budget;
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
             const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
-            const uint64_t cache_keep =
-                basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
+            // With async DirectDecode active, off-RAM decode reads stay in a fixed scratch ring rather than faulting
+            // mapped pages into the working set; keep 512 MiB headroom above plan_reserve (which already includes
+            // kPostPlanHostBytes = 2 GiB for prompt VRAM-lend homes, CUDA graphs, and post-load buffers).
+            const uint64_t cache_keep = src.direct_decode_active()
+                                            ? (512ull << 20)
+                                            : basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin,
+                                                                            complement, *context.file_cache);
             resident_headroom += cache_keep;
-            const uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            const uint64_t copy =
-                std::min({o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes, complement, room});
+            uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            if (o.resident_pin && src.direct_decode_active()) {
+                uint64_t pin_lim = 0;
+                std::string pin_why;
+                constexpr uint64_t kPinRuntimeReserve = 1024ull << 20;
+                if (basalt::core::host_pin_budget(pin_lim, pin_why)) {
+                    const uint64_t pin_cap = pin_lim > kPinRuntimeReserve ? pin_lim - kPinRuntimeReserve : 0;
+                    if (pin_cap < room) room = pin_cap;
+                }
+            }
+            const uint64_t budget_eff = o.resident_budget > 0
+                                            ? o.resident_budget
+                                            : (src.direct_decode_active() ? room : auto_resident_bytes);
+            if (o.resident_budget == 0 && src.direct_decode_active() && room > 0 && room < complement)
+                plan_budget = room;
+            const uint64_t copy = std::min({budget_eff, complement, room});
             const uint64_t file_bytes = complement - copy;
             if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
@@ -89,21 +107,25 @@ int resident_load(Context& context) {
                                      "experts on SSD, RAM copy <= %.1f GiB", (double) (avail - room) / kGiB,
                                   (double) cache_keep / kGiB, (double) avail / kGiB, (double) file_bytes / kGiB,
                                   (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
+            } else if (avail > 0 && file_bytes == 0 && src.direct_decode_active()) {
+                src.release_direct_decode();
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, plan_budget, &rank);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // the whole complement does not fit - keep what does, the hottest by the profile, through the budget
             // path (sized by the RAM alone) instead of none: the misses outside it read the same file bytes the mmap
             // fallback reads, so the answers are unchanged.  Nothing pinned: the fallback below.
             whole_err = err;
+            const uint64_t soft_budget =
+                plan_budget > 0 ? plan_budget : basalt::core::FileExpertSource::kResidentWhatFits;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank);
+                                                    soft_budget, &rank);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);

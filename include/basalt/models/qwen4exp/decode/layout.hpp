@@ -50,13 +50,23 @@ struct ModelGeometry {
 
     // MoE, on every layer
     int64_t n_expert = 512;
+    int64_t n_expert_used = 10;
     int64_t n_ff = 640;
+
+    // PLE (Engram)
+    int64_t ple_head_dim = 160;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
+    /// S2 (Q2_0) single-expert blob size for MTP / canonical S2 experts.
+    uint64_t s2_blob_bytes() const { return 3ull * ((uint64_t) n_embd * (uint64_t) n_ff * 18ull / 64ull); }
 };
+
+/// Active model geometry for the loaded qwen4exp model (defaults to Flash-Next 2560/48/640/10).
+const ModelGeometry& active_geometry();
+void set_active_geometry(const ModelGeometry& g);
 
 /// True for the full-attention layers.  the model definition gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.
