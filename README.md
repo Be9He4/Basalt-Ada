@@ -24,13 +24,13 @@
 A model's attention/recurrent trunk, dense layers, KV cache, drafter, and hottest routed experts stay in **VRAM**; colder experts sit pinned in **System RAM** (`AVX2` / `AVX-512`); and any overflow spills cleanly to **NVMe SSD** (`Direct I/O` / `mmap`). The built-in server speaks both the **OpenAI** (`/v1/chat/completions`, `/v1/responses`) and **Anthropic** (`/v1/messages`) APIs.
 
 ### What Basalt-Ada Adds
-- **Native `sm_89` CUDA Kernels:** Ada-tuned MMQ prefill, DP4A/MMA MoE decode, fused GDN/QSA/MLA/KDA paths, `Q6_K/Q6_K` decode pair, and bit-exact multi-token AVX2 `Q6_K` CPU dot products.
+- **Native `sm_89` CUDA Kernels:** Ada-tuned zero-copy VRAM MMQ prefill (`LDG` weight pointers), IEEE-exact fused SwiGLU-MMQ quantization, register-cached prompt router, fused `N=2048/NE=256/K=8` verify router, DP4A/MMA MoE decode, fused GDN/QSA/MLA/KDA paths, `Q6_K/Q6_K` decode pair, and bit-exact multi-token AVX2 `Q6_K` CPU dot products.
 - **Extended Model Support:**
-  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`), 160M-row `Q5_1` Engram/PLE streaming from NVMe, `Q8_0` MTP speculative decoding (`--spec 8`), dynamic GPU Vision, and 1M native context.
+  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`), 160M-row `Q5_1` Engram/PLE streaming from NVMe, **DFlash2** block-diffusion drafting (`--drafter dflash2 --spec 8` with mapped `Q8_0` listed draft-vocab head + 1,024-entry dynamic context ring, online-calibrated adaptive confidence window, and async CPU/GPU draft overlap) plus `Q8_0` MTP, dynamic GPU Vision, and 1M native context.
   - **Qwen3.6-35B-A3B-MTP (`qwen35moe`):** `HV=32` GDN prefill/decode, MTP drafting, `--kv k8v4`, `--zha` sparse far-KV decode, and dynamic GPU Vision.
   - **Ling-3.2-Air (`bailingmoe3`):** 124B total / 5.1B active hybrid KDA + MLA-ZHA model with mixed per-layer expert quantizations, MTP drafting, and dynamic Vision (`ling3vl`).
 - **Elastic VRAM KV + `k8v4` on 12 GB Cards:** Elastic KV dynamically trades VRAM expert slots for KV cells as context grows, allowing **Qwen4-35B-A3B `UD-Q5_K_XL` (41.8 GiB)** to run **512K context + dynamic GPU Vision** on a single 12 GB RTX 4070 SUPER (`--kv k8v4`).
-- **DirectDecode 512 MiB Floor:** Reduces host file-cache reservation from `2048 MiB` to `512 MiB`, freeing `+1.0–1.4 GiB` of extra RAM for pinned experts on 32 GB systems.
+- **Windows WDDM &amp; Multi-CCD Hardening:** WDDM prefill route-snapshot gate &amp; non-blocking slot probe, elastic KV paged-driver telemetry lag guard with 4-pass shrink retry, Windows L3 CCD thread pinning (`SetThreadGroupAffinity`), and a **DirectDecode 512 MiB floor** freeing `+1.0–1.4 GiB` of extra RAM for pinned experts on 32 GB systems.
 
 ---
 
@@ -40,7 +40,7 @@ Basalt-Ada ships **9 built-in architectures** (select with `-DBASALT_MODELS=...`
 
 | Model Family | Arch ID | Tested / Supported Packs &amp; Formats | Native Context | KV Modes | Speculative Drafting | Vision | Guide |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `qwen4exp` | Unsloth `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
+| **Qwen4-35B-A3B** | `qwen4exp` | Unsloth `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `DFlash2` / `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `q4_0` | DFlash2 / MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
 | **Qwen3.8-Flash-Next** | `qwen4exp` | `NVFP4-DQ6_K`, `GSQ-RCO`, Unsloth `UD-*`, `Q8_0` | 262,144 (YaRN+) | `fp16`, `int8`, `k8v4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
 | **Qwen3.6-35B-A3B-MTP** | `qwen35moe` | GGUF (`UD-IQ4_NL`, `Q4_K_M`, etc.) + MTP + `mmproj` | 262,144 | `fp16`, `int8`, `k8v4`, `q4_0` | MTP | Image | — |
 | **Ling-3.2-Air** (124B-A5.1B) | `bailingmoe3` | GGUF (`IQ1_M`, `IQ2_XXS`, `IQ2_S`, `Maya-S`) | 262,144 | `fp8`, `fp16` | MTP | Image | [guide](docs/models/bailingmoe3.md) |
@@ -159,6 +159,7 @@ To rank the hottest routed experts for your VRAM/RAM tiers, pass `--expert-profi
   --resident-experts `
   --spec 8
 ```
+> `--drafter auto` (default) automatically picks DFlash2 if attached to the `.basalt` pack, or pass `--drafter dflash2` / `--drafter mtp` explicitly.
 
 ### Config File (`basalt_config.json`)
 ```json
@@ -211,7 +212,15 @@ All measurements below were recorded on a single consumer desktop with **zero lo
 | **Swift-Inkling-2-Mini `Q5_K_M`** | 21.70 GiB | `inkling2` | `fp8` | 4 | — | **56.6** | 2.8K-tok long gen |
 | **Ling-3.2-Air `IQ1_M` / `Maya-S`** | 35.43 GiB | `bailingmoe3` | `fp8` | — | **528–937** | **19.1–20.2** | 124B-A5.1B multi-turn `4K→32K` (peak `54.3°C`, `125 W`) |
 
-### 2. Long-Context Elastic KV Scaling (`Qwen4-35B-A3B UD-Q5_K_XL` @ `--max-context 524288`)
+### 2. Qwen4-35B-A3B DFlash2 &amp; Ada Optimization Benchmarks (`--kv k8v4 --drafter dflash2 --spec 8`)
+Measured with `basalt-bench` (`--seed 42`) with listed draft-vocab head, adaptive confidence window, zero-copy MMQ prefill, fused SwiGLU-MMQ quantize, and fused verify router:
+
+| Pack &amp; Tier Mode | `pp8192` | `pp16384` | `tg conv` | `tg struct` | `tg prose` | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`UD-Q5_K_XL`** (warm `.prof` + adaptive swaps, `--ram-reserve-mib 1024`) | **2,887** | — | **89.1** (`68.9%` acc, `dl 2.06`) | **216.9** (`95.3%` acc, `dl 6.56`) | **87.0** (`55.3%` acc, `dl 1.69`) | Standalone `pp8192` `+25.0%` vs `2,309` pre-optimization baseline |
+| **`AD-Q4_K_M`** (cold `--adapt-swaps 0`, ~1.1 GiB SSD spill) | **3,172** | **4,172** | **66.3** (`71.7%` acc, `dl 1.39`) | **113.5** (`97.9%` acc, `dl 6.19`) | **63.3** (`59.6%` acc, `dl 1.25`) | Adaptive confidence window: `+46.4%` conv / `+5.9%` struct / `+78.8%` prose vs fixed-8 DFlash2 |
+
+### 3. Long-Context Elastic KV Scaling (`Qwen4-35B-A3B UD-Q5_K_XL` @ `--max-context 524288`)
 
 | Context Depth | `--kv k8v4` (512K + Vision) | `--kv int8` (Lossless Baseline) |
 | :--- | :--- | :--- |
@@ -222,7 +231,7 @@ All measurements below were recorded on a single consumer desktop with **zero lo
 | **510K + Vision** (`500,040` tok) | **PASS** — `446` slots lent (`66 ms` encode), `392 t/s` pp · **38.4 t/s** tg (`704` slots left) | — |
 | **Peak Thermals / Power** | `65.7°C`, `212.2 W`, `11,739 MiB` VRAM, min `2.99 GiB` free RAM | `64.0°C`, `219.3 W`, `11,749 MiB` VRAM, min `3.92 GiB` free RAM |
 
-### 3. Real-World Agentic Coding + Vision Session (`Qwen4-35B-A3B UD-Q5_K_XL`, `262K` ctx, `--kv int8`)
+### 4. Real-World Agentic Coding + Vision Session (`Qwen4-35B-A3B UD-Q5_K_XL`, `262K` ctx, `--kv int8`)
 Single-prompt autonomous Three.js build (`34,317` instanced voxels @ `60 fps` / `13` draw calls) with live browser screenshot inspection:
 
 | Metric | Measured Result |
@@ -247,7 +256,7 @@ Single-prompt autonomous Three.js build (`34,317` instanced voxels @ `60 fps` / 
 
 - **Upstream Engine:** [Basalt](https://github.com/jesdga95/basalt) by jesdga95 and contributors
 - **Code Foundations:** [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), and [NInfer](https://github.com/Neroued/ninfer) — see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)
-- **Models &amp; Quantizations:** [Qwen](https://huggingface.co/Qwen), [inclusionAI](https://huggingface.co/inclusionAI) (Ling-3.2-Air), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Unsloth](https://huggingface.co/unsloth), [bartowski](https://huggingface.co/bartowski), [NVIDIA](https://huggingface.co/nvidia), [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4), and [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)
+- **Models &amp; Quantizations:** [Qwen](https://huggingface.co/Qwen), [inclusionAI](https://huggingface.co/inclusionAI) (Ling-3.2-Air), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Unsloth](https://huggingface.co/unsloth), [bartowski](https://huggingface.co/bartowski), [NVIDIA](https://huggingface.co/nvidia), [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4), [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2), and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 
 ## License
 
