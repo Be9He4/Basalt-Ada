@@ -4,6 +4,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
@@ -27,10 +28,16 @@ public:
     QfnDflash2& operator=(const QfnDflash2&) = delete;
 
     static bool present(const ModelFile& mf);
+    static bool plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max_verify_S,
+                           uint64_t& out_bytes, std::string& err);
 
     bool load(const ModelFile& mf, const ModelGeometry& g, const NativeHead* head,
               int max_verify_S, LoadPlan& reads, std::string& err);
     bool finish(std::string& err);
+
+    /// Note prompt tokens into the DFlash2 listed-head context ring (no-op in Whole mode).
+    void note_prompt(const int32_t* ids, int64_t n);
+    void note_prompt(const int64_t* ids, int64_t n);
 
     bool loaded() const { return loaded_; }
     int block_size() const { return block_size_; }
@@ -54,6 +61,11 @@ public:
     /// Run 5-layer causal block-diffusion drafting from `anchor` at `pos`, writing up to `max_drafts` tokens + confidences.
     bool draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
                cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0);
+
+    /// Split draft into async GPU launch + wait so caller can overlap host emit/commit/adapt with GPU drafting.
+    bool draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
+                      float temp = 0.0f, uint64_t seed = 0);
+    bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
 
     void reset(int64_t resume_pos = 0);
 
@@ -155,6 +167,21 @@ private:
     int32_t* d_pos_ = nullptr;
     int32_t* d_out_ids_ = nullptr;
     float* d_out_probs_ = nullptr;
+
+    // Pinned host staging for zero-alloc async H2D/D2H in draft_launch/draft_wait.
+    int32_t* h_tok_ = nullptr;
+    int32_t* h_pos_ = nullptr;
+    int32_t* h_out_ids_ = nullptr;
+    float* h_out_probs_ = nullptr;
+
+    // Listed draft-vocabulary head (#1423): base list + 1,024-entry dynamic context ring.
+    Dflash2Head head_mode_ = Dflash2Head::Whole;
+    int n_base_ = 0;
+    int n_scored_ = 0;
+    int32_t* d_row_ids_ = nullptr;
+    int32_t* ctx_stage_ = nullptr;
+    cudaEvent_t ctx_ev_ = nullptr;
+    Dflash2CtxRows ctx_rows_;
 
     basalt::kernels::wgemm::Workspace wg_ws_;
     std::vector<void*> owned_dev_;

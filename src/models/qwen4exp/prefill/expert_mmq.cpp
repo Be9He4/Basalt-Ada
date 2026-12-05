@@ -74,12 +74,32 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
     // gather the expert into its group slot (GGUF blocks, unchanged or converted)
     const size_t q = j % MMQ_GROUP;
+    const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
+    bool zero_copy = false;
+    const void* w_ptrs_h[3 * MMQ_GROUP];
     if (group_gather) {
         gg.blob[q] = blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
         if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
-        flush();
+        const auto& f = lay.fmt[(size_t) l];
+        // Zero-copy VRAM path (#971 + #1100): when every expert in the group is VRAM-resident (no ring slots used,
+        // no mid-group flush) and requires no read-past padding, read blobs directly via device pointer table.
+        if (gg_nslots == 0 && gg.first == 0 && m.w_ptrs_dev != nullptr && lay.native && !scaled &&
+            (mmq_ut != mmq_gt || f.up_off == mmq_gb) &&
+            mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+            mmq::read_past_bytes(mmq_dt, FF) == 0) {
+            zero_copy = true;
+            const int ngx = gg.n;
+            for (int i = 0; i < ngx; ++i) {
+                w_ptrs_h[i] = gg.blob[i];
+                w_ptrs_h[MMQ_GROUP + i] = gg.blob[i] + f.up_off;
+                w_ptrs_h[2 * MMQ_GROUP + i] = gg.blob[i] + f.down_off;
+            }
+            cudaMemcpyAsync(m.w_ptrs_dev, w_ptrs_h, sizeof(w_ptrs_h), cudaMemcpyHostToDevice, m.cs);
+        } else {
+            flush();
+        }
         gg = mmq::GatherGroup{};
     } else if (lay.native) {
         const auto& f = lay.fmt[(size_t) l];
@@ -92,38 +112,46 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     }
     if (slot >= 0 && !group_gather) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
-    // the group's products: gate/up, swiglu, the group's H to q8_1, down
+    // the group's products: gate/up, fused swiglu+q8_1, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
     const int ngx = (int) (q + 1);
     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
     int64_t maxr = 0;
     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
-    // the zeroed tail after the group's last expert (see MMQ_TAIL)
-    cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
-    cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+    if (!zero_copy) {
+        // the zeroed tail after the group's last expert (see MMQ_TAIL)
+        cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
+        cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+    }
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    if (zero_copy) gu.w_ptrs = m.w_ptrs_dev;
     if (mmq_ut != mmq_gt) {   // gate rows and up rows of two types: a product each, into the two halves of GU
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
+        if (zero_copy) gu.w_ptrs = m.w_ptrs_dev + MMQ_GROUP;
     }
     m.mmq_ctx->run(gu, m.cs);
-    const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
-    mmq::swiglu(m.GU + r0 * (2 * FF), m.H + r0 * FF, nr, FF, !lay.native, m.cs,
-                scaled ? grp_scales(m.grp_d) : nullptr,
-                m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
-    mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    if (lay.native && !scaled && (FF % 4) == 0) {
+        // IEEE-exact fused SwiGLU + block_q8_1_mmq quantization (#1144): skips FP32 m.H round-trip.
+        mmq::swiglu_clamped_quantize(m.GU + r0 * (2 * FF), nullptr, m.Hq, mmq_dt, nr, FF, 0.0f, m.cs, nullptr, true);
+    } else {
+        mmq::swiglu(m.GU + r0 * (2 * FF), m.H + r0 * FF, nr, FF, !lay.native, m.cs,
+                    scaled ? grp_scales(m.grp_d) : nullptr,
+                    m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
+        mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    }
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
     dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
+    if (zero_copy) dn.w_ptrs = m.w_ptrs_dev + 2 * MMQ_GROUP;
     m.mmq_ctx->run(dn, m.cs);
     return true;
-
 }
 
 }  // namespace basalt::prefill

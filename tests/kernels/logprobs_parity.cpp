@@ -141,12 +141,63 @@ int run_width(int n_vocab) {
     return 0;
 }
 
+int run_ids(int n_cols) {
+    constexpr int R = 4;
+    const int top = 16;
+    std::vector<float> h((size_t) R * n_cols);
+    std::vector<int32_t> picks(R, 0), ids((size_t) n_cols);
+    for (int r = 0; r < R; ++r)
+        for (int i = 0; i < n_cols; ++i) h[(size_t) r * n_cols + i] = normal(r % 2 ? 2.0f : 5.0f);
+    for (int i = std::max(0, n_cols - 3000); i < n_cols; ++i) h[(size_t) 2 * n_cols + i] = -INFINITY;
+    for (int c = 0; c < n_cols; ++c) ids[(size_t) c] = c % 5 == 3 ? -1 : (int32_t) (((uint64_t) c * 2654435761u) % 248320u);
+    float *d_logits = nullptr, *d_a = nullptr, *d_b = nullptr, *d_scratch = nullptr;
+    int32_t *d_picks = nullptr, *d_ids = nullptr;
+    CU(cudaMalloc((void**) &d_logits, h.size() * sizeof(float)));
+    CU(cudaMalloc((void**) &d_a, (size_t) R * kLogprobStride * sizeof(float)));
+    CU(cudaMalloc((void**) &d_b, (size_t) R * kLogprobStride * sizeof(float)));
+    CU(cudaMalloc((void**) &d_picks, R * sizeof(int32_t)));
+    CU(cudaMalloc((void**) &d_ids, ids.size() * sizeof(int32_t)));
+    CU(cudaMalloc((void**) &d_scratch, row_logprobs_scratch_floats(R, n_cols) * sizeof(float)));
+    CU(cudaMemcpy(d_logits, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_picks, picks.data(), R * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    row_logprobs(d_logits, R, n_cols, d_picks, top, d_a, d_scratch, nullptr);
+    row_logprobs(d_logits, R, n_cols, d_picks, top, d_b, d_scratch, nullptr, d_ids);
+    std::vector<float> a((size_t) R * kLogprobStride), b((size_t) R * kLogprobStride);
+    CU(cudaMemcpy(a.data(), d_a, a.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(b.data(), d_b, b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    int unmapped = 0;
+    for (int r = 0; r < R; ++r) {
+        const float* oa = a.data() + (size_t) r * kLogprobStride;
+        const float* ob = b.data() + (size_t) r * kLogprobStride;
+        CHECK(std::memcmp(oa, ob, 2 * sizeof(float)) == 0);
+        for (int k = 0; k < top; ++k) {
+            int32_t ia = 0, ib = 0;
+            std::memcpy(&ia, &oa[2 + 2 * k], sizeof ia);
+            std::memcpy(&ib, &ob[2 + 2 * k], sizeof ib);
+            const int32_t want = ia < 0 ? -1 : ids[(size_t) ia] < 0 ? -1 : ids[(size_t) ia];
+            CHECK(ib == want);
+            if (want < 0) { CHECK(std::isinf(ob[3 + 2 * k]) && ob[3 + 2 * k] < 0); ++unmapped; }
+            else CHECK(std::memcmp(&oa[3 + 2 * k], &ob[3 + 2 * k], sizeof(float)) == 0);
+        }
+    }
+    CHECK(unmapped > 0);
+    std::printf("row_logprobs n_cols=%d with ids: exact match (%d unmapped)\n", n_cols, unmapped);
+    cudaFree(d_logits);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_picks);
+    cudaFree(d_ids);
+    cudaFree(d_scratch);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) { std::printf("logprobs_parity: no GPU, skipped\n"); return 0; }
-    if (run_width(151936) || run_width(129280)) return 1;
+    if (run_width(151936) || run_width(129280) || run_width(41306) || run_ids(41306) || run_ids(248320)) return 1;
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("logprobs_parity: ok\n");
     return 0;

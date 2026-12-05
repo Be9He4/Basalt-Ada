@@ -131,9 +131,15 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    // On paged drivers (Windows WDDM), wait briefly after a recent KV map so NVML telemetry reflects the new pages (#1420).
+    if (basalt::platform::gpu_memory_pages() && kv_mapped_at.time_since_epoch().count() != 0 &&
+        std::chrono::duration<double, std::milli>(Clock::now() - kv_mapped_at).count() < 15.0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
+    const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64ll << 20) : 0;
+    const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - cushion;
     if (room <= 0) return true;
     std::string gerr;
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
@@ -329,14 +335,21 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
     }
-    if (add > room && xcache.segmented()) {
-        // whole tail segments: everything from the first one at or past `keep` goes
+    // Whole tail segments go, from the first one at or past the cut. On WDDM/VMM unmapping can free less VRAM than
+    // requested or telemetry can lag, so retry up to kKvShrinkPasses (4) times (#1395 + #1420).
+    constexpr int kKvShrinkPasses = 4;
+    std::vector<int32_t> off;
+    auto do_shrink = [&](int64_t shortfall, int pass, std::string& serr) -> bool {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!xcache.shrink(keep, e)) return false;
+        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - shortfall) / gran * gran - (pass > 0 ? gran : 0));
+        if (pass > 0) {
+            if (keep >= xcache.mapped_bytes() || xcache.slots_after_shrink(keep) < cache_floor_slots()) return false;
+            basalt::log::info("basalt serve", "elastic KV: shrink freed %lld MiB less than asked; giving %lld MiB more",
+                              (long long) (shortfall >> 20), (long long) ((xcache.mapped_bytes() - keep) >> 20));
+        }
+        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", serr)) return false;
+        if (!xcache.shrink(keep, serr)) return false;
         const int64_t live = xcache.slots();
-        std::vector<int32_t> off;
         for (size_t i = 0; i < host_res.size(); ++i)
             if (host_res[i] >= live) {
                 vram_evicted.emplace_back((int32_t) i, host_res[i]);
@@ -345,11 +358,36 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             }
         res_upload();
         relend();
-        // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
-        // are left to the adaptive rounds
-        if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
+        size_t fa = 0, ta = 0;
+        basalt::core::gpu_mem_info(&fa, &ta);
+        room = std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20));
+        return true;
+    };
+    for (int pass = 0; add > room && xcache.segmented() && pass < kKvShrinkPasses; ++pass) {
+        if (!do_shrink(add - room, pass, e)) {
+            if (!e.empty()) return false;
+            break;
+        }
     }
-    if (!basalt::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    bool mapped = basalt::core::session_kv_map(s, cells, e);
+    if (!mapped && shrink && xcache.segmented()) {
+        // Paged-driver telemetry can overestimate free VRAM; force extra tail shrinks and retry (#1420).
+        for (int pass = 1; !mapped && pass <= kKvShrinkPasses; ++pass) {
+            std::string serr;
+            const int64_t need = std::max<int64_t>((int64_t) basalt::core::session_kv_grow_bytes(s, cells), 64ll << 20);
+            if (!do_shrink(need, pass, serr)) {
+                if (!serr.empty()) { e = serr; return false; }
+                break;
+            }
+            e.clear();
+            mapped = basalt::core::session_kv_map(s, cells, e);
+        }
+    }
+    if (!mapped) { e = "elastic KV: " + e; return false; }
+    kv_mapped_at = Clock::now();
+    // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
+    // are left to the adaptive rounds
+    if (!off.empty() && cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
     if (parked > 0 && !cache_regrow(e)) return false;   // the rest of what they held is the cache's again
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "

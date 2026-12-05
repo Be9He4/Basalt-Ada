@@ -33,6 +33,6 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 }
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
-                  void* stream);
+                  void* stream, const int32_t* ids = nullptr);
 
 }  // namespace basalt::kernels

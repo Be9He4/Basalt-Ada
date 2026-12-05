@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -241,6 +242,123 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
         launch_pdl(route_prior<16, 8>, dim3((unsigned) n_tok), dim3(32), 0, st, logits, held, boost, ids, weights, counts);
     else
         launch_pdl(route_prior<16, 10>, dim3((unsigned) n_tok), dim3(32), 0, st, logits, held, boost, ids, weights, counts);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+namespace {
+__launch_bounds__(256, 2)
+__global__ void fused_router_bf16_256_top8_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
+                                                  float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                  float* __restrict__ weights) {
+    pdl_wait();
+    __shared__ float s_x[2048];
+    __shared__ float s_logits[256];
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tok = (int) blockIdx.x;
+
+    const float4* xt4 = reinterpret_cast<const float4*>(x + (size_t) tok * 2048);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    sx4[tid] = xt4[tid];
+    sx4[tid + 256] = xt4[tid + 256];
+    __syncthreads();
+
+    float* lt = logits + (size_t) tok * 256;
+    const int e_base = warp * 32;
+    for (int j = 0; j < 32; ++j) {
+        const int e = e_base + j;
+        const uint4* we = reinterpret_cast<const uint4*>(w_bf16 + (size_t) e * 2048);
+        float acc = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = it * 32 + lane;
+            const uint4 wb = we[idx];
+            const int k = idx * 8;
+            const float4 x0 = sx4[k / 4];
+            const float4 x1 = sx4[k / 4 + 1];
+            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wb.x);
+            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wb.y);
+            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wb.z);
+            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wb.w);
+            const float2 f0 = __bfloat1622float2(b0);
+            const float2 f1 = __bfloat1622float2(b1);
+            const float2 f2 = __bfloat1622float2(b2);
+            const float2 f3 = __bfloat1622float2(b3);
+            acc = fmaf(f0.x, x0.x, acc);
+            acc = fmaf(f0.y, x0.y, acc);
+            acc = fmaf(f1.x, x0.z, acc);
+            acc = fmaf(f1.y, x0.w, acc);
+            acc = fmaf(f2.x, x1.x, acc);
+            acc = fmaf(f2.y, x1.y, acc);
+            acc = fmaf(f3.x, x1.z, acc);
+            acc = fmaf(f3.y, x1.w, acc);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            s_logits[e] = acc;
+            lt[e] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (warp != 0) return;
+    int32_t* id_out = ids + (size_t) tok * 8;
+    float* w_out = weights + (size_t) tok * 8;
+    float values[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) values[i] = s_logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < 8; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            id_out[rank] = expert;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < 8) w_out[lane] = selected * inverse_selected_sum;
+}
+}  // namespace
+
+void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, float* logits,
+                                      int32_t* ids, float* weights, int n_tok, void* stream) {
+    if (!stream || n_tok < 1 || !x || !w_bf16 || !logits || !ids || !weights ||
+        (((uintptr_t) x | (uintptr_t) w_bf16) & 15u) != 0)
+        throw std::invalid_argument("fused_router_bf16_256_top8_multi: invalid arguments or alignment");
+    launch_pdl(fused_router_bf16_256_top8_kernel, dim3((unsigned) n_tok), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), x, w_bf16, logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -31,6 +31,20 @@ int env_shift() {
 #endif
 }
 
+bool env_head_whole() {
+#ifdef _WIN32
+    char* s = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_HEAD") != 0 || s == nullptr) return false;
+    const bool whole = (std::strcmp(s, "whole") == 0);
+    std::free(s);
+    return whole;
+#else
+    const char* s = std::getenv("BASALT_DFLASH2_HEAD");
+    return s != nullptr && std::strcmp(s, "whole") == 0;
+#endif
+}
+
 void build_pos3(std::vector<int32_t>& out, int n, int64_t pos0) {
     out.resize((size_t) n * 3);
     for (int i = 0; i < n; ++i) {
@@ -46,6 +60,15 @@ void build_pos3(std::vector<int32_t>& out, int n, int64_t pos0) {
 QfnDflash2::~QfnDflash2() { release(); }
 
 void QfnDflash2::release() {
+    if (ctx_ev_) { cudaEventDestroy(ctx_ev_); ctx_ev_ = nullptr; }
+    if (ctx_stage_) { cudaFreeHost(ctx_stage_); ctx_stage_ = nullptr; }
+    if (h_tok_) { cudaFreeHost(h_tok_); h_tok_ = nullptr; }
+    if (h_pos_) { cudaFreeHost(h_pos_); h_pos_ = nullptr; }
+    if (h_out_ids_) { cudaFreeHost(h_out_ids_); h_out_ids_ = nullptr; }
+    if (h_out_probs_) { cudaFreeHost(h_out_probs_); h_out_probs_ = nullptr; }
+    d_row_ids_ = nullptr;
+    head_mode_ = Dflash2Head::Whole;
+    n_base_ = n_scored_ = 0;
     for (void* p : owned_dev_) {
         if (p) cudaFree(p);
     }
@@ -70,6 +93,64 @@ void* QfnDflash2::dev_alloc(size_t bytes, std::string& err) {
 
 bool QfnDflash2::present(const ModelFile& mf) {
     return mf.find("dflash2/data") != nullptr && mf.meta().get("dflash2") != nullptr;
+}
+
+bool QfnDflash2::plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max_verify_S,
+                            uint64_t& out_bytes, std::string& err) {
+    out_bytes = 0;
+    const Json* df = mf.meta().get("dflash2");
+    if (!df || !df->is_object()) {
+        err = "dflash2: missing meta[\"dflash2\"]";
+        return false;
+    }
+    auto get_i = [&](const char* k, int def) -> int {
+        const Json* j = df->get(k);
+        return (j && j->is_number()) ? (int) j->i64() : def;
+    };
+    const int n_layers = get_i("n_layers", 5);
+    const int H = get_i("hidden_size", (int) g.n_embd);
+    const int FF = get_i("intermediate_size", 6144);
+    const int n_head = get_i("n_head", 16);
+    const int n_kv = get_i("n_head_kv", 2);
+    const int head_dim = get_i("head_dim", 128);
+    const int sw = get_i("sliding_window", 2048);
+    const int B = get_i("block_size", 8);
+    const int cg = get_i("conv_group_size", 16);
+    const int sel_rank = get_i("selector_rank", 256);
+    const Json* t_arr = df->get("target_layer_ids");
+    const int n_targets = (t_arr && t_arr->is_array() && !t_arr->items.empty()) ? (int) t_arr->items.size() : 5;
+
+    const int aq = n_head * head_dim;
+    const int kv = n_kv * head_dim;
+    const int dyn_rows = 4 * (H / cg);
+    const int ring_cap = sw + kRingExtra;
+
+    uint64_t b = 0;
+    // Q8_0 projections on GPU (fc + 5 layers' attn/ffn/conv)
+    b += (uint64_t) n_targets * q8_bytes(H, H);
+    b += (uint64_t) n_layers * (q8_bytes(aq, H) + 2 * q8_bytes(kv, H) + q8_bytes(H, aq) +
+                                2 * q8_bytes(FF, H) + q8_bytes(H, FF) + 2 * q8_bytes(dyn_rows, H));
+    // Norms + conv bases + selector.hidden (pred/succ live in mapped pinned host RAM)
+    b += (uint64_t) (2 + n_layers * 10) * (uint64_t) H * sizeof(float);
+    b += (uint64_t) sel_rank * (uint64_t) H * sizeof(uint16_t);
+    // Fixed FP16 sliding-window KV ring + taps + scratch/workspace margin
+    b += (uint64_t) n_layers * 2 * (uint64_t) ring_cap * (uint64_t) kv * sizeof(uint16_t);
+    b += (uint64_t) n_targets * ((uint64_t) std::max(8, max_verify_S) * (uint64_t) H * sizeof(float) +
+                                 (uint64_t) sw * (uint64_t) H * sizeof(uint16_t));
+    b += (uint64_t) (B - 1) * 262144ull * sizeof(float);  // upper bound (listed mode uses ~1.2 MiB)
+    b += 24ull << 20;  // scratch + wgemm workspace
+    out_bytes = b;
+    return true;
+}
+
+void QfnDflash2::note_prompt(const int32_t* ids, int64_t n) {
+    if (!loaded_ || head_mode_ != Dflash2Head::Listed || !ids || n <= 0) return;
+    ctx_rows_.note_prompt(ids, n);
+}
+
+void QfnDflash2::note_prompt(const int64_t* ids, int64_t n) {
+    if (!loaded_ || head_mode_ != Dflash2Head::Listed || !ids || n <= 0) return;
+    ctx_rows_.note_prompt(ids, n);
 }
 
 int QfnDflash2::tap_slot(int layer) const {
@@ -316,17 +397,66 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_gate_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     d_up_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     d_h_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
+    // Decide head scoring mode (#1423): Listed (4.9x faster, ~1.5 MiB) when Q8_0 non-planar head is available.
+    // Uses pack's `mtp/draft_vocab` if present, otherwise default BPE base (40,960) + special tail (320) + 1,024 ctx rows.
+    head_mode_ = Dflash2Head::Whole;
+    n_base_ = 0;
+    n_scored_ = n_vocab_;
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    const bool q80_rows_ok = !env_head_whole() && cc_major >= 8 && head_->type() == 8 && !head_->planes() &&
+                             hidden_size_ >= 1024 && (hidden_size_ % 32) == 0;
+    if (q80_rows_ok) {
+        std::vector<int32_t> base_ids;
+        if (mf.find("mtp/draft_vocab") != nullptr) {
+            if (!dflash2_read_list(mf.range("mtp/draft_vocab"), n_vocab_, selector_top_k_, base_ids, err)) {
+                return false;
+            }
+        } else {
+            base_ids = dflash2_default_bpe_list(n_vocab_);
+        }
+        if ((int) base_ids.size() >= selector_top_k_ && (int64_t) base_ids.size() + Dflash2CtxRows::kRows <= n_vocab_) {
+            head_mode_ = Dflash2Head::Listed;
+            n_base_ = (int) base_ids.size();
+            n_scored_ = n_base_ + (int) Dflash2CtxRows::kRows;
+            ctx_rows_.reset(n_vocab_, base_ids.data(), n_base_);
+            d_row_ids_ = (int32_t*) dev_alloc((size_t) n_scored_ * sizeof(int32_t), err);
+            if (!d_row_ids_) return false;
+            std::vector<int32_t> init_ids((size_t) n_scored_, -1);
+            std::copy(base_ids.begin(), base_ids.end(), init_ids.begin());
+            if (cudaMemcpy(d_row_ids_, init_ids.data(), (size_t) n_scored_ * sizeof(int32_t),
+                           cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaHostAlloc((void**) &ctx_stage_, (size_t) Dflash2CtxRows::kRows * sizeof(int32_t),
+                              cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ctx_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                err = "dflash2: failed to initialize listed draft-vocab buffers";
+                return false;
+            }
+            basalt::log::info("basalt dflash2", "draft head: listed (%d base + %lld ctx = %d of %d rows, %s)",
+                              n_base_, (long long) Dflash2CtxRows::kRows, n_scored_, n_vocab_,
+                              mf.find("mtp/draft_vocab") != nullptr ? "pack mtp/draft_vocab" : "default BPE+special");
+        }
+    }
+
     const size_t attn_sc = basalt::kernels::gqa_decode_scratch_floats(ring_cap_, block_size_, n_head_, head_dim_);
     d_attn_scratch_ = (float*) dev_alloc(attn_sc * sizeof(float), err);
     d_head_xq_ = dev_alloc(basalt::kernels::native_q8_1_bytes(hidden_size_, block_size_), err);
-    d_logits_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) n_vocab_ * sizeof(float), err);
+    d_logits_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) n_scored_ * sizeof(float), err);
     d_sel_h_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) selector_rank_ * sizeof(float), err);
     d_lp_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) basalt::kernels::kLogprobStride * sizeof(float), err);
-    d_lp_scratch_ = (float*) dev_alloc(basalt::kernels::row_logprobs_scratch_floats(block_size_ - 1, n_vocab_) * sizeof(float), err);
+    d_lp_scratch_ = (float*) dev_alloc(basalt::kernels::row_logprobs_scratch_floats(block_size_ - 1, n_scored_) * sizeof(float), err);
     d_tok_ = (int32_t*) dev_alloc((size_t) block_size_ * sizeof(int32_t), err);
     d_pos_ = (int32_t*) dev_alloc((size_t) max_c * 3 * sizeof(int32_t), err);
     d_out_ids_ = (int32_t*) dev_alloc((size_t) (block_size_ - 1) * sizeof(int32_t), err);
     d_out_probs_ = (float*) dev_alloc((size_t) (block_size_ - 1) * sizeof(float), err);
+
+    if (cudaHostAlloc((void**) &h_tok_, (size_t) block_size_ * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_pos_, (size_t) block_size_ * 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_out_ids_, (size_t) (block_size_ - 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_out_probs_, (size_t) (block_size_ - 1) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        err = "dflash2: cudaHostAlloc staging failed";
+        return false;
+    }
 
     if (!d_act_ || !d_acc_ || !d_x_ || !d_xn_ || !d_bh_ || !d_tmp_ || !d_dyn_ || !d_q_ || !d_qo_ ||
         !d_k_ || !d_v_ || !d_ao_ || !d_gate_ || !d_up_ || !d_h_ || !d_attn_scratch_ || !d_head_xq_ ||
@@ -521,8 +651,8 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
     return true;
 }
 
-bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-                       cudaStream_t stream, std::string& err, float temp, uint64_t seed) {
+bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
+                              float temp, uint64_t seed) {
     if (!loaded_) {
         err = "dflash2: not loaded";
         return false;
@@ -542,13 +672,17 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
     const int groups = H / conv_group_;
     const int dyn_rows = 2 * 2 * groups;
 
-    std::vector<int32_t> tok((size_t) B, mask_token_id_);
-    tok[0] = anchor;
-    std::vector<int32_t> p3;
-    build_pos3(p3, B, pos);
+    h_tok_[0] = anchor;
+    for (int i = 1; i < B; ++i) h_tok_[i] = mask_token_id_;
+    for (int i = 0; i < B; ++i) {
+        const int32_t p = (int32_t) (pos + i);
+        h_pos_[i * 3 + 0] = p;
+        h_pos_[i * 3 + 1] = p;
+        h_pos_[i * 3 + 2] = p;
+    }
 
-    cudaMemcpyAsync(d_tok_, tok.data(), (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_pos_, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_tok_, h_tok_, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_pos_, h_pos_, (size_t) B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
     emb->gather_dev(d_tok_, B, d_x_, stream);
 
@@ -641,7 +775,33 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
 
     // Score only rows 1..n_draft (skip anchor row 0).
     wg::norm_pack(d_x_ + H, norm_, eps_, H, n_draft, d_act_, d_xn_, stream);
-    if (!head_->run_rows(d_xn_, n_draft, d_head_xq_, d_logits_, stream, err)) return false;
+    bool used_listed = false;
+    if (head_mode_ == Dflash2Head::Listed) {
+        if (ctx_rows_.busy() && cudaEventQuery(ctx_ev_) == cudaSuccess) ctx_rows_.released();
+        ctx_rows_.note(anchor);
+        const Dflash2CtxRows::Upload up = ctx_rows_.stage(ctx_stage_);
+        if (up.spans > 0) {
+            bool copy_ok = true;
+            for (int s = 0; s < up.spans; ++s) {
+                if (cudaMemcpyAsync(d_row_ids_ + n_base_ + up.first[s], ctx_stage_ + up.first[s],
+                                    (size_t) up.n[s] * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    copy_ok = false;
+                    break;
+                }
+            }
+            if (copy_ok && cudaEventRecord(ctx_ev_, stream) == cudaSuccess) ctx_rows_.sent(up);
+            else ctx_rows_.released();
+        }
+        basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
+        used_listed = basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), d_row_ids_, d_head_xq_,
+                                                             d_logits_, H, n_scored_, n_draft, stream);
+        if (!used_listed) {
+            err = "dflash2: native_q8_0_mmvq_rows unavailable for listed head";
+            return false;
+        }
+    } else {
+        if (!head_->run_rows(d_xn_, n_draft, d_head_xq_, d_logits_, stream, err)) return false;
+    }
 
     {
         wg::Call c;
@@ -652,7 +812,8 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
         wg::gemm(c, d_act_, n_draft, wg_ws_, stream);
     }
 
-    basalt::kernels::row_logprobs(d_logits_, n_draft, n_vocab_, d_tok_ + 1, selector_top_k_, d_lp_, d_lp_scratch_, stream);
+    basalt::kernels::row_logprobs(d_logits_, n_draft, used_listed ? n_scored_ : n_vocab_, d_tok_ + 1, selector_top_k_,
+                                  d_lp_, d_lp_scratch_, stream, used_listed ? d_row_ids_ : nullptr);
 
     basalt::kernels::CandidateDraw draw;
     draw.temperature = temp;
@@ -662,14 +823,28 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
                                     d_pred_, d_succ_, selector_rank_, d_tok_, n_draft,
                                     d_out_ids_, d_out_probs_, draw, stream);
 
-    cudaMemcpyAsync(out_ids, d_out_ids_, (size_t) n_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(out_probs, d_out_probs_, (size_t) n_draft * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(h_out_ids_, d_out_ids_, (size_t) n_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(h_out_probs_, d_out_probs_, (size_t) n_draft * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    return true;
+}
+
+bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err) {
+    const int n_draft = std::min(block_size_ - 1, max_drafts);
+    if (n_draft <= 0) return true;
     const cudaError_t e = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) {
         err = std::string("dflash2 draft sync: ") + cudaGetErrorString(e);
         return false;
     }
+    std::memcpy(out_ids, h_out_ids_, (size_t) n_draft * sizeof(int32_t));
+    std::memcpy(out_probs, h_out_probs_, (size_t) n_draft * sizeof(float));
     return true;
+}
+
+bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
+                       cudaStream_t stream, std::string& err, float temp, uint64_t seed) {
+    return draft_launch(anchor, pos, max_drafts, stream, err, temp, seed) &&
+           draft_wait(max_drafts, out_ids, out_probs, stream, err);
 }
 
 }  // namespace basalt::core

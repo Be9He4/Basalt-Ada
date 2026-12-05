@@ -82,8 +82,12 @@ public:
         basalt::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
-        runtime_.policy->observe(from_sfx, T, a, sfx_match,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        if (runtime_.dflash2_on && !from_sfx) {
+            runtime_.policy->observe_window(dprob_prev_, T, a, ms);
+        } else {
+            runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
+        }
     }
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
     void shed_low() { runtime_.shed_if_low(); }
@@ -102,6 +106,7 @@ private:
     FILE* draft_log{};
     FILE* tk_log{};
     float wprob[16]{};
+    float dprob_prev_[16]{};
     int wprob_n{};
     bool draft_failed{};
     using PfPart = QfnRuntime::PfPart;

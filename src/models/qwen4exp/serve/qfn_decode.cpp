@@ -111,8 +111,10 @@ void QfnRequest::decode_stats_begin() {
 inline int QfnRequest::draft_window() {
     int T = 1;
         if (held.on) T = held.T;
-        else if (runtime_.dflash2_on) T = std::min(runtime_.S_mtp, 1 + runtime_.dflash2.max_drafts());
-        else
+        else if (runtime_.dflash2_on) {
+            const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+            T = n_dr > 0 ? runtime_.policy->window(dprob.data(), n_dr) : 1;
+        } else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
     return T;
 }
@@ -122,7 +124,9 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (k > 0 && sbuf[0] == drafts[0]) {
-                const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
+                const basalt::spec::DraftPolicy::Pick pk = runtime_.dflash2_on
+                    ? runtime_.policy->choose_window(dprob.data(), std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()), k, sfx_match)
+                    : runtime_.policy->choose(T, k, sfx_match);
                 if (pk.lookup) { T = pk.t; from_sfx = true; }
             }
         }
@@ -391,6 +395,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
 
 inline void QfnRequest::note_draft_probs(bool from_sfx) {
     wprob_n = std::min(runtime_.S_mtp, 16);
+    for (int i = 0; i < wprob_n; ++i) dprob_prev_[i] = dprob[(size_t) i];
     if (draft_log != nullptr)
         for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
 }
@@ -432,11 +437,16 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
-            after_launch();
+            // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
             drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
-                      runtime_.dflash2.draft(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
-                                             drafts.data(), dprob.data(), runtime_.main_stream, runtime_.err,
-                                             req_temperature, req_sp.seed);
+                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
+                                                    runtime_.main_stream, runtime_.err,
+                                                    req_temperature, req_sp.seed);
+            after_launch();
+            if (drafted) {
+                drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
+                                                      runtime_.main_stream, runtime_.err);
+            }
             if (!drafted) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
                 draft_failed = true;

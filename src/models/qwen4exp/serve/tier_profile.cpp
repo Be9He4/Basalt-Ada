@@ -260,7 +260,13 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     ba_win = 0;
     xq_saturated = false;
     prof_rank = rank_new;
-    (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
+    if (dflash2_on) {
+        const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+        const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+        (*policy) = basalt::spec::DraftPolicy(S, 0.03, true, off_card);
+    } else {
+        (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
+    }
     (*bpolicy) = basalt::spec::DraftPolicy(S, 0.03, false);
     // a request after this reads its whole prompt
     ckd_finish();
