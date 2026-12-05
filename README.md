@@ -84,28 +84,33 @@ pip install -r requirements.txt
 
 All conversions are handled by [`tools/convert/convert.py`](tools/convert/convert.py) and produce a single self-contained version-2 `.basalt` pack.
 
-### 1. GGUF &rarr; `.basalt` (with Vision Projector)
+### 1. GGUF &rarr; `.basalt` (with Vision Projector &amp; Optional MTP)
 Works for split or single GGUFs (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.6-35B-A3B-MTP`, `Ling-3.2-Air`, `Inkling-2-Mini`):
 
 ```bash
 # Point --gguf at shard 1 of a split GGUF (remaining shards are discovered automatically)
+# For Qwen4-35B-A3B (qwen4exp), pass the standalone MTP GGUF or HF dir via --mtp-source:
 python tools/convert/convert.py \
   --gguf models/gguf/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
   --mmproj models/gguf/mmproj-BF16.gguf \
+  --mtp-source models/gguf/mtp-Qwen4-35B-A3B-Q8_0.gguf \
   --out models/Qwen4-35B-A3B-UD-Q5_K_XL.basalt \
   --name "Qwen4-35B-A3B UD-Q5_K_XL"
 ```
-*Pass `--no-vision` instead of `--mmproj` if you do not need image/video input.*
+*Pass `--no-vision` instead of `--mmproj` if you do not need image/video input, and omit `--mtp-source` if you plan to attach DFlash2 below.*
 
-### 2. Attaching an MTP Drafter GGUF
-Embed a quantized Multi-Token Prediction drafter (e.g., `mtp-Qwen4-35B-A3B-Q8_0.gguf`) into an existing pack:
+### 2. Attaching a Drafter to an Existing `.basalt` Pack
+- **DFlash2 for `Qwen4-35B-A3B` (`qwen4exp`)** (recommended: higher acceptance length and no elastic draft KV, freeing enough VRAM for full 512K `--kv int8` on 12 GB):
 
 ```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/hf/Qwen4-35B-A3B-Dflash2
 python tools/convert/convert.py \
   --into models/Qwen4-35B-A3B-UD-Q5_K_XL.basalt \
-  --mtp-gguf models/gguf/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --undo-dir models/undo_mtp
+  --dflash2 models/hf/Qwen4-35B-A3B-Dflash2 \
+  --undo-dir models/undo_dflash2
 ```
+
+- **MTP GGUF (`--into ... --mtp-gguf`)**: only for architectures like `bailingmoe3` (`Ling-3.2-Air`) and `hy4flash` that store `nextn` inside the main GGUF (`meta["mtp"]["layers"]`). For `qwen4exp`, pass `--mtp-source` during step 1 instead.
 
 ### 3. Hugging Face / Safetensors Checkpoint &rarr; `.basalt`
 For native `NVFP4`, `FP4-Local`, or `MXFP4` checkpoints (`Inkling-2-Mini`, `Qwen3.8-27B`, `ERNIE-5.5-Flash`, `Gemma 4`):
