@@ -15,6 +15,8 @@ namespace basalt::models::hy4flash {
 namespace {
 namespace bk = basalt::kernels;
 
+__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
@@ -92,7 +94,7 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
     uint32_t acc = 0;
     for (uint64_t o0 = (uint64_t) b * kReadAheadStep; o0 < total && *(volatile uint32_t*) mark != value;
          o0 += (uint64_t) blocks * kReadAheadStep) {
-        const uint64_t o1 = min(o0 + kReadAheadStep, total);
+        const uint64_t o1 = u64_min(o0 + kReadAheadStep, total);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {
             int i = 0;
@@ -101,7 +103,7 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
                 ro -= r.n[i];
                 ++i;
             }
-            const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
+            const uint64_t take = u64_min(u64_min(o1 - o, r.n[i] - ro), 32768ull);
             const char* src = (const char*) r.p[i] + ro;
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
             last = src + take - 16;

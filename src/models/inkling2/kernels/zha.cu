@@ -48,6 +48,7 @@ namespace {
 
 inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
 inline unsigned grid(size_t n, unsigned b) { return (unsigned) ((n + b - 1) / b); }
+__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
 
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -281,7 +282,7 @@ __global__ void q4_to_q8_kernel(const int8_t* __restrict__ sc, const uint16_t* _
 }
 
 __device__ __forceinline__ int zha_far(long long own, int C, int recent, long long* fr) {
-    *fr = max(1LL, own + 1 - recent) / C * C;   // the first recent key: a chunk's first
+    *fr = i64_max(1, own + 1 - recent) / C * C;   // the first recent key: a chunk's first
     return max(0, (int) (*fr / C) - 1);         // far chunks 1..nf
 }
 

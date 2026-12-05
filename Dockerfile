@@ -5,11 +5,11 @@
 #
 # Build from the repository root:
 #   docker build -t basalt .
+#   docker build --build-arg CUDA_ARCH=120 -t basalt .   (Blackwell)
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# Defaults to NVIDIA Ada Lovelace (sm_89). Pass --build-arg CUDA_ARCH=120 for
+# Blackwell, or --build-arg BASALT_MODELS=... to build a subset of models.
+# Building needs no GPU: nothing runs CUDA during the build.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
@@ -31,6 +31,9 @@ ARG CUDA_TAG=13.4.3
 # ------------------------------------------------------------------ build stage
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
+ARG CUDA_ARCH=89
+ARG BASALT_MODELS=all
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates cmake python3 python3-venv \
@@ -39,7 +42,7 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DBASALT_MODELS=${BASALT_MODELS} \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt

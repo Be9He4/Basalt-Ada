@@ -30,6 +30,8 @@ constexpr int S = 128;          // GDN state size
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 
+__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
@@ -452,13 +454,13 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     for (int r = 0; r < kLazyPfRanges; ++r) total_b += pf.n[r];
     uint32_t acc = 0;
     for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) kLazyPfBlocks * kLazyPfStep) {
-        const uint64_t o1 = min(o0 + kLazyPfStep, total_b);
+        const uint64_t o1 = u64_min(o0 + kLazyPfStep, total_b);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {
             int r = 0;
             uint64_t ro = o;
             while (r < kLazyPfRanges - 1 && ro >= pf.n[r]) { ro -= pf.n[r]; ++r; }
-            const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
+            const uint64_t take = u64_min(u64_min(o1 - o, pf.n[r] - ro), 32768ull);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");

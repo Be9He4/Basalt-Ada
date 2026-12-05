@@ -30,12 +30,15 @@ void check(const char* what) {
     }
 }
 
+__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
+__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
+
 __device__ __forceinline__ int64_t resolve_pos0(int64_t pos0, const int32_t* pos_dev) {
     return pos_dev ? (int64_t) (*pos_dev) : pos0;
 }
 
 __device__ __forceinline__ int compute_recent_page0(int64_t pos_t, int64_t kv_resident, int recent_tokens) {
-    const int64_t recent_start = max(kv_resident, pos_t - (int64_t) recent_tokens);
+    const int64_t recent_start = i64_max(kv_resident, pos_t - (int64_t) recent_tokens);
     return (int) ((recent_start - kv_resident) / kZhaPage);
 }
 
@@ -477,7 +480,7 @@ __global__ void gqa_decode_attn_sparse_i8_kernel(const float* __restrict__ q_rot
     const float qv[8] = {q0.x * q_scale, q0.y * q_scale, q0.z * q_scale, q0.w * q_scale,
                          q1.x * q_scale, q1.y * q_scale, q1.z * q_scale, q1.w * q_scale};
 
-    const int64_t res_cells = min(pos_t + 1, kv_resident);
+    const int64_t res_cells = i64_min(pos_t + 1, kv_resident);
     const int n_res_pages = (int) ((res_cells + kZhaPage - 1) / kZhaPage);
 
     int n_sel = 0;
@@ -487,7 +490,7 @@ __global__ void gqa_decode_attn_sparse_i8_kernel(const float* __restrict__ q_rot
         n_sel = sel_counts[(size_t) t * n_head + h];
         recent_p0 = compute_recent_page0(pos_t, kv_resident, recent_tokens);
         const int64_t tail_start = kv_resident + (int64_t) recent_p0 * kZhaPage;
-        tail_cells = max((int64_t) 0, pos_t + 1 - tail_start);
+        tail_cells = i64_max(0, pos_t + 1 - tail_start);
     }
     const int n_tail_pages = (int) ((tail_cells + kZhaPage - 1) / kZhaPage);
     const int total_pages = n_res_pages + n_sel + n_tail_pages;
@@ -508,7 +511,7 @@ __global__ void gqa_decode_attn_sparse_i8_kernel(const float* __restrict__ q_rot
 
         if (lp < n_res_pages) {
             const int64_t c0 = (int64_t) lp * kZhaPage;
-            n_cells = (int) min((int64_t) kZhaPage, res_cells - c0);
+            n_cells = (int) i64_min((int64_t) kZhaPage, res_cells - c0);
             mode = 0;
             base_row = c0;
         } else if (lp < n_res_pages + n_sel) {
@@ -524,7 +527,7 @@ __global__ void gqa_decode_attn_sparse_i8_kernel(const float* __restrict__ q_rot
         } else {
             const int tp = lp - n_res_pages - n_sel;
             const int fp = recent_p0 + tp;
-            n_cells = (int) min((int64_t) kZhaPage, tail_cells - (int64_t) tp * kZhaPage);
+            n_cells = (int) i64_min((int64_t) kZhaPage, tail_cells - (int64_t) tp * kZhaPage);
             const int slot = (fp < built) ? pmap_g[fp] : -1;
             if (slot >= 0) {
                 mode = 1;
@@ -828,7 +831,7 @@ __global__ void gqa_decode_attn_sparse_k8v4_kernel(
 #pragma unroll
     for (int blk = 0; blk < 8; ++blk) qv[blk] = qp[blk * 32 + lane] * q_scale;
 
-    const int64_t res_cells = min(pos_t + 1, kv_resident);
+    const int64_t res_cells = i64_min(pos_t + 1, kv_resident);
     const int n_res_pages = (int) ((res_cells + kZhaPage - 1) / kZhaPage);
 
     int n_sel = 0;
@@ -842,7 +845,7 @@ __global__ void gqa_decode_attn_sparse_k8v4_kernel(
             n_sel = sel_counts[(size_t) t * n_head + h];
             recent_p0 = compute_recent_page0(pos_t, kv_resident, recent_tokens);
             const int64_t tail_start = kv_resident + (int64_t) recent_p0 * kZhaPage;
-            tail_cells = max((int64_t) 0, pos_t + 1 - tail_start);
+            tail_cells = i64_max(0, pos_t + 1 - tail_start);
         }
     }
     const int n_tail_pages = (int) ((tail_cells + kZhaPage - 1) / kZhaPage);
@@ -863,7 +866,7 @@ __global__ void gqa_decode_attn_sparse_k8v4_kernel(
 
         if (lp < n_res_pages) {
             const int64_t c0 = (int64_t) lp * kZhaPage;
-            n_cells = (int) min((int64_t) kZhaPage, res_cells - c0);
+            n_cells = (int) i64_min((int64_t) kZhaPage, res_cells - c0);
             mode = 0;
             base_row = c0;
         } else if (lp < n_res_pages + n_sel) {
@@ -879,7 +882,7 @@ __global__ void gqa_decode_attn_sparse_k8v4_kernel(
         } else {
             const int tp = lp - n_res_pages - n_sel;
             const int fp = recent_p0 + tp;
-            n_cells = (int) min((int64_t) kZhaPage, tail_cells - (int64_t) tp * kZhaPage);
+            n_cells = (int) i64_min((int64_t) kZhaPage, tail_cells - (int64_t) tp * kZhaPage);
             const int slot = (!exact && fp < built) ? pmap_g[fp] : -1;
             if (slot >= 0) {
                 mode = 1;

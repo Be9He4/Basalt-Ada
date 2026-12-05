@@ -74,9 +74,11 @@ __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     while (k + 1 < n && i >= first[k + 1]) ++k;
     return k;
 }
+__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
+__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
 __device__ __forceinline__ int64_t row_hi(const Range& r, int t) { return r.causal ? row_pos0(r) + t + 1 : r.hi; }
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return r.window > 0 ? max((int64_t) 0, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
+    return r.window > 0 ? i64_max(0, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
@@ -92,7 +94,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const Range& r = segs.r[k];
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
-    const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
+    const int used = (int) i64_max(1, i64_min((int64_t) gx, chunks));
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
     float l = 0.0f, a = 0.0f;
@@ -324,12 +326,12 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     for (int j = 0; j < NTL; ++j) {
         tile_hi[j] = 0;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) tile_hi[j] = max(tile_hi[j], rhi[16 * j + i]);
-        hi_max = max(hi_max, tile_hi[j]);
+        for (int i = 0; i < 16; ++i) tile_hi[j] = i64_max(tile_hi[j], rhi[16 * j + i]);
+        hi_max = i64_max(hi_max, tile_hi[j]);
     }
     const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
-    const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
+    const int pre = (int) i64_max(0, i64_min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
     pdl_wait();
     for (int idx = tid; idx < R * HD; idx += 128) {

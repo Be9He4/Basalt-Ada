@@ -24,6 +24,9 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("bailingmoe3 zha_mla ") + what + ": " + cudaGetErrorString(e));
 }
 
+__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
+__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -585,7 +588,7 @@ zha_mla_attend_dec_kernel(const float* __restrict__ q_full,
 
     const int64_t keys = pos0 + t + 1;
     const int n_sel = sel_count ? *sel_count : 0;
-    const int n_rec_rows = (int) max(0LL, keys - recent_start);
+    const int n_rec_rows = (int) i64_max(0, keys - recent_start);
     const int n_rec_ch = (n_rec_rows + mqa::kChunk - 1) / mqa::kChunk;
     const int has_sum = (nf > 0) ? 1 : 0;
     const int total_items = n_sel + n_rec_ch + has_sum;
@@ -798,7 +801,7 @@ zha_mla_attend_prefill_kernel(const float* __restrict__ q_full,
     const int kh = (w / G) & 1, cp = w / (2 * G);
 
     const int n_sel = sel_count ? *sel_count : 0;
-    const int64_t n_rec_rows = max(0LL, n - recent_start);
+    const int64_t n_rec_rows = i64_max(0, n - recent_start);
     const int n_rec_tiles = (int) ((n_rec_rows + kMmaCells - 1) / kMmaCells);
     const int total_tiles = n_sel * 2 + n_rec_tiles;
 
@@ -812,7 +815,7 @@ zha_mla_attend_prefill_kernel(const float* __restrict__ q_full,
             const int c_id = sel_list[k];
             const int slot = sel_slot[k];
             const int64_t j0 = (int64_t) c_id * C + sub * kMmaCells;
-            const int tn = (int) min((int64_t) kMmaCells, max(0LL, n - j0));
+            const int tn = (int) i64_min((int64_t) kMmaCells, i64_max(0, n - j0));
             pre_tn = tn;
             const int64_t cache_base = (int64_t) slot * C + sub * kMmaCells;
 #pragma unroll
@@ -823,7 +826,7 @@ zha_mla_attend_prefill_kernel(const float* __restrict__ q_full,
         } else {
             const int rt = tile_idx - n_sel * 2;
             const int64_t j0 = recent_start + (int64_t) rt * kMmaCells;
-            const int tn = (int) min((int64_t) kMmaCells, max(0LL, n - j0));
+            const int tn = (int) i64_min((int64_t) kMmaCells, i64_max(0, n - j0));
             pre_tn = tn;
 #pragma unroll
             for (int kk = 0; kk < kPer; ++kk) {
