@@ -17,6 +17,7 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -231,6 +232,21 @@ int main() {
               "spill prior: non-monotonic block drafts take a wider window when resident");
         const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
         check(learned <= 3, "spill prior: measured round times still govern once observed");
+    }
+    {   // DraftCumAdapt: high acceptance lowers cur to kLo; low acceptance (when exp >= 1.5) raises cur toward kHi
+        basalt::core::DraftCumAdapt cold;
+        cold.observe_expected(1.0, 0);   // single cold miss with exp < 1.5 stays at base
+        check(cold.th() == cold.base, "draft_cum: single cold miss (exp < 1.5) stays at base");
+
+        basalt::core::DraftCumAdapt hi;
+        for (int i = 0; i < 40; ++i) hi.observe_expected(2.0, 3);   // obs/exp >= 1.1
+        check(hi.th() < hi.base && hi.th() <= 0.251f * basalt::core::draft_cum_scale(),
+              "draft_cum: strong acceptance lowers threshold to kLo");
+
+        basalt::core::DraftCumAdapt lo;
+        for (int i = 0; i < 40; ++i) lo.observe_expected(2.0, 1);   // obs/exp = 0.5 <= 0.6
+        check(lo.th() > lo.base && lo.th() >= 0.549f * basalt::core::draft_cum_scale(),
+              "draft_cum: weak acceptance raises threshold toward kHi");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
