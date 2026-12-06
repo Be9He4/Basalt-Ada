@@ -124,6 +124,12 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
+    std::string loop_path;
+    int loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)
+    float loopcd_omega = 0.0f;             ///< --loopcd-omega F (0.0 = off)
+    std::string loopcd_ref = "first";      ///< --loopcd-ref first|penult
+    float loopcd_outlier_thresh = 8.0f;    ///< --loopcd-outlier-thresh F (0 = off)
 };
 
 }  // namespace basalt::models::qwen4exp
