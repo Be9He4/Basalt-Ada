@@ -63,7 +63,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const bool kv_par = par_ && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
     const bool pdl_ok = kv_par && !st_.kv_rot && qsa_dec_fused_supported(s) &&
-                        qsa_dec_attn_supported(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf() && have_pre_;
+                        qsa_dec_attn_fused_route(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf() && have_pre_;
     // in every full row the head's blocks start with the final mixer read (they read only weights before they wait)
     const bool head_pdl = pdl_ok || (full && par_ && dec_draft_hcf());
     std::unique_ptr<PdlScope> psc;
@@ -204,7 +204,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         kv_open_ = false;
         pscope(true);   // the attention follows the join
         bool aq_done = false;
-        if (!st_.kv_rot && qsa_dec_attn_supported(pools, s)) {   // the gate in the merge writes the q8_1 rows
+        if (!st_.kv_rot && qsa_dec_attn_fused_route(pools, s)) {   // the gate in the merge writes the q8_1 rows
             aq_done = true;
             qsa_dec_attn(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, qfull_, attn32_, (void*) xq_);
         } else {
