@@ -34,10 +34,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release_pkg\bin | Out-Null
 
-          # 收集编译生成的 exe 和 dll
-          foreach ($dir in @("bin", "build-ada\bin", "build-ada")) {
+          # 收集编译生成的 exe 和 dll（路径末尾必须带 \*，-Include 才会生效）
+          foreach ($dir in @("bin", "build-ada\bin", "build-ada\Release", "build-ada")) {
             if (Test-Path $dir) {
-              Get-ChildItem -Path $dir -File -Include *.exe,*.dll -ErrorAction SilentlyContinue |
+              Get-ChildItem -Path "$dir\*" -File -Include *.exe,*.dll -ErrorAction SilentlyContinue |
                 Copy-Item -Destination release_pkg\bin -Force
             }
           }
@@ -45,20 +45,29 @@ jobs:
           # 收集 CUDA 13 运行时 DLL（兼容 bin 和 bin\x64）
           foreach ($cudaBin in @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\bin\x64")) {
             if (Test-Path $cudaBin) {
-              Get-ChildItem -Path $cudaBin -File -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll,nvrtc*.dll -ErrorAction SilentlyContinue |
+              Get-ChildItem -Path "$cudaBin\*" -File -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll,nvrtc*.dll,nvJitLink*.dll -ErrorAction SilentlyContinue |
                 Copy-Item -Destination release_pkg\bin -Force
             }
           }
 
-          # 附带模型转换脚本与依赖清单
-          if (Test-Path "tools\convert") {
-            Copy-Item -Path "tools\convert" -Destination "release_pkg\tools\convert" -Recurse -Force
+          # 整拷 tools 目录与 Python 依赖清单，防止 convert.py 缺同级脚本
+          if (Test-Path "tools") {
+            Copy-Item -Path "tools" -Destination "release_pkg\tools" -Recurse -Force
           }
           if (Test-Path "requirements.txt") {
             Copy-Item -Path "requirements.txt" -Destination "release_pkg\" -Force
           }
 
+          # 打印打包清单并强制校验：缺 basalt.exe 或 CUDA DLL 直接报错
           Get-ChildItem -Path release_pkg\bin
+          if (-not (Test-Path "release_pkg\bin\basalt.exe")) {
+            Write-Error "Missing release_pkg\bin\basalt.exe!"
+            exit 1
+          }
+          if (-not (Get-ChildItem -Path "release_pkg\bin\cudart64_*.dll")) {
+            Write-Error "Missing CUDA runtime DLL (cudart64_*.dll)!"
+            exit 1
+          }
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
