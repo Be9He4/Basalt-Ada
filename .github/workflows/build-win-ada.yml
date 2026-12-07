@@ -1,0 +1,68 @@
+name: Build Basalt-Ada (Windows sm_89)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Basalt-Ada
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: '13.2.0'
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Configure and Build (sm_89 + Qwen4 only)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set "PATH=%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%"
+          cmake -S . -B build-ada -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_CUDA_ARCHITECTURES=89 ^
+            -DBASALT_MODELS=qwen4exp
+          cmake --build build-ada -j
+
+      - name: Package Binary, CUDA DLLs, and Converter
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_pkg\bin | Out-Null
+
+          # 收集编译生成的 exe 和 dll
+          foreach ($dir in @("bin", "build-ada\bin", "build-ada")) {
+            if (Test-Path $dir) {
+              Get-ChildItem -Path $dir -File -Include *.exe,*.dll -ErrorAction SilentlyContinue |
+                Copy-Item -Destination release_pkg\bin -Force
+            }
+          }
+
+          # 收集 CUDA 13 运行时 DLL（兼容 bin 和 bin\x64）
+          foreach ($cudaBin in @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\bin\x64")) {
+            if (Test-Path $cudaBin) {
+              Get-ChildItem -Path $cudaBin -File -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll,nvrtc*.dll -ErrorAction SilentlyContinue |
+                Copy-Item -Destination release_pkg\bin -Force
+            }
+          }
+
+          # 附带模型转换脚本与依赖清单
+          if (Test-Path "tools\convert") {
+            Copy-Item -Path "tools\convert" -Destination "release_pkg\tools\convert" -Recurse -Force
+          }
+          if (Test-Path "requirements.txt") {
+            Copy-Item -Path "requirements.txt" -Destination "release_pkg\" -Force
+          }
+
+          Get-ChildItem -Path release_pkg\bin
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: basalt-ada-win64-sm89-qwen4
+          path: release_pkg
+          retention-days: 7
