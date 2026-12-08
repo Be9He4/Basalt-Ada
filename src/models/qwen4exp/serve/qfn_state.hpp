@@ -389,6 +389,7 @@ private:
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    size_t vram_sweep_used = 0;   // total_b - free_b at the last release_vram_backing sweep
     Clock::time_point kv_mapped_at{};   // last elastic KV map time (paged-driver telemetry lag guard, #1420)
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -481,6 +482,7 @@ private:
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note() override;
+    void vram_commit_sweep() override;
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
