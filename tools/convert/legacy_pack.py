@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
-import struct
 import sys
+import tempfile
 
 import numpy as np
 
@@ -489,10 +490,8 @@ def add_legacy_pack(a, die) -> None:
 class _tempfile:
     """A uniquely named temp file for append_section's source, removed on exit."""
     def __enter__(self):
-        import tempfile
         fd, path = tempfile.mkstemp(prefix="legacy-pack-", suffix=".bin")
         self.path = pathlib.Path(path)
-        import os
         os.close(fd)
         return self.path
 
