@@ -590,6 +590,7 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool QfnRuntime::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
+    ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait;
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
