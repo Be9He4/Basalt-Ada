@@ -14,3 +14,5 @@ __pycache__/
 /mtp/
 /.ccache/
 .DS_Store
+
+GUIDE.md
