@@ -194,6 +194,31 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories})
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+find_program(_qwen4exp_cuobjdump NAMES cuobjdump
+  HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
+if(_qwen4exp_cuobjdump)
+  # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
+  set(_qwen4exp_kernel_archives
+    core kernels window_gemm mmq
+    prefill_fp8 prefill_fp4 prefill_mxfp8 prefill_q8
+    model_qwen4exp_kernels model_qwen4exp_prefill)
+  set(_qwen4exp_stack_inputs)
+  foreach(_archive IN LISTS _qwen4exp_kernel_archives)
+    list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
+  endforeach()
+  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/$<CONFIG>")
+  set(_qwen4exp_stack_header "${_qwen4exp_stack_dir}/qwen4exp_kernel_stack.hpp")
+  set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
+  add_custom_command(OUTPUT "${_qwen4exp_stack_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DCUOBJDUMP=${_qwen4exp_cuobjdump}"
+      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}"
+    DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
+    COMMENT "Measuring qwen4exp kernel stack sizes"
+    VERBATIM)
+  target_sources(model_qwen4exp PRIVATE "${_qwen4exp_stack_header}")
+  target_include_directories(model_qwen4exp PRIVATE "${_qwen4exp_stack_dir}")
+  target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
+endif()
 if(BUILD_TESTING)
   # which --kv formats run with batch slots, and the refusal for the rest (host only)
   add_executable(qwen4exp_kv_batch_test tests/models/qwen4exp/cli/kv_batch_test.cpp)
@@ -863,6 +888,11 @@ if(BUILD_TESTING)
   target_link_libraries(expert_cache_segmented_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
   set_tests_properties(expert_cache_segmented_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  # seg_start_below: the boundary kv_fit's retry shrinks to, pinned against shrink and slots_after_shrink
+  add_executable(expert_cache_seg_start_test tests/core/expert_cache_seg_start_test.cpp)
+  target_link_libraries(expert_cache_seg_start_test PRIVATE model_qwen4exp_engine)
+  basalt_gpu_test(NAME expert_cache_seg_start_test COMMAND expert_cache_seg_start_test)
+  set_tests_properties(expert_cache_seg_start_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(file_expert_homes_test tests/core/file_expert_homes_test.cpp)
   target_link_libraries(file_expert_homes_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_homes_test)
@@ -1999,7 +2029,7 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -2311,6 +2341,11 @@ if(BUILD_TESTING)
   else()
     set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
   endif()
+
+  add_executable(kq_cpu_rows_test tests/kernels/cpu/kq_cpu_rows_test.cpp)
+  target_link_libraries(kq_cpu_rows_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME kq_cpu_rows_test COMMAND kq_cpu_rows_test)
+  set_tests_properties(kq_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
   # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 

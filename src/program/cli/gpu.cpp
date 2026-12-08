@@ -107,6 +107,29 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
     }
+    // An opted-in model sets its stack limit before the load measures VRAM.
+    const size_t stack_bytes = adapter != nullptr ? adapter->kernel_stack_limit_bytes(gc.cards.size() == 1) : 0;
+    if (stack_bytes != 0) {
+        bool stack_set = true;
+        int prev = 0;
+        const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
+        if (!have_prev) (void) cudaGetLastError();
+        for (const auto& c : gc.cards) {
+            if (cudaSetDevice(c.device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                stack_set = false;
+                continue;
+            }
+            if (const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes); e != cudaSuccess) {
+                stack_set = false;
+                basalt::log::warn("basalt", "gpu %d: stack limit %zu bytes refused: %s", c.device, stack_bytes,
+                                  cudaGetErrorString(e));
+                (void) cudaGetLastError();
+            }
+        }
+        if (have_prev) (void) cudaSetDevice(prev);
+        if (stack_set) basalt::log::info("basalt", "gpu stack limit: %zu bytes a thread", stack_bytes);
+    }
     return std::nullopt;
 }
 
