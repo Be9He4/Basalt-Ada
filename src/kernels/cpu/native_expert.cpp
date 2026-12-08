@@ -74,14 +74,11 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
     }
 }
 
-bool kq256_kquant(int type) noexcept {
-    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-           type == GGML_TYPE_Q6_K;
-}
-
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
     if (!avx2 || nt < 2) return false;
-    if (kq256_kquant(type)) return true;
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) return true;
+    if (type == GGML_TYPE_Q2_K) return nt >= 3;
+    if (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
     return false;
