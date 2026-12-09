@@ -272,8 +272,10 @@ void QfnEngine::xq_settle() {
 }
 
 // `pre_ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
-bool QfnEngine::xq_round(bool pre_ranked) {
+bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
     xq_settle();
+    struct EvictCopy { uint8_t* dst; const void* src; size_t bytes; int64_t layer; int32_t slot; };
+    std::vector<EvictCopy> evicts;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
     if (!pre_ranked) {
@@ -389,8 +391,10 @@ bool QfnEngine::xq_round(bool pre_ranked) {
                     return true;   // no free place: a later round
                 }
             } else {
-                if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(s.lout),
-                                    cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                if (defer_copies) {
+                    evicts.push_back({dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(s.lout), s.lout, slot});
+                } else if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(s.lout),
+                                           cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                     src.spare_return(s.lout, off);
                     basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                                  (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
@@ -437,7 +441,20 @@ bool QfnEngine::xq_round(bool pre_ranked) {
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        if (defer_copies && !evicts.empty()) {
+            ver.set_post_launch([this, evicts = std::move(evicts)] {
+                const basalt::core::OnDevice on(0);
+                for (const EvictCopy& ev : evicts) {
+                    if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess)
+                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                          (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
+                }
+                cudaEventRecord(adapt_ev, adapt_stream);
+                (void) cudaStreamQuery(adapt_stream);
+            });
+        } else {
+            cudaEventRecord(adapt_ev, adapt_stream);
+        }
         xq_stage = 1;
     }
     // 2-tier SSD -> RAM promotion during xq_round's draft shadow (after xq_settle has synced prior copies):
@@ -505,10 +522,10 @@ bool QfnEngine::xq_round(bool pre_ranked) {
 }
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
-bool QfnEngine::xq_advance(bool wait) {
+bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
-    if (xq_stage == 2) ver.flush_post_launch();
+    ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait;
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
     if (xq_stage == 1) {
@@ -574,7 +591,8 @@ bool QfnEngine::xq_advance(bool wait) {
                     for (size_t k = 0; k < sidx.size(); ++k) xq[sidx[k]].bounce_slot = (int16_t) k;
                 }
             }
-            auto copies = [&, pw] {
+            auto copies = [this, pw] {
+                const basalt::core::OnDevice on(0);
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
                 std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
                 for (uint32_t i = 0; i < (uint32_t) xq.size(); ++i)
@@ -600,7 +618,7 @@ bool QfnEngine::xq_advance(bool wait) {
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+            if (defer_copies || std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
                     return x.p2p || x.bounce_slot >= 0 || srcp->pinned(x.layer, x.in);
                 }))
                 ver.set_post_launch(std::move(copies));
