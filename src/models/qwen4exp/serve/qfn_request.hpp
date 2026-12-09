@@ -160,6 +160,9 @@ private:
     int64_t relaxed_kept{};
     std::vector<int32_t> drafts{};
     std::vector<float> dprob{};
+    int64_t df2_drawn_pos_{-1};
+    int32_t df2_drawn_anchor_{-1};
+    int df2_drawn_n_{0};
     basalt::core::DraftCumAdapt cum_adapt{};   // this request's draft threshold
     std::vector<int32_t> sbuf{};
     int64_t sfx_windows{};

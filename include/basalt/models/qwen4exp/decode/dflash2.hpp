@@ -42,6 +42,10 @@ public:
     bool loaded() const { return loaded_; }
     int block_size() const { return block_size_; }
     int max_drafts() const { return std::max(0, block_size_ - 1); }
+    int selector_top_k() const { return selector_top_k_; }
+    const int32_t* last_ids_dev() const { return d_out_ids_; }
+    const int32_t* last_q_ids_dev() const { return d_q_ids_; }
+    const float* last_q_p_dev() const { return d_q_p_; }
     int sliding_window() const { return sliding_window_; }
     int tap_slot(int layer) const;
 
@@ -171,6 +175,8 @@ private:
     int32_t* d_pos_ = nullptr;
     int32_t* d_out_ids_ = nullptr;
     float* d_out_probs_ = nullptr;
+    int32_t* d_q_ids_ = nullptr;
+    float* d_q_p_ = nullptr;
     float* d_mask_x_ = nullptr;
     bool mask_x_set_ = false;
     float* d_pairs_ = nullptr;

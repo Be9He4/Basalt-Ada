@@ -122,6 +122,8 @@ void QfnDflash2::release() {
     if (pred_host_) { cudaFreeHost(pred_host_); pred_host_ = nullptr; }
     if (succ_host_) { cudaFreeHost(succ_host_); succ_host_ = nullptr; }
     d_pred_ = d_succ_ = nullptr;
+    d_q_ids_ = nullptr;
+    d_q_p_ = nullptr;
     loaded_ = false;
 }
 
@@ -500,6 +502,8 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_tok_ = d_pos_ ? d_pos_ + block_size_ * 3 : nullptr;
     d_out_ids_ = (int32_t*) dev_alloc((size_t) (block_size_ - 1) * sizeof(int32_t), err);
     d_out_probs_ = (float*) dev_alloc((size_t) (block_size_ - 1) * sizeof(float), err);
+    d_q_ids_ = (int32_t*) dev_alloc((size_t) std::max(1, block_size_ - 1) * (size_t) selector_top_k_ * sizeof(int32_t), err);
+    d_q_p_ = (float*) dev_alloc((size_t) std::max(1, block_size_ - 1) * (size_t) selector_top_k_ * sizeof(float), err);
     d_mask_x_ = (float*) dev_alloc((size_t) std::max(1, block_size_ - 1) * (size_t) hidden_size_ * sizeof(float), err);
     d_pairs_ = (float*) dev_alloc(
         basalt::kernels::candidate_path_pair_floats(std::max(1, block_size_ - 1), selector_top_k_) * sizeof(float), err);
@@ -539,7 +543,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     if (!d_act_ || !d_acc_ || !d_x_ || !d_xn_ || !d_tmp_ || !d_dyn_ || !d_q_ || !d_qo_ ||
         !d_k_ || !d_v_ || !d_gate_ || !d_up_ || !d_attn_scratch_ || !d_head_xq_ ||
         !d_logits_ || !d_sel_h_ || !d_lp_ || !d_lp_scratch_ || !d_tok_ || !d_pos_ || !d_out_ids_ || !d_out_probs_ ||
-        !d_mask_x_ || !d_pairs_ || !d_c_act_ || !d_c_xn_ || !d_c_k_ || !d_c_v_ || !d_c_pos_) {
+        !d_q_ids_ || !d_q_p_ || !d_mask_x_ || !d_pairs_ || !d_c_act_ || !d_c_xn_ || !d_c_k_ || !d_c_v_ || !d_c_pos_) {
         return false;
     }
 
@@ -1051,9 +1055,13 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     }
 
     basalt::kernels::CandidateDraw draw;
-    draw.temperature = temp;
-    draw.seed = seed;
-    draw.pos0 = pos + 1;
+    if (temp > 0.0f) {
+        draw.temperature = temp;
+        draw.seed = seed;
+        draw.pos0 = pos + 1;
+        draw.q_ids = d_q_ids_;
+        draw.q_p = d_q_p_;
+    }
     basalt::kernels::candidate_path(d_lp_, basalt::kernels::kLogprobStride, selector_top_k_, d_sel_h_,
                                     d_pred_, d_succ_, selector_rank_, d_tok_, n_draft,
                                     d_out_ids_, d_out_probs_, draw, stream, d_pairs_);

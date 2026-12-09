@@ -46,6 +46,9 @@ void QfnRequest::seed_tiers() {
 void QfnRequest::decode_state_begin() {
     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
+    df2_drawn_pos_ = -1;
+    df2_drawn_anchor_ = -1;
+    df2_drawn_n_ = 0;
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
     if (runtime_.o.suffix_draft > 0 && (!in_slot || solo_req))
         runtime_.sfx->sync(ids32.data(), ids32.size());
@@ -283,6 +286,33 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         };
         user_c = cv == &runtime_.ver ? runtime_.win_pool_user : (void*) &runtime_.split_drive_b;
         user_o = cv == &runtime_.ver ? (void*) &runtime_.split_drive_b : runtime_.win_pool_user;
+        const int drawn_n = df2_drawn_n_;
+        df2_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
+        if (runtime_.dflash2_on && !req_sp.greedy && req_temperature > 0.0f) {
+            basalt::kernels::SamplerParams sp = req_sp;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            const bool narrow = basalt::kernels::sampler_list_len(sp.top_k, (int) runtime_.n_vocab) <= basalt::kernels::kSamplerNarrowMax;
+            if (!held.on && !try_pair && !relax_on && e0 == 0 && ppl == nullptr && T > 1 &&
+                drawn_n > 0 && sp.draw_drafts && narrow &&
+                df2_drawn_pos_ == p && df2_drawn_anchor_ == window[0] && T - 1 <= drawn_n) {
+                bool match = true;
+                for (int j = 0; j < T - 1; ++j) {
+                    if (window[(size_t) j + 1] != drafts[(size_t) j]) { match = false; break; }
+                }
+                if (match) {
+                    sp.n_drawn = T - 1;
+                    sp.drafts = runtime_.dflash2.last_ids_dev();
+                    sp.q_ids = runtime_.dflash2.last_q_ids_dev();
+                    sp.q_p = runtime_.dflash2.last_q_p_dev();
+                    sp.q_n = runtime_.dflash2.selector_top_k();
+                }
+            }
+            cv->set_sampling(sp);
+        }
         // the prompt rows the first window folds in send no pick: the head scores them only roughly (exact logits
         // are kept where something reads them: a scored chunk, the logit-hash diagnostic, and a sampled window's
         // kept lists, which the drafter notes as candidates)
@@ -444,15 +474,26 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
+            df2_drawn_n_ = 0;
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            const bool narrow = basalt::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) <= basalt::kernels::kSamplerNarrowMax;
+            const bool draw_on = draw_scale > 0.0f && req_sp.draw_drafts && !req_sp.greedy && req_temperature > 0.0f && narrow && !relax_on;
+            const float draw_temp = draw_on ? req_temperature * draw_scale : 0.0f;
+            const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
             drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
-                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
+                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
                                                     runtime_.main_stream, runtime_.err,
-                                                    req_temperature, req_sp.seed);
+                                                    draw_temp, req_sp.seed);
             after_launch();
             if (drafted) {
-                drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
+                drafted = runtime_.dflash2.draft_wait(n_dr, drafts.data(), dprob.data(),
                                                       runtime_.main_stream, runtime_.err);
+            }
+            if (drafted && draw_on) {
+                df2_drawn_pos_ = p + a + 1;
+                df2_drawn_anchor_ = outv[(size_t) a];
+                df2_drawn_n_ = n_dr;
             }
             if (!drafted) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
