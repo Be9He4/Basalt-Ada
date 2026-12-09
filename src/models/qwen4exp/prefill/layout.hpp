@@ -59,13 +59,7 @@ struct MmqPlan {
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
-constexpr int64_t FP4_MIN_TOKENS =
-#if BASALT_CUDA_CC >= 100
-    1024;
-#else
-    // Gate off the sm_89 FP4 prefill kernel until its FP16 activation buffer sizing is fixed; use MMQ on Ada.
-    INT64_MAX;
-#endif
+constexpr int64_t FP4_MIN_TOKENS = 1024;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;
