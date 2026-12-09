@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -85,9 +86,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    const bool had_round = std::exchange(round_begun_, false);
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
-        if (!round_begin(1, e)) return {Status::Error, e};
+        if (!had_round && !round_begin(1, e)) return {Status::Error, e};
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }

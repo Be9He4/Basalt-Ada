@@ -433,6 +433,7 @@ private:
     int win_rows{};
     int win_segs{};
     bool commit_open{};
+    bool round_begun_ = false;
     std::vector<uint8_t> kv_wait{};
     bool slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);

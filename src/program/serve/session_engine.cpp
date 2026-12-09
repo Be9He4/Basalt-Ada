@@ -1040,13 +1040,19 @@ public:
         const int b = rt_.active_slot();
         const int64_t want = std::min<int64_t>(at + T, runtime_.o.max_context);
         const basalt::model::Result r = rt_.pool_back(b, want, b != 0);
-        if (r.ok()) return 0;
-        if (r.status != basalt::model::Status::Refused) {
-            runtime_.err = r.message;
+        if (!r.ok()) {
+            if (r.status != basalt::model::Status::Refused) {
+                runtime_.err = r.message;
+                return 2;
+            }
+            kv_stop = "the KV pool has no room for this conversation to reach " + std::to_string(want) + " positions (" + r.message + ")";
+            return 1;
+        }
+        if (const basalt::model::Result rb = rt_.session().round_begin(1); !rb.ok()) {
+            runtime_.err = rb.message;
             return 2;
         }
-        kv_stop = "the KV pool has no room for this conversation to reach " + std::to_string(want) + " positions (" + r.message + ")";
-        return 1;
+        return 0;
     }
     int32_t* history_stage() {
         history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);

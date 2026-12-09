@@ -119,6 +119,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     Host::mark(-1);
+    round_begun_ = true;
     return true;
 }
 
@@ -126,6 +127,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 // commit lands first; each row's pick goes to win_out.
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    round_begun_ = false;
     solo_leave(e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
