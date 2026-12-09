@@ -258,7 +258,7 @@ int sessions(Context& context) {
     if (o.batch != 0) {
         // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as without --batch
         const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
-                        : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2).empty() ? "one slot runs batch windows only with --kv int8"
+                        : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2, o.kv_resident).empty() ? "one slot runs batch windows only with --kv fp16, --kv int8, or resident --kv q4_0"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
@@ -266,7 +266,7 @@ int sessions(Context& context) {
         }
     }
     if (o.batch > 0) {
-        const std::string why = cli::kv_batch_refusal(o.kv, o.batch);
+        const std::string why = cli::kv_batch_refusal(o.kv, o.batch, o.kv_resident);
         if (!why.empty()) {
             basalt::log::error("basalt generate", "%s", why.c_str());
             return 1;
