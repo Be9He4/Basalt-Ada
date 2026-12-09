@@ -99,12 +99,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
-    const uint64_t tp_bytes = (uint64_t) T * QDIM * sizeof(float);
+    const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
     const bool tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
                        basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
                                                           tp_bytes, m.cs);
+    const uint64_t part_off = tp_ok
+        ? ((basalt::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, m.max_blocks) + 255ull) & ~255ull)
+        : 0ull;
+    void* const part_scr = reinterpret_cast<uint8_t*>(m.attn) + part_off;
+    const uint64_t part_bytes = m.attn_bytes > part_off ? m.attn_bytes - part_off : 0ull;
     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
         const int64_t nb = std::min(m.sel_batch, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -121,8 +126,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                          m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                               m.max_blocks, s, m.sel_scores, m.cs, active);
-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                        m.sel_ids + t0 * m.cap, m.cs, active);
+        if (!basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                  m.sel_ids + t0 * m.cap, part_scr, part_bytes, m.cs, active))
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                            m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
             if (m.tp_ref_sc == nullptr) {
