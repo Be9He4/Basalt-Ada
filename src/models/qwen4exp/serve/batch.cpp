@@ -150,6 +150,9 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
                 sp.q_p = dflash2.last_q_p_dev(s.b_);
                 sp.q_n = dflash2.selector_top_k();
             }
+            if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+                !ver.reserve_wide_sampler(e))
+                return false;
             ver.set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;
