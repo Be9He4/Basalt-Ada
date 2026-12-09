@@ -153,17 +153,14 @@ private:
     float* d_acc_ = nullptr;
     float* d_x_ = nullptr;
     float* d_xn_ = nullptr;
-    float* d_bh_ = nullptr;
     float* d_tmp_ = nullptr;
     float* d_dyn_ = nullptr;
     float* d_q_ = nullptr;
     float* d_qo_ = nullptr;
     float* d_k_ = nullptr;
     float* d_v_ = nullptr;
-    float* d_ao_ = nullptr;
     float* d_gate_ = nullptr;
     float* d_up_ = nullptr;
-    float* d_h_ = nullptr;
     float* d_attn_scratch_ = nullptr;
     void* d_head_xq_ = nullptr;
     float* d_logits_ = nullptr;

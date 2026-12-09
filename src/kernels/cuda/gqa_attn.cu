@@ -107,9 +107,9 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;
-    if (gated16) {
-        const float g = gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d];
-        gated16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(o / (1.0f + expf(-g))));
+    if (gated16) {   // gated by gate_q's row, or (no gate_q) the attention output alone, rounded to bf16 once
+        const float v = gate_q ? o / (1.0f + expf(-gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d])) : o;
+        gated16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
 }
 
@@ -1352,7 +1352,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, bool causal) {
+                     float* out, void* stream, bool block, KvInt8 q8, bool causal, uint16_t* out16) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || hi < pos0 + T || q8.fp4) {
         basalt::log::error("basalt", "gqa_window_attn: invalid arguments");
@@ -1373,12 +1373,12 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
         std::exit(1);
     }
-    if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
-    else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
+    if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, nullptr, out16);
+    else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, nullptr, out16);
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -1414,8 +1414,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         }
     }
     const cudaStream_t s = (cudaStream_t) stream;
-    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, nullptr, wide);
-    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, nullptr, wide);
+    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
+    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }
