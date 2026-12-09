@@ -299,7 +299,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
+    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc_ffn && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
@@ -311,7 +311,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
-        if (dec_hc) {
+        if (dec_hc_ffn) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;

@@ -41,7 +41,7 @@ int64_t elastic_kv_floor(Context& context) {
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    return o.serve && !split_same && !g.dense() && !o.vram_elastic &&
            o.max_context > kv_base ? kv_base : 0;
 }
 

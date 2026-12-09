@@ -63,7 +63,11 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_k8v5) {
+    if (q0.kv_hybrid) {
+        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
+        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+        st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_k8v5) {
         st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
         st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_q4) {

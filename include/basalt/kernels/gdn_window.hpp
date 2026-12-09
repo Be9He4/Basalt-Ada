@@ -99,7 +99,8 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 /// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
 /// as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                           bool with_norm = true);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);

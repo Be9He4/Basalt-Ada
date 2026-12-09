@@ -73,33 +73,35 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             Host::mark(Host::kAdaptJoin);
         }
         {
+            auto spawn_copies = [&] {
+                if (std::function<void()> copies = ver.take_post_launch()) {
+                    if (basalt::core::diagnostics().decode_timing) {
+                        ba_thr.run([this, copies = std::move(copies)] {
+                            const auto start = Clock::now();
+                            copies();
+                            adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                          Clock::now() - start).count(), std::memory_order_relaxed);
+                        });
+                    } else {
+                        ba_thr.run(std::move(copies));
+                    }
+                    ba_job = true;
+                }
+            };
             if (xq_stage != 0) {
                 const int was = xq_stage;
-                ok = xq_advance(true);
+                ok = xq_advance(o.reproducible || running > 1, true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2) {
-                    if (std::function<void()> copies = ver.take_post_launch()) {
-                        if (basalt::core::diagnostics().decode_timing) {
-                            ba_thr.run([this, copies = std::move(copies)] {
-                                const auto start = Clock::now();
-                                copies();
-                                adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                              Clock::now() - start).count(), std::memory_order_relaxed);
-                            });
-                        } else {
-                            ba_thr.run(std::move(copies));
-                        }
-                        ba_job = true;
-                    }
-                }
+                if (ok && was == 1 && xq_stage == 2) spawn_copies();
                 acted = true;
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
-                ok = xq_round();
+                ok = xq_round(false, true);
                 ba_swaps += (int64_t) xq.size();
                 ba_noplace += xq_noplace - np0;
                 ++ba_rounds;
+                if (ok && xq_stage == 1) spawn_copies();
                 acted = true;
             }
         }

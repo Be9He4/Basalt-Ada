@@ -56,6 +56,13 @@ int num(const Json& m, const char* k, bool& ok) {
     if (!whole) { ok = false; return 0; }
     return v->neg ? -(int) v->u : (int) v->u;
 }
+int num2(const Json& m, const char* k1, const char* k2, bool& ok) {
+    const Json* v = m.get(k1);
+    if (v == nullptr) v = m.get(k2);
+    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
+    if (!whole) { ok = false; return 0; }
+    return v->neg ? -(int) v->u : (int) v->u;
+}
 
 float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t) h << 16;
@@ -71,21 +78,21 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
     bool ok = true;
-    c.layers = num(*d, "layers", ok);
-    c.block = num(*d, "block", ok);
+    c.layers = num2(*d, "layers", "n_layers", ok);
+    c.block = num2(*d, "block", "block_size", ok);
     c.mask_id = num(*d, "mask_token_id", ok);
-    c.window = num(*d, "window", ok);
-    c.n_head = num(*d, "heads", ok);
-    c.n_kv = num(*d, "kv_heads", ok);
+    c.window = num2(*d, "window", "sliding_window", ok);
+    c.n_head = num2(*d, "heads", "n_head", ok);
+    c.n_kv = num2(*d, "kv_heads", "n_head_kv", ok);
     c.head_dim = num(*d, "head_dim", ok);
-    c.ff = num(*d, "ff", ok);
-    c.conv_group = num(*d, "conv_group", ok);
-    c.rank = num(*d, "rank", ok);
-    c.top_k = num(*d, "top_k", ok);
+    c.ff = num2(*d, "ff", "intermediate_size", ok);
+    c.conv_group = num2(*d, "conv_group", "conv_group_size", ok);
+    c.rank = num2(*d, "rank", "selector_rank", ok);
+    c.top_k = num2(*d, "top_k", "selector_top_k", ok);
     const Json* th = d->get("rope_theta");
-    const Json* eps = d->get("eps");
-    const Json* causal = d->get("causal");
-    const Json* t = d->get("target_layers");
+    const Json* eps = d->get("eps") ? d->get("eps") : d->get("rms_norm_eps");
+    const Json* causal = d->get("causal") ? d->get("causal") : d->get("is_causal");
+    const Json* t = d->get("target_layers") ? d->get("target_layers") : d->get("target_layer_ids");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -238,7 +245,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         const Json* t = tens->get(name);
         const Json* ty = t ? t->get("type") : nullptr;
         type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
-        const uint64_t want = type == "BF16"           ? (uint64_t) elems * 2
+        const uint64_t want = type == "F32"            ? (uint64_t) elems * 4
+                              : type == "BF16"         ? (uint64_t) elems * 2
                               : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
                               : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
                                                        : 0;
@@ -248,17 +256,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
         return true;
     };
-    auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
-        std::string type;
-        if (!find_as(name, elems, off, type)) return false;
-        if (type != "BF16") { err = "dflash2: tensor " + name + " is not BF16"; return false; }
-        return true;
-    };
     // the selector's codebooks, [vocab][rank] each (the vocabulary checked at bind).  With a draft vocabulary the device
     // holds the listed tokens' rows only (kernels::SelectorRows): the whole tables stay in mapped host memory for the
     // other tokens, and the section goes to the device without them.
-    const std::string pred_name = "candidate_selector.predecessor_codebook";
-    const std::string succ_name = "candidate_selector.successor_codebook";
+    const bool legacy_sel = tens->get("candidate_selector.predecessor_codebook") == nullptr &&
+                            tens->get("selector.pred") != nullptr;
+    const std::string pred_name = legacy_sel ? "selector.pred" : "candidate_selector.predecessor_codebook";
+    const std::string succ_name = legacy_sel ? "selector.succ" : "candidate_selector.successor_codebook";
     {
         const Json* t = tens->get(pred_name);
         const Json* b = t ? t->get("bytes") : nullptr;
@@ -266,37 +270,49 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     }
     const uint64_t table_bytes = (uint64_t) sel_rows_ * c_.rank * 2;
     uint64_t pred_off = 0, succ_off = 0;
-    if (!find(pred_name, sel_rows_ * c_.rank, pred_off) || !find(succ_name, sel_rows_ * c_.rank, succ_off)) return false;
+    std::string pred_type, succ_type;
+    if (!find_as(pred_name, sel_rows_ * c_.rank, pred_off, pred_type) ||
+        !find_as(succ_name, sel_rows_ * c_.rank, succ_off, succ_type))
+        return false;
+    if (pred_type != "BF16" || succ_type != "BF16") {
+        err = "dflash2: selector codebooks must be BF16";
+        return false;
+    }
     const auto* pred_data = reinterpret_cast<const uint16_t*>(host.data() + pred_off);
     const auto* succ_data = reinterpret_cast<const uint16_t*>(host.data() + succ_off);
     const uint64_t cut[2] = {std::min(pred_off, succ_off), std::max(pred_off, succ_off)};   // in the section's order
     std::vector<int32_t> listed;
-    // the shortlist keeps the device offsets past each cut aligned, and takes codebooks that do not overlap
-    bool shortlist = dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed &&
-                     table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
+    // the shortlist or host-mapped codebooks keep the device offsets past each cut aligned, and take codebooks that do not overlap
+    const bool can_cut = table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
+    bool shortlist = dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed && can_cut;
+    bool cut_cb = false;
     if (shortlist) {
         if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
         if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
             basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
             shortlist = false;
+        } else {
+            cut_cb = true;
         }
+    } else if (can_cut) {
+        if (map_selector_codebooks(pred_data, succ_data, table_bytes)) cut_cb = true;
     }
     // a span's place on the device: the section's offset less the cut codebooks before it
     auto dev_off = [&](uint64_t off) {
-        if (!shortlist) return off;
+        if (!cut_cb) return off;
         return off - (off >= cut[0] + table_bytes ? table_bytes : 0) - (off >= cut[1] + table_bytes ? table_bytes : 0);
     };
     auto in_cut = [&](uint64_t off, uint64_t bytes) {
         for (uint64_t c : cut)
-            if (shortlist && off < c + table_bytes && c < off + bytes) return true;
+            if (cut_cb && off < c + table_bytes && c < off + bytes) return true;
         return false;
     };
     {   // the section's bytes to the device, less the cut codebooks
-        w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
+        w_ = (uint8_t*) dev(section.bytes - (cut_cb ? 2 * table_bytes : 0), ok);
         const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
         const uint64_t to[3] = {cut[0], cut[1], section.bytes};
-        for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
-            const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
+        for (int k = 0; ok && k < (cut_cb ? 3 : 1); ++k) {
+            const uint64_t a = cut_cb ? from[k] : 0, z = cut_cb ? to[k] : section.bytes;
             ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
@@ -308,7 +324,17 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     };
     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
         uint64_t off = 0;
-        if (!find(name, elems, off)) return nullptr;
+        std::string type;
+        if (!find_as(name, elems, off, type)) return nullptr;
+        if (type == "F32") {
+            float* d = (float*) dev((size_t) elems * 4, ok);
+            if (!ok || cudaMemcpy(d, host.data() + off, (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: out of device memory";
+                return nullptr;
+            }
+            return d;
+        }
+        if (type != "BF16") { err = "dflash2: tensor " + name + " must be F32 or BF16"; return nullptr; }
         std::vector<float> v((size_t) elems);
         const uint16_t* src = (const uint16_t*) (host.data() + off);
         for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]);
@@ -363,38 +389,123 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return m;
     };
     const int groups = (int) (N / c_.conv_group);
-    fc_ = mat("fc.weight", N, N * NT);
+    if (tens->get("fc.weight") != nullptr) {
+        fc_ = mat("fc.weight", N, N * NT);
+    } else {
+        std::vector<uint64_t> fc_off((size_t) NT);
+        std::string fc_type;
+        for (int j = 0; j < NT && err.empty(); ++j) {
+            std::string ty;
+            if (!find_as("fc." + std::to_string(j) + ".weight", N * N, fc_off[(size_t) j], ty)) break;
+            if (j == 0) fc_type = ty;
+            else if (ty != fc_type) err = "dflash2: legacy fc weights have mixed types";
+        }
+        if (err.empty()) {
+            if (fc_type != "Q8_0" && fc_type != "BF16") {
+                err = "dflash2: unsupported legacy fc weight type " + fc_type;
+            } else {
+                const size_t row_bytes = fc_type == "Q8_0" ? (size_t) N / 32 * 34 : (size_t) N * 2;
+                const size_t part_bytes = (size_t) N * row_bytes;
+                const size_t total_bytes = (size_t) NT * part_bytes;
+                std::vector<uint8_t> inter(total_bytes);
+                for (int64_t r = 0; r < N; ++r) {
+                    for (int j = 0; j < NT; ++j) {
+                        std::memcpy(inter.data() + ((size_t) r * NT + j) * row_bytes,
+                                    host.data() + fc_off[(size_t) j] + (size_t) r * row_bytes, row_bytes);
+                    }
+                }
+                bool contig = !in_cut(fc_off[0], total_bytes);
+                for (int j = 1; j < NT && contig; ++j)
+                    if (fc_off[(size_t) j] != fc_off[0] + (uint64_t) j * part_bytes) contig = false;
+                uint8_t* w = contig ? (w_ + dev_off(fc_off[0])) : (uint8_t*) dev(total_bytes, ok);
+                if (!ok || w == nullptr) {
+                    err = "dflash2: out of device memory for legacy fc weights";
+                } else if (fc_type == "Q8_0") {
+                    if (total_bytes > q8_cap) {
+                        if (q8_tmp) cudaFree(q8_tmp);
+                        q8_tmp = nullptr;
+                        q8_cap = total_bytes;
+                        if (cudaMalloc(&q8_tmp, total_bytes) != cudaSuccess) err = "dflash2: out of device memory";
+                    }
+                    if (err.empty()) {
+                        if (cudaMemcpy(q8_tmp, inter.data(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                            err = "dflash2: fc upload failed";
+                        else {
+                            wg::q8_planes(q8_tmp, N, N * NT, w, nullptr);
+                            fc_.w = w;
+                            fc_.fmt = wg::Format::Q8;
+                        }
+                    }
+                } else {
+                    if (cudaMemcpy(w, inter.data(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                        err = "dflash2: fc upload failed";
+                    else {
+                        fc_.w = w;
+                        fc_.fmt = wg::Format::Bf16;
+                    }
+                }
+            }
+        }
+    }
     hidden_norm_ = f32("hidden_norm.weight", N);
     norm_ = f32("norm.weight", N);
-    sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
-    if (!shortlist) {
+    sel_h_ = mat(tens->get("candidate_selector.hidden_projection.weight") != nullptr
+                     ? "candidate_selector.hidden_projection.weight" : "selector.hidden.weight",
+                 c_.rank, N);
+    if (shortlist) {
+        if (!shortlist_selector(pred_data, succ_data, listed, err)) return false;
+    } else if (cut_cb) {
+        pred_ = pred_all_;
+        succ_ = succ_all_;
+        basalt::log::info("basalt dflash2", "selector codebooks mapped in %.1f MiB of pinned host memory",
+                          (double) (2 * table_bytes) / 1048576.0);
+    } else {
         pred_ = (const uint16_t*) (w_ + pred_off);
         succ_ = (const uint16_t*) (w_ + succ_off);
-    } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
-        return false;
     }
+    const bool legacy_layers = tens->get("layers.0.self_attn.q_proj.weight") == nullptr &&
+                               tens->get("blk.0.attn_q.weight") != nullptr;
     L_.resize((size_t) c_.layers);
     for (int l = 0; l < c_.layers && err.empty(); ++l) {
-        const std::string p = "layers." + std::to_string(l) + ".";
         Layer& D = L_[(size_t) l];
-        D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
-        D.k = mat(p + "self_attn.k_proj.weight", KV, N);
-        D.v = mat(p + "self_attn.v_proj.weight", KV, N);
-        D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
-        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
-        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
-        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
-        D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
-        D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
+        if (!legacy_layers) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
+            D.k = mat(p + "self_attn.k_proj.weight", KV, N);
+            D.v = mat(p + "self_attn.v_proj.weight", KV, N);
+            D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
+            D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
+            D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
+            D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
+            D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
+            D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
+            D.attn_norm = f32(p + "input_layernorm.weight", N);
+            D.post_norm = f32(p + "post_attention_layernorm.weight", N);
+            D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
+            D.k_norm = f32(p + "self_attn.k_norm.weight", c_.head_dim);
+            D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
+            D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
+        } else {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            D.q = mat(p + "attn_q.weight", AQ, N);
+            D.k = mat(p + "attn_k.weight", KV, N);
+            D.v = mat(p + "attn_v.weight", KV, N);
+            D.o = mat(p + "attn_output.weight", N, AQ);
+            D.gate = mat(p + "ffn_gate.weight", c_.ff, N);
+            D.up = mat(p + "ffn_up.weight", c_.ff, N);
+            D.down = mat(p + "ffn_down.weight", N, c_.ff);
+            D.conv_a = mat(p + "attn_conv.weight", 4LL * groups, N);
+            D.conv_f = mat(p + "ffn_conv.weight", 4LL * groups, N);
+            D.attn_norm = f32(p + "attn_norm.weight", N);
+            D.post_norm = f32(p + "ffn_norm.weight", N);
+            D.q_norm = f32(p + "attn_q_norm.weight", c_.head_dim);
+            D.k_norm = f32(p + "attn_k_norm.weight", c_.head_dim);
+            D.base_a = f32(p + "attn_conv.base", 4 * N);
+            D.base_f = f32(p + "ffn_conv.base", 4 * N);
+        }
         // a call's matrices share one format (q, k and v; gate and up; the commit's k and v)
         if (err.empty() && (D.k.fmt != D.q.fmt || D.v.fmt != D.q.fmt || D.up.fmt != D.gate.fmt))
             err = "dflash2: layer " + std::to_string(l) + "'s projections of one product are stored in different types";
-        D.attn_norm = f32(p + "input_layernorm.weight", N);
-        D.post_norm = f32(p + "post_attention_layernorm.weight", N);
-        D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
-        D.k_norm = f32(p + "self_attn.k_norm.weight", c_.head_dim);
-        D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
-        D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
     }
     if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;

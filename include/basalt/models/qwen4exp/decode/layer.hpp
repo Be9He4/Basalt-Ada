@@ -303,8 +303,8 @@ uint64_t qsa_kv_host_bytes();
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
-/// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
-/// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
+/// The elastic KV: states initialized while `floor_cells` > 0 (not a ring) back their K/V pools (mode 0) or
+/// `idx_pooled` + RoPE tables (streamed mode 1) in a KvArena with the first `floor_cells` cells backed; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
@@ -336,7 +336,7 @@ bool qsa_kv_int8();
 void qsa_set_kv_q4(bool enabled);
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
-/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
+/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
@@ -344,18 +344,12 @@ void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
 /// Whether the K/V formats rotate a QSA layer's vectors (Q4_0 and NVFP4, K8V5, the hybrid K8V4's V half).
 bool qsa_kv_rotated();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
-    // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
-    // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
-    if (st.kv_hybrid) {
-        basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
-        std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
-    }
+    if (st.kv_hybrid) return basalt::kernels::kKvHybrid;
     return st.kv_k8v5 ? basalt::kernels::kKvK8V5
-         : st.kv_q4   ? basalt::kernels::kKvQ4
-         : st.kv_int8 ? basalt::kernels::kKvInt8
-                      : basalt::kernels::kKvF16;
+                      : st.kv_q4 ? basalt::kernels::kKvQ4 : st.kv_int8 ? basalt::kernels::kKvInt8
+                                                                       : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);

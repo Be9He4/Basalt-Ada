@@ -503,8 +503,8 @@ private:
     void rank_ahead();
     bool adapt();
     void xq_settle();
-    bool xq_round();
-    bool xq_advance(bool wait);
+    bool xq_round(bool pre_ranked = false, bool defer_copies = false);
+    bool xq_advance(bool wait, bool defer_copies = false);
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);

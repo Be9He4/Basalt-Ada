@@ -61,8 +61,20 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
+        uint64_t df_sec = srcs.dflash2.bytes;
+        if (const basalt::core::Json* dfm = context.model_file->meta().get("dflash2")) {
+            if (const basalt::core::Json* ts = dfm->get("tensors")) {
+                const basalt::core::Json* cb = ts->get("candidate_selector.predecessor_codebook");
+                if (cb == nullptr) cb = ts->get("selector.pred");
+                const basalt::core::Json* b = cb ? cb->get("bytes") : nullptr;
+                if (b != nullptr && b->type == basalt::core::Json::Type::Int && !b->neg &&
+                    b->u64() > 0 && b->u64() % 256 == 0 && b->u64() < df_sec / 2) {
+                    df_sec -= 2 * b->u64();
+                }
+            }
+        }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
-                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
+                                                            basalt::models::qwen4exp::window_rows(o), df_sec,
                                                             head_bytes);
     }
     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)

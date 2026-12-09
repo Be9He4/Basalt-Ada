@@ -15,8 +15,10 @@ constexpr bool dec_draft_par() { return true; }
 // Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
 // fused_gr_read_multi's.
 bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    // the fused read is built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256)
+    static const bool on = basalt::kernels::hc_fused_supported() &&
+                           (basalt::models::qwen4exp::shape_is_flash() ||
+                            basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     return on;
 }
 
