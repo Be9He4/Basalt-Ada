@@ -215,6 +215,11 @@ static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the bui
 static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on the map boundary");
 
 // ---------------------------------------------------------------- primitives
+#if BASALT_CUDA_CC < 90
+constexpr int G8 = 32;
+unsigned long long* g_dbg = nullptr;
+#endif
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
@@ -1367,6 +1372,7 @@ constexpr KernelFn kKernels[2][2][MAXT] = {
 unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
 #endif
+#endif  // BASALT_CUDA_CC >= 90
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
@@ -1377,6 +1383,7 @@ unsigned hc_fused_pub_arrivals() { return NRT; }
 #endif
 
 namespace {
+#if BASALT_CUDA_CC >= 90
 
 // ---------------------------------------------------------------- a wide window in the int8-row form
 // More tokens than a tile: the read's stages as kernels over the whole window, each token's arithmetic the fused read's
@@ -1641,6 +1648,7 @@ __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constan
 using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
                                    hc_wide_x_kernel<5>, hc_wide_x_kernel<6>, hc_wide_x_kernel<7>, hc_wide_x_kernel<8>};
+#endif  // BASALT_CUDA_CC >= 90
 
 struct DevInfo {
     std::atomic<bool> checked{false};
@@ -1678,6 +1686,10 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
+#if BASALT_CUDA_CC < 90
+            (void) optin;
+            d.ok = false;
+#else
             d.ok = basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
@@ -1695,6 +1707,7 @@ const DevInfo& dev_info() {
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             }
             cudaGetLastError();
+#endif  // BASALT_CUDA_CC >= 90
             d.checked.store(true, std::memory_order_release);
         }
     }
@@ -1917,6 +1930,7 @@ void hc_fused_set_debug(unsigned long long* dbg) {
 }
 #endif
 
+#if BASALT_CUDA_CC >= 90
 #ifdef HC_FUSED_VARIANT   // another width's build keeps its copies of these to itself
 namespace {
 #endif
@@ -2112,6 +2126,18 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
         std::exit(1);
     }
 }
+#else
+static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = false, bool early_after = false) {
+    (void) a; (void) stream; (void) chain; (void) early_after;
+    basalt::log::error("basalt", "hc_fused_read requires sm_90+ TMA");
+    std::exit(1);
+}
+static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
+    (void) a; (void) stream;
+    basalt::log::error("basalt", "hc_fused_read (wide) requires sm_90+ TMA");
+    std::exit(1);
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles

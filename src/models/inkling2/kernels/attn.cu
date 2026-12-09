@@ -1463,6 +1463,7 @@ struct FusedSmem {
     float pacc[kGroup][kHeadDim];
 };
 
+#if BASALT_CUDA_CC >= 90
 template <bool FP8, bool INT8, int ROWS, bool NVFP4 = false>
 __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
     namespace cg = cooperative_groups;
@@ -1780,6 +1781,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // are complete, their values are in the stores above
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 int launch_splits(int64_t max_keys, int slices) {
     return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
@@ -2303,6 +2305,10 @@ void attention_decode_int8_test_set_slices(int slices) {
 
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;
+#if BASALT_CUDA_CC < 90
+    decode_prepare(pa, rows, stream);
+    attention_decode(a, rows, max_keys, scratch, nullptr, stream);
+#else
     const int fused_splits = (int) std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit);
     if (!a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
         a.seg.at_d != nullptr || mma_decode(a, rows, max_keys)) {
@@ -2345,6 +2351,7 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
         else bk::launch_pdl(attn_fused_kernel<false, false, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
     }
     check("attention_window");
+#endif
 }
 
 }  // namespace basalt::models::inkling2

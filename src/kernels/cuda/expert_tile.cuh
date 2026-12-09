@@ -317,7 +317,7 @@ __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
 template<int TY, int K, class C>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
@@ -392,7 +392,7 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 template<int TY, int K, class C, class F>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];

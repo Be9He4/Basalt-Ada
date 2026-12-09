@@ -410,7 +410,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         check("dec_moe_vram");
         return;
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
+#if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA path is built on sm_90+ only
     if (kind == 1) {
         if (cap != kDmCap && cap > kDmTmaCap) {
             basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);

@@ -46,7 +46,7 @@ uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34
 
 int64_t ring_cells(const Dflash2Geometry& d) { return (int64_t) d.window + kRingExtra; }
 
-void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
+void ws_need(const Dflash2Geometry& d, int n_vocab, size_t& partial, size_t& tickets) {
     namespace wg = bk::wgemm;
     partial = tickets = 0;
     const auto need = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
@@ -68,6 +68,11 @@ void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
     need(wg::Format::Nvfp4, kDf2Q, {kE}, wg::Epilogue::Store);
     need(wg::Format::Nvfp4, kE, {d.n_ff, d.n_ff}, wg::Epilogue::SwiGLU);
     need(wg::Format::Nvfp4, d.n_ff, {kE}, wg::Epilogue::Store);
+#if BASALT_CUDA_CC < 100
+    need(wg::Format::Q8, kE, {n_vocab}, wg::Epilogue::Store);
+#else
+    (void) n_vocab;
+#endif
     need(wg::Format::Bf16, kE, {kDf2Rank}, wg::Epilogue::Store);
 }
 
@@ -216,6 +221,12 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
+#if BASALT_CUDA_CC < 100
+    w->head_cols = g.n_vocab;
+    w->head_rows = g.n_vocab;
+    w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
+    w->succ = bf16("dflash2.selector.succ", (uint64_t) g.n_vocab * kDf2Rank);
+#else
     if (model::Result r = load_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
     w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
     w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
@@ -264,6 +275,7 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         w->succ = (uint16_t*) w->dev(w->head_ids.size() * kDf2Rank * 2, ok);
         w->col_of = (int32_t*) w->dev((size_t) g.n_vocab * 4, ok);
     }
+#endif
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
 
     basalt::log::info("basalt inkling2",
@@ -309,6 +321,7 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
               "converting DFlash 2 planes");
         dflash2_split_fc_q8(tmp, fc_q8, s);
 
+#if BASALT_CUDA_CC >= 100
         {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once); with a
             // shortlist, its rows gathered from a copy of the whole head
             struct Pinned {   // a pinned host buffer freed once the stream has finished with it, however finish() ends
@@ -356,6 +369,7 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
             check(cudaStreamSynchronize(s), "converting the DFlash 2 head");
         }
+#endif
 
         // the block products' NVFP4 planes in allocations of their own size, one at a time; each one's loaded Q8_0 is freed
         // once its conversion has finished
@@ -446,7 +460,7 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
     {
         size_t pf = 0, tk = 0;
-        ws_need(geo, pf, tk);
+        ws_need(geo, n_vocab, pf, tk);
         s.ws.partial = f(std::max<size_t>(pf, 1));
         s.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
         s.ws.partial_floats = pf;
@@ -459,9 +473,11 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.hq = alloc_z(bk::native_q8_1_bytes(kE, (int) D));
     s.top_scr = alloc_z(dflash2_top16_scratch_bytes((int) D, head_cols));
     s.cand = (int32_t*) alloc_z(D * 2 * kDf2TopK * 4);
+#if BASALT_CUDA_CC >= 100
     s.hd = f(D * E);   // the head's screen: the draft rows as NVFP4 against the NVFP4 head
     s.head_gs = f(D);
     s.head_act = alloc_z(bp::fp4_dense::act_bytes((int) D, kE));
+#endif
 
     if (!ok) {
         err = "out of device memory for the shared DFlash 2 scratch";
@@ -742,6 +758,25 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
         return;
     }
 
+#if BASALT_CUDA_CC < 100
+    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
+    wg::Call hc;
+    hc.fmt = wg::Format::Q8;
+    hc.K = kE;
+    hc.m[0] = mat(w.head, w.n_vocab, nullptr, s.logits, w.n_vocab);
+    wg::gemm(hc, s.act_a, n, s.ws, stream);
+
+    wg::Call sc_call;
+    sc_call.fmt = wg::Format::Bf16;
+    sc_call.K = kE;
+    sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
+    wg::gemm(sc_call, s.act_a, n, s.ws, stream);
+
+    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse,
+                  stream);
+    dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
+                   conf_d_, kDf2Block, stream);
+#else
     // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 tensor cores, as the batched
     // drafter screens them; dflash2_top16 rescores the best on the Q8 head
     dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, s.hd, stream);
@@ -759,6 +794,7 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
                   stream, w.head_map, w.head_cols);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
                    conf_d_, kDf2Block, stream, w.col_of, w.pred_all, w.succ_all);
+#endif
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
 }
@@ -987,6 +1023,10 @@ void* Dflash2Batch::dev(size_t bytes, bool& ok) {
 }
 
 bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows, int tap_rows, float* tap, std::string& err) {
+#if BASALT_CUDA_CC < 100
+    (void) w; (void) max_sessions; (void) max_rows; (void) tap_rows; (void) tap; (void) err;
+    return true;   // Dflash2Batch uses Blackwell fp4_dense; fall back to per-slot Dflash2Hook on Ada sm_89
+#endif
     if (!w || max_sessions <= 1) return true;
     namespace wg = bk::wgemm;
     const Dflash2Geometry& d = w->geo;
@@ -1026,7 +1066,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     amax4_ = f((size_t) CR);
     {
         size_t pf = 0, tk = 0;
-        ws_need(d, pf, tk);
+        ws_need(d, w->n_vocab, pf, tk);
         pf *= (size_t) CG;
         tk *= (size_t) CG;
         ws_.partial = f(std::max<size_t>(pf, 1));

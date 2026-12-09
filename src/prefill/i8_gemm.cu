@@ -80,6 +80,7 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     *o = v;
 }
 // a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 #pragma unroll
     for (int x = 2; x >= 1; x >>= 1)
@@ -406,6 +407,7 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
     i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
@@ -492,6 +494,7 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -654,6 +657,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         ck("finish");
     }
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 }  // namespace
 
@@ -683,6 +687,7 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
+#if BASALT_CUDA_CC >= 90
 namespace {
 // gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
 // persistent CTAs. `ws_bytes` 0: no workspace.
@@ -791,6 +796,16 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
     launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
 }
+#else
+Route route(const Segment*, int, int64_t, int64_t, Epilogue, size_t) { return {}; }
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    void*, size_t) {
+    if (tokens <= 0 || nseg < 1) return;
+    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+    basalt::log::error("basalt", "i8 gemm (>%d tokens) requires sm_90+ TMA", kGemvMaxT);
+    std::exit(1);
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
     if (tokens <= 0 || nseg < 1) return;

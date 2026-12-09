@@ -38,6 +38,7 @@ void ck(const char* what) {
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC >= 100
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -505,5 +506,35 @@ void run(const Product& p, void* stream) {
     else                         gemm_kernel<false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
 }
+#else
+}  // namespace
+
+size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
+void plan_blocks(const int32_t*, int, int32_t*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_t*, const int32_t*, int64_t, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void write_table(const BlobTable&, unsigned long long*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void run(const Product& p, void* stream) {
+    (void) p; (void) stream;
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::mxfp8

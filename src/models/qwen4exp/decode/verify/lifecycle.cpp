@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -125,6 +126,14 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const Sessio
     const basalt::kernels::QsaShapes s = shapes_of(g);
     cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    constexpr int64_t kDecodeTopkPartMinBlocks = 33792;
+    int dev = 0, cc_major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) cc_major = 0;
+    topk_part_bytes_ = (cc_major > 0 && cc_major < 9 && max_blocks_ > kDecodeTopkPartMinBlocks &&
+                        s.idx_block == 4 && s.idx_top_k == 2048)
+                           ? basalt::kernels::qsa_block_topk_part_scratch_bytes(max_t, max_blocks_)
+                           : 0;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     const int64_t cap = (int64_t) max_t * ss.k;
@@ -159,6 +168,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
     scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+    topk_part_ = topk_part_bytes_ > 0 ? b.take<uint8_t>(topk_part_bytes_) : nullptr;
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);

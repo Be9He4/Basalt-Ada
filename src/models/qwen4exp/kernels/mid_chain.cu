@@ -25,6 +25,7 @@ using namespace basalt::kernels;
 #define mkb_mwait mid_mkb_mwait
 #define mkb_now mid_mkb_now
 #define mkb_try mid_mkb_try
+#if BASALT_CUDA_CC >= 90
 #include "attn_chain_bound.cuh"
 #ifndef MID_NS
 #define MID_NS mkmid
@@ -750,5 +751,31 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
         std::exit(1);
     }
 }
+#else  // BASALT_CUDA_CC < 90
+#include "basalt/log.hpp"
+#ifdef MID_VARIANT
+#define MID_FN(x) x##_a3b
+#else
+#define MID_FN(x) x
+#endif
+namespace basalt::kernels {
+#ifndef MID_VARIANT
+void mid_chain_init_a3b();
+#endif
+void MID_FN(mid_chain_init)() {
+#ifndef MID_VARIANT
+    mid_chain_init_a3b();
+#endif
+}
+#ifndef MID_VARIANT
+int mid_chain_ring_slots(int, int, int) { return 0; }
+bool mid_chain_out_exact(int, const void*, int, int) { return false; }
+#endif
+bool MID_FN(mid_chain_supported)(const MidChainArgs&) { return false; }
+void MID_FN(mid_chain)(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain requires sm_90+ TMA");
+    std::exit(1);
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 }  // namespace basalt::kernels

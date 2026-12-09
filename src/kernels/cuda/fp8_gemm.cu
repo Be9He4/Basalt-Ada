@@ -119,6 +119,7 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
+#if BASALT_CUDA_CC >= 120
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -142,6 +143,7 @@ void check(const Fp8A8Gemm& g) {
         std::abort();
     }
 }
+#endif  // BASALT_CUDA_CC >= 120
 }  // namespace
 
 void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
@@ -156,16 +158,29 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 }
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
+#if BASALT_CUDA_CC >= 120
     check(g);
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
+#else
+    (void) g; (void) y; (void) stream;
+    basalt::log::error("basalt", "fp8_a8_gemm requires sm_120+ TMA/FP8 tensor cores");
+    std::abort();
+#endif
 }
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
+#if BASALT_CUDA_CC >= 120
     check(g);
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
+#else
+    (void) g; (void) y; (void) stream;
+    basalt::log::error("basalt", "fp8_a8_gemm requires sm_120+ TMA/FP8 tensor cores");
+    std::abort();
+#endif
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
+#if BASALT_CUDA_CC >= 120
     check(g);
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -187,9 +202,15 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
+#else
+    (void) g; (void) y; (void) stream_;
+    basalt::log::error("basalt", "fp8_a8_swiglu requires sm_120+ TMA/FP8 tensor cores");
+    std::abort();
+#endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
+#if BASALT_CUDA_CC >= 120
     check(g);
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -204,6 +225,11 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
+#else
+    (void) g; (void) beta; (void) routed; (void) y; (void) stream_;
+    basalt::log::error("basalt", "fp8_a8_shared_down requires sm_120+ TMA/FP8 tensor cores");
+    std::abort();
+#endif
 }
 
 }  // namespace basalt::kernels

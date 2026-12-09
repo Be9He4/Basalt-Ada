@@ -1985,6 +1985,10 @@ def main():
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
+    ap.add_argument("--legacy-pack", action="store_true",
+                    help="with --into and --undo-dir: backfill hc8 (from hc_fp8), gguf_extra (from dense_i8/head_i8) and "
+                         "dflash2/data (from the tensors-format dflash2) into a newer-upstream qwen4exp pack this fork "
+                         "otherwise refuses; see tools/convert/legacy_pack.py")
     ap.add_argument("--trunk", choices=("q8", "bf16"),
                     help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
                          "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "
@@ -2054,8 +2058,8 @@ def main():
         add_dense_i8(a)
         return
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + bool(a.legacy_pack) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp, --legacy-pack or --roll-back, and nothing else")
         if a.drafter:
             from dflash2_attach import add_dflash2
             add_dflash2(a, source_record)
@@ -2065,6 +2069,9 @@ def main():
         elif a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
+        elif a.legacy_pack:
+            from legacy_pack import add_legacy_pack
+            add_legacy_pack(a, die)
         else:
             add_dspark(a)
         return

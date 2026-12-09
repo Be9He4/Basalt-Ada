@@ -180,6 +180,7 @@ void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, in
 }  // namespace
 
 bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
+#if BASALT_CUDA_CC >= 90
     if (!(dense_tc_mask() & 8) || !dense_tc_supported(type, n_in, n_out, w) || !dense_tc_type_on(type)) return false;
     const int sb = sb_of(type);
     if (sb == 0 || n_in % 512 != 0 || n_out % 512 != 0 || ((uintptr_t) w & 15) != 0) return false;
@@ -187,6 +188,10 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
     // SMs enough for the gate half's share beside the attention
     const int sms = sms_now();
     return sms >= 128 && (n_out + 15) / 16 > sms && 2 * 16 * (n_in / 256) * sb <= 90 * 1024;
+#else
+    (void) type; (void) w; (void) n_in; (void) n_out;
+    return false;
+#endif
 }
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,

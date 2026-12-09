@@ -542,7 +542,9 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+#endif
             last = src + take - 16;
             o += take;
         }
@@ -719,6 +721,13 @@ void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* st
 }
 
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
+#if BASALT_CUDA_CC < 90
+    static const bool enabled = []() {
+        const char* v = std::getenv("BASALT_ADA_READAHEAD");
+        return v && std::string(v) == "1";
+    }();
+    if (!enabled) { (void) blobs; (void) n; (void) bytes; (void) stream; return; }
+#endif
     if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
     expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
     check("expert_read_ahead");

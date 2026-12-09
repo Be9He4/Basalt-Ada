@@ -32,6 +32,7 @@
 #include <unordered_map>
 
 namespace basalt::kernels {
+#if BASALT_CUDA_CC >= 120
 namespace {
 using namespace fp8_tma;
 using Bf = __nv_bfloat16;
@@ -1013,19 +1014,30 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 }
 
 }  // namespace
+#endif  // BASALT_CUDA_CC >= 120
 
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+#if BASALT_CUDA_CC >= 120
     scratch_base(true);
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+#else
+    (void) w; (void) codes; (void) scales;
+#endif
 }
 
 bool hc_fp8_mix_has(const void* w) {
+#if BASALT_CUDA_CC >= 120
     std::lock_guard<std::mutex> lock(g_mu);
     return g_copies.count(w) != 0;
+#else
+    (void) w;
+    return false;
+#endif
 }
 
 bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
+#if BASALT_CUDA_CC >= 120
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
@@ -1038,11 +1050,16 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
+#else
+    (void) a; (void) stream_;
+    return false;
+#endif
 }
 
 namespace hc_fp8_mix_internal {
 
 bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
+#if BASALT_CUDA_CC >= 120
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
@@ -1054,9 +1071,14 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
+#else
+    (void) a; (void) route; (void) stream_;
+    return false;
+#endif
 }
 
 bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
+#if BASALT_CUDA_CC >= 120
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
@@ -1067,6 +1089,10 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
     else
         launch_stream_down(r, mode, s, stream);
     return true;
+#else
+    (void) a; (void) up; (void) stream_;
+    return false;
+#endif
 }
 
 }  // namespace hc_fp8_mix_internal
