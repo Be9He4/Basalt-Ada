@@ -222,9 +222,9 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 }
 
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) +
-           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyMaxT * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
+    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
+           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxT * kDmPredExperts * sizeof(float) +
+           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
@@ -418,6 +418,10 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     }
 #if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA path is built on sm_90+ only
     if (kind == 1) {
+        if (cap != kDmCap && cap > kDmTmaCap) {
+            basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
+            std::exit(1);
+        }
         if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
             (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||
             L.n_embd % kTmaDownRows != 0) {

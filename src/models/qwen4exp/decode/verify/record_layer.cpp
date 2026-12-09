@@ -99,18 +99,22 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         pending = false;
     }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            FusedGrArgs& a = fa[t];
-            a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
-            a.bo_prev = v_.bo_ + t * N; a.inj_prev = inj_prev + t * HC;
-            a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
-            a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
-            a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
-            a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+        for (int t0 = 0; t0 < n; t0 += kFusedGrMaxT) {
+            const int chunk = std::min(kFusedGrMaxT, n - t0);
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int i = 0; i < chunk; ++i) {
+                const int t = t0 + i;
+                FusedGrArgs& a = fa[i];
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                a.bo_prev = v_.bo_ + t * N; a.inj_prev = inj_prev + t * HC;
+                a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+                a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
+                a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, chunk, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+                                (int) (step * kProfPer + (half == 0 ? 27 : 30)));
         }
-        fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
-                            (int) (step * kProfPer + (half == 0 ? 27 : 30)));
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
@@ -171,10 +175,10 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifyMaxT &&
+                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
-            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT) {
+            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) step]];
                 h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
                                qsa_dec_fused_supported(s) &&
@@ -241,7 +245,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc_ffn && router_multi && NE == 512 && hc_fused_q8_rows_ok()) {
+    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc_ffn && router_multi && NE == 512 && hc_fused_q8_rows_ok() &&
+        n <= kVerifySegMaxT) {
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);

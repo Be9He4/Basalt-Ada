@@ -120,7 +120,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_;
+    const bool dm = dm_ != nullptr && R <= dm_rows();
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact

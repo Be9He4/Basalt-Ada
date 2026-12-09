@@ -30,15 +30,22 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+int Verifier::dm_rows() const {
+    const int k = ss_ != nullptr ? std::max(1, (int) ss_->k) : 10;
+    return peer_ != nullptr ? basalt::kernels::kVerifyDmMaxT
+                            : std::min(basalt::kernels::kVerifyDmMaxRows, basalt::kernels::kDmCap / k);
+}
+
 bool Verifier::dm_init(std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    const int dm_t = std::min(max_t_, dm_rows());
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    else if (dm_t < 1 || (int64_t) solo_max_t() * ss_->k > kDmCap) why = "the window is too large";
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
@@ -53,7 +60,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_t, K = ss_->k;
     d->rings = (int) (basalt::kernels::loop_adapter().loaded() ? n_steps_ : (le_ - lb_));
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
@@ -196,7 +203,7 @@ bool Verifier::dm_init(std::string& err) {
             w->layer_bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
             w->layer_down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
         }
-        w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
+        w->logits.assign((size_t) dm_t * g.n_expert, 0.0f);
         d->warm = w;
     }
     std::string served;

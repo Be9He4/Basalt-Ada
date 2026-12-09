@@ -14,14 +14,26 @@
 // Everything that varies per window (token ids, `n_keep`) is read from DEVICE memory so the kernels can be captured.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "basalt/kernels/gdn_window.hpp"
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
-static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
+inline constexpr int kVerifyMaxT = 64;         // max rows of one batch window
+inline constexpr int kVerifySegMaxT = 8;       // max rows of one solo window or batch segment
+inline constexpr int kVerifyDmMaxT = 12;       // max rows of peer device-planned MoE tail (top-10)
+inline constexpr int kVerifyDmMaxRows = 32;    // max rows of single-card device-planned MoE tail (kDmCap / 8)
+inline constexpr int kVerifyHostMaxT = 64;     // max rows of host-planned batch window
+inline constexpr int kGroupMaxEntries = 8;     // max entries per s2_expert_grouped group
+static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+inline int verify_window_rows(int slots, int spec) {
+    const int per = spec > 0 ? spec : 1;
+    const int r = slots > 0 ? std::min(kVerifyMaxT, slots * per) : 0;
+    const int base = spec > 2 ? spec : 2;
+    return r > base ? r : base;
+}
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
