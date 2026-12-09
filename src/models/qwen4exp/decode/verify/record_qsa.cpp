@@ -260,7 +260,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        if (!(v_.topk_part_ != nullptr &&
+              qsa_block_topk_part(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_,
+                                  v_.topk_part_, v_.topk_part_bytes_, cs)))
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         stamp(cur_step, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs, st.kv_int8);
@@ -277,8 +280,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                              v_.max_blocks_, s, v_.scores_, cs, -1, true);
         }
         PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
+        if (!(v_.topk_part_ != nullptr &&
+              qsa_block_topk_part(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_,
+                                  v_.topk_part_, v_.topk_part_bytes_, cs)))
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
     }
     stamp(cur_step, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
