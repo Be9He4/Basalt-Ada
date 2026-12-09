@@ -3,6 +3,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q8_mma.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -14,6 +15,21 @@ namespace {
 
 uint64_t q8_bytes(int64_t rows, int64_t cols) {
     return (uint64_t) rows * (uint64_t) (cols / 32) * 34ull;
+}
+
+void q8_gemm(basalt::kernels::q8mma::Table table, const basalt::kernels::wgemm::Call& c,
+             const void* act, int T, const basalt::kernels::wgemm::Workspace& ws, cudaStream_t stream) {
+    if (c.fmt == basalt::kernels::wgemm::Format::Q8 &&
+        c.epi == basalt::kernels::wgemm::Epilogue::Store &&
+        basalt::kernels::q8mma::takes(table, c.K, T)) {
+        basalt::kernels::q8mma::Seg sg[basalt::kernels::q8mma::kMaxSegs];
+        for (int i = 0; i < c.n; ++i) {
+            sg[i] = {c.m[i].w, c.m[i].w + c.m[i].rows * c.K, (int) c.m[i].rows, c.m[i].y, c.m[i].ld_y};
+        }
+        basalt::kernels::q8mma::run(table, sg, c.n, c.K, static_cast<const uint16_t*>(act), T, stream);
+        return;
+    }
+    basalt::kernels::wgemm::gemm(c, act, T, ws, stream);
 }
 
 int env_shift() {
@@ -624,7 +640,7 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
         c.n = 2;
         c.m[0] = {L.attn_k, kv, nullptr, d_c_k_, kv};
         c.m[1] = {L.attn_v, kv, nullptr, d_c_v_, kv};
-        wg::gemm(c, d_c_act_, n, c_wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Split, c, d_c_act_, n, c_wg_ws_, stream);
         basalt::kernels::attn_qk_prepare(nullptr, d_c_k_, d_c_v_, nullptr, L.k_norm, eps_, rope_, d_c_pos_, n, 0, n_kv_,
                                          nullptr, dk_[(size_t) l], dv_[(size_t) l], pos0, stream, head_dim_, false,
                                          ring_cap_);
@@ -656,7 +672,7 @@ bool QfnDflash2::flush_commit_tail(int upto, cudaStream_t cstream, bool record_e
         c.n = 2;
         c.m[0] = {L.attn_k, kv, nullptr, d_c_k_, kv};
         c.m[1] = {L.attn_v, kv, nullptr, d_c_v_, kv};
-        wg::gemm(c, d_c_act_, n, c_wg_ws_, cstream);
+        q8_gemm(basalt::kernels::q8mma::Table::Split, c, d_c_act_, n, c_wg_ws_, cstream);
         basalt::kernels::attn_qk_prepare(nullptr, d_c_k_, d_c_v_, nullptr, L.k_norm, eps_, rope_, d_c_pos_, n, 0, n_kv_,
                                          nullptr, dk_[(size_t) l], dv_[(size_t) l], pos0, cstream, head_dim_, false,
                                          ring_cap_);
@@ -806,7 +822,7 @@ void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
         c.K = H;
         c.n = 1;
         c.m[0] = {L.attn_conv, dyn_rows, nullptr, d_dyn_, dyn_rows};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Split, c, d_act_, B, wg_ws_, stream);
     }
     basalt::kernels::dyn_conv2_bf16(d_xn_, d_dyn_, dyn_rows, L.attn_conv_base, d_act_, B, H, conv_group_, stream);
     {
@@ -817,7 +833,7 @@ void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
         c.m[0] = {L.attn_q, AQ, nullptr, d_q_, AQ};
         c.m[1] = {L.attn_k, KV, nullptr, d_k_, KV};
         c.m[2] = {L.attn_v, KV, nullptr, d_v_, KV};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Split, c, d_act_, B, wg_ws_, stream);
     }
 }
 
@@ -837,7 +853,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.K = AQ;
         c.n = 1;
         c.m[0] = {L.attn_output, H, nullptr, d_tmp_, H};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Projection, c, d_act_, B, wg_ws_, stream);
     }
     basalt::kernels::dyn_conv2_add(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.attn_conv_base + 2 * H, d_x_, B, H, conv_group_, stream);
 
@@ -848,7 +864,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.K = H;
         c.n = 1;
         c.m[0] = {L.ffn_conv, dyn_rows, nullptr, d_dyn_, dyn_rows};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Split, c, d_act_, B, wg_ws_, stream);
     }
     basalt::kernels::dyn_conv2_bf16(d_xn_, d_dyn_, dyn_rows, L.ffn_conv_base, d_act_, B, H, conv_group_, stream);
     {
@@ -858,7 +874,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.n = 2;
         c.m[0] = {L.ffn_gate, FF, nullptr, d_gate_, FF};
         c.m[1] = {L.ffn_up, FF, nullptr, d_up_, FF};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::SwiGLU, c, d_act_, B, wg_ws_, stream);
     }
     basalt::kernels::swiglu_bf16(d_gate_, d_up_, d_act_, B, FF, FF, stream);
     {
@@ -867,7 +883,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.K = FF;
         c.n = 1;
         c.m[0] = {L.ffn_down, H, nullptr, d_tmp_, H};
-        wg::gemm(c, d_act_, B, wg_ws_, stream);
+        q8_gemm(basalt::kernels::q8mma::Table::Projection, c, d_act_, B, wg_ws_, stream);
     }
     basalt::kernels::dyn_conv2_add(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.ffn_conv_base + 2 * H, d_x_, B, H, conv_group_, stream);
 }

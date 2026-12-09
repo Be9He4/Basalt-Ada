@@ -396,6 +396,11 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
 proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
+The DFlash 2 drafter's Q8 projections (src/kernels/cuda/q8_mma.cu, include/basalt/kernels/q8_mma.hpp)
+adapt ninfer's Q8G32 x BF16 GEMM (src/ops/linear/kernels/q8/q8_a16_mma.cuh, q8_a16_sliced_k_mma.cuh,
+q8_schedule.cuh) and its tile schedule tables. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
