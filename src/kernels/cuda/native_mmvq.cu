@@ -30,6 +30,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "native_mmvq_wide.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2718,6 +2719,26 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    // The types whose kernels take at most MAX_NCOLS columns run a wider call via wide masked-MMA
+    // when supported, else in tiles of MAX_NCOLS columns (each column's dots are independent).
+    const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
+                       ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
+    if (tiled) {
+        if (g_multi_exact && n_out > 0 && n_in > 0 &&
+            weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
+            x_q8_1 && (reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 == 0) &&
+            y && (reinterpret_cast<std::uintptr_t>(y) % 4 == 0) &&
+            stream &&
+            native_mmvq_wide(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            return;
+        }
+        const size_t xrow = native_q8_1_bytes(n_in, 1);
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS) {
+            native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow,
+                        y + (size_t) c0 * n_out, n_in, n_out, std::min(MAX_NCOLS, ncols - c0), stream);
+        }
+        return;
+    }
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
