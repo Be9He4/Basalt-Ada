@@ -214,6 +214,7 @@ bool Verifier::commit_slots(const int* n_keep, std::string& err) {
 }
 
 bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     commit_t0_ = Clock::now();
