@@ -45,6 +45,7 @@ public:
     int num_stores() const { return (int) stores_.size(); }
     int block_size() const { return block_size_; }
     int max_drafts() const { return std::max(0, block_size_ - 1); }
+    int max_verify_S() const { return max_verify_S_; }
     int selector_top_k() const { return selector_top_k_; }
     const int32_t* last_ids_dev(int store = -1) const {
         const int st = store < 0 ? n_slots_ : store;
@@ -66,6 +67,15 @@ public:
 
     /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
     bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+
+    /// Commit `n_rows` tapped rows asynchronously on commit_stream_ once `after` completes, overlapping the LM head.
+    bool commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err);
+    /// Trim committed KV range after `commit_after` to the `n_kept` actually accepted rows.
+    void note_commit_kept(int n_kept, int64_t pos0);
+    /// Warm commit_stream_ kernels on an idle device at startup so lazy module loads never stall a live window.
+    bool warm_commit(cudaStream_t stream, std::string& err);
+    /// Join any in-flight commit_stream_ work onto `stream`.
+    bool join_commit(cudaStream_t stream, std::string& err);
 
     struct CommitSeg {
         int store = 0;
@@ -133,9 +143,9 @@ private:
 
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
+    void project_verify_taps(int n_rows, int64_t pos0, cudaStream_t stream);
     bool commit_kv_from_acc(int store, int n, int64_t pos0, cudaStream_t stream, std::string& err);
     bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
-    bool join_commit(cudaStream_t stream, std::string& err);
     void draft_pre_attn(int l, int rows, int block_T, cudaStream_t stream);
     void draft_post_attn(int l, int rows, int block_T, cudaStream_t stream);
     void draft_head(int n_draft, int store, cudaStream_t stream, bool& head_ok);

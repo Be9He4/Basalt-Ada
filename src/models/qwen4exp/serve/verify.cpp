@@ -203,6 +203,10 @@ int QfnRuntime::capture_windows() {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }
+    if (dflash2_on && stages.empty() && !dflash2.warm_commit(main_stream, err)) {
+        basalt::log::error("basalt serve", "warming DFlash2 commit failed: %s", err.c_str());
+        return 1;
+    }
     // one shared set of solo windows for the non-0 slots (updated in place via cudaGraphExecUpdate when another slot
     // runs alone), saving ~88 MiB of VRAM per extra slot on multi-slot servers
     if (o.serve && slot0_is_solo && o.batch > 1) {

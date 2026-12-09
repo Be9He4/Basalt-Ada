@@ -101,11 +101,16 @@ Verifier::~Verifier() {
     if (commit_done_) cudaEventDestroy(commit_done_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+cudaEvent_t Verifier::df_taps_event() const {
+    return (lb_ == 0 && next_ == nullptr && (dm_ == nullptr || dm_->pdev < 0)) ? df_taps_ev_ : nullptr;
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t) {
@@ -385,7 +390,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     *(volatile uint32_t*) h_pend_ = 0;
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
     }

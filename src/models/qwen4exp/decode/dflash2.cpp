@@ -481,6 +481,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
         verify_tap_[(size_t) j] = (float*) dev_alloc((size_t) max_verify_S_ * (size_t) hidden_size_ * sizeof(float), err);
         prefill_tap_[(size_t) j] = (uint16_t*) dev_alloc((size_t) sliding_window_ * (size_t) hidden_size_ * sizeof(uint16_t), err);
         if (!verify_tap_[(size_t) j] || !prefill_tap_[(size_t) j]) return false;
+        cudaMemset(verify_tap_[(size_t) j], 0, (size_t) max_verify_S_ * (size_t) hidden_size_ * sizeof(float));
     }
 
     // Decide head scoring mode (#1423) before sizing draft scratch buffers:
@@ -776,6 +777,23 @@ bool QfnDflash2::join_commit(cudaStream_t stream, std::string& err) {
     return true;
 }
 
+void QfnDflash2::project_verify_taps(int n_rows, int64_t pos0, cudaStream_t stream) {
+    namespace wg = basalt::kernels::wgemm;
+    build_pos3_ptr(h_c_pos_, n_rows, pos0);
+    cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n_rows * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    const int n_targets = (int) fc_.size();
+    for (int j = 0; j < n_targets; ++j) {
+        wg::pack(verify_tap_[(size_t) j], hidden_size_, hidden_size_, n_rows, d_c_act_, stream);
+        wg::Call c;
+        c.fmt = wg::Format::Q8;
+        c.K = hidden_size_;
+        c.epi = (j == 0) ? wg::Epilogue::Store : wg::Epilogue::Add;
+        c.n = 1;
+        c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
+        wg::gemm(c, d_c_act_, n_rows, c_wg_ws_, stream);
+    }
+}
+
 bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err) {
     if (!loaded_ || n_accepted <= 0) return true;
     if (n_accepted > max_verify_S_) {
@@ -789,20 +807,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
         return false;
     }
 
-    namespace wg = basalt::kernels::wgemm;
-    build_pos3_ptr(h_c_pos_, n_accepted, pos0);
-    cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n_accepted * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, commit_stream_);
-    const int n_targets = (int) fc_.size();
-    for (int j = 0; j < n_targets; ++j) {
-        wg::pack(verify_tap_[(size_t) j], hidden_size_, hidden_size_, n_accepted, d_c_act_, commit_stream_);
-        wg::Call c;
-        c.fmt = wg::Format::Q8;
-        c.K = hidden_size_;
-        c.epi = (j == 0) ? wg::Epilogue::Store : wg::Epilogue::Add;
-        c.n = 1;
-        c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
-        wg::gemm(c, d_c_act_, n_accepted, c_wg_ws_, commit_stream_);
-    }
+    project_verify_taps(n_accepted, pos0, commit_stream_);
     commit_store_ = main_store();
     commit_n_ = n_accepted;
     commit_pos0_ = pos0;
@@ -816,6 +821,60 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
         err = std::string("dflash2 commit_verify: ") + cudaGetErrorString(e);
         return false;
     }
+    return true;
+}
+
+bool QfnDflash2::commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err) {
+    if (!loaded_ || n_rows <= 0) return true;
+    if (n_rows > max_verify_S_) {
+        err = "dflash2 commit_after: n_rows exceeds max_verify_S";
+        return false;
+    }
+    if (!join_commit(commit_stream_, err)) return false;
+    if (after != nullptr && cudaStreamWaitEvent(commit_stream_, after, 0) != cudaSuccess) {
+        err = "dflash2: failed to wait for taps event";
+        return false;
+    }
+
+    project_verify_taps(n_rows, pos0, commit_stream_);
+    commit_store_ = main_store();
+    commit_n_ = n_rows;
+    commit_pos0_ = pos0;
+    commit_next_l_ = 0;
+    commit_pending_ = true;
+    if (!flush_commit_tail(n_layers_, commit_stream_, false, err)) return false;
+    if (join_stream != nullptr) {
+        if (cudaStreamWaitEvent(join_stream, commit_done_ev_, 0) != cudaSuccess) {
+            err = "dflash2: failed to join commit_after onto window stream";
+            return false;
+        }
+        commit_pending_ = false;
+        commit_next_l_ = 0;
+    }
+    const cudaError_t e = cudaPeekAtLastError();
+    if (e != cudaSuccess) {
+        err = std::string("dflash2 commit_after: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+void QfnDflash2::note_commit_kept(int n_kept, int64_t pos0) {
+    if (!loaded_) return;
+    Store& st = stores_[(size_t) main_store()];
+    st.kv_pos = pos0 + std::max(0, n_kept);
+    st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
+}
+
+bool QfnDflash2::warm_commit(cudaStream_t stream, std::string& err) {
+    if (!loaded_) return true;
+    // Run one 1-row commit on commit_stream_ at startup so lazy CUDA modules load on an idle device (#1734).
+    if (!commit_after(nullptr, 1, 0, stream, err)) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "dflash2 warm_commit: stream sync failed";
+        return false;
+    }
+    reset_store(main_store(), 0);
     return true;
 }
 
@@ -1126,9 +1185,11 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     cudaMemcpyAsync(d_tok_, h_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_x_ + H, d_mask_x_, (size_t) D1 * (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, stream);
 
-    // Overlap commit_verify's K/V ring writes layer-by-layer unless the ring cells overlap (#1490).
+    // Overlap commit_verify's K/V ring writes layer-by-layer unless the ring cells overlap (#1490),
+    // or all layers were already queued by commit_after.
     bool forked = commit_pending_;
-    if (forked && (commit_store_ != store || !cells_apart(commit_pos0_, commit_n_, pos, B, ring_cap_))) {
+    if (forked && (commit_next_l_ >= n_layers_ || commit_store_ != store ||
+                   !cells_apart(commit_pos0_, commit_n_, pos, B, ring_cap_))) {
         if (!join_commit(stream, err)) return false;
         forked = false;
     }

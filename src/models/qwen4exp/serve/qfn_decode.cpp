@@ -49,6 +49,7 @@ void QfnRequest::decode_state_begin() {
     df2_drawn_pos_ = -1;
     df2_drawn_anchor_ = -1;
     df2_drawn_n_ = 0;
+    df2_early_committed = false;
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
     if (runtime_.o.suffix_draft > 0 && (!in_slot || solo_req))
         runtime_.sfx->sync(ids32.data(), ids32.size());
@@ -317,6 +318,16 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         // kept lists, which the drafter notes as candidates)
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
+        df2_early_committed = false;
+        const bool df2_early_ok = runtime_.dflash2_on && !held.on && !try_pair &&
+                                  cv->df_taps_event() != nullptr && T > 0 && T <= runtime_.dflash2.max_verify_S();
+        if (df2_early_ok) {
+            cv->set_taps_hook([this, T]() {
+                if (runtime_.dflash2.commit_after(cv->df_taps_event(), T, p, cv->stream(), runtime_.err)) {
+                    df2_early_committed = true;
+                }
+            });
+        }
         const bool ran_ok = held.on ? true
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
@@ -479,10 +490,19 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             const float draw_temp = draw_on ? req_temperature * draw_scale : 0.0f;
             const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
-            drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
-                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
-                                                    runtime_.main_stream, runtime_.err,
-                                                    draw_temp, req_sp.seed);
+            const bool early = df2_early_committed;
+            if (early) {
+                runtime_.dflash2.note_commit_kept(a + 1, p);
+                df2_early_committed = false;
+                drafted = runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
+                                                        runtime_.main_stream, runtime_.err,
+                                                        draw_temp, req_sp.seed);
+            } else {
+                drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+                          runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
+                                                        runtime_.main_stream, runtime_.err,
+                                                        draw_temp, req_sp.seed);
+            }
             after_launch();
             if (drafted) {
                 drafted = runtime_.dflash2.draft_wait(n_dr, drafts.data(), dprob.data(),
@@ -519,6 +539,10 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
                 tk_valid = true;
             }
         }
+    if (df2_early_committed) {
+        runtime_.dflash2.note_commit_kept(a + 1, p);
+        df2_early_committed = false;
+    }
     return drafted;
 }
 
