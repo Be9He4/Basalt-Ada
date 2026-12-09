@@ -63,9 +63,7 @@ constexpr int64_t FP4_MIN_TOKENS =
 #if BASALT_CUDA_CC >= 100
     1024;
 #else
-    // The sm_89 FP4 kernel (moe_fp4.cu's Ada branch) corrupts prefill at T >= 1024 on this pack (verified:
-    // a long chunk's output collapses to one repeated token while MMQ at the same chunk is exact).  Until it
-    // is fixed, Ada reads every chunk through MMQ, at any size.
+    // Gate off the sm_89 FP4 prefill kernel until its FP16 activation buffer sizing is fixed; use MMQ on Ada.
     INT64_MAX;
 #endif
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
