@@ -135,13 +135,11 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
     std::string err;
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         basalt::core::QfnDflash2::CommitSeg segs[basalt::kernels::kVerifyMaxT];
-        int total_rows = 0;
         for (int i = 0; i < n; ++i) {
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
             segs[i] = {s.b_, s.r0_, s.kept_, s.pos0_};
-            total_rows += s.kept_;
         }
-        if (!rt.dflash2.commit_verify_batch(segs, n, total_rows, rt.ver.stream(), err)) return {Status::Error, err};
+        if (!rt.dflash2.commit_verify_batch(segs, n, rt.win_rows, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
