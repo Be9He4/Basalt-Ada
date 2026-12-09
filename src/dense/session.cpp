@@ -867,12 +867,11 @@ private:
             err = "out of device memory for the sampler";
             return false;
         }
-        // Speculative sampling: on the narrow lists the block drafter draws its drafts from its own distribution and a
-        // window of them keeps each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as
-        // the model's, and a drafter that spreads its guesses like the model keeps more of them than its best guesses would.
-        // Greedy requests, the wide lists and a request with its own seed keep the drafter's best candidates and the
-        // plain draws.
-        st_.dtemp = block_ && sampled && narrow && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
+        // Speculative sampling: the block drafter draws its drafts from its own distribution and a window of them keeps
+        // each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as the model's, and a
+        // drafter that spreads its guesses like the model keeps more of them than its best guesses would.  Greedy requests
+        // and a request with its own seed keep the drafter's best candidates and the plain draws.
+        st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
         st_.dseed = sampling_.seed;
         if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
             sampling_.drafts = st_.dids;

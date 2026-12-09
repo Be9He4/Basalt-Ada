@@ -295,9 +295,8 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
             sp.q_ids = nullptr;
             sp.q_p = nullptr;
             sp.q_n = 0;
-            const bool narrow = basalt::kernels::sampler_list_len(sp.top_k, (int) runtime_.n_vocab) <= basalt::kernels::kSamplerNarrowMax;
             if (!held.on && !try_pair && !relax_on && e0 == 0 && ppl == nullptr && T > 1 &&
-                drawn_n > 0 && sp.draw_drafts && narrow &&
+                drawn_n > 0 && sp.draw_drafts &&
                 df2_drawn_pos_ == p && df2_drawn_anchor_ == window[0] && T - 1 <= drawn_n) {
                 bool match = true;
                 for (int j = 0; j < T - 1; ++j) {
@@ -476,8 +475,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
         } else if (will_draft && runtime_.dflash2_on) {
             df2_drawn_n_ = 0;
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-            const bool narrow = basalt::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) <= basalt::kernels::kSamplerNarrowMax;
-            const bool draw_on = draw_scale > 0.0f && req_sp.draw_drafts && !req_sp.greedy && req_temperature > 0.0f && narrow && !relax_on;
+            const bool draw_on = draw_scale > 0.0f && req_sp.draw_drafts && !req_sp.greedy && req_temperature > 0.0f && !relax_on;
             const float draw_temp = draw_on ? req_temperature * draw_scale : 0.0f;
             const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
