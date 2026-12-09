@@ -147,13 +147,13 @@ int cache_size(Context& context) {
         };
         if (o.serve) {
             late_b += (int64_t) serve::kStartRuntimeBytes;
-            if (o.prefill_chunk > 0) first_b += (int64_t) serve::kPromptLateBytes;
+            if (o.prefill_chunk > 0 && kv_floor <= 0) first_b += (int64_t) serve::kPromptLateBytes;
             if (stages.empty()) {   // one card: it holds the head, and its start captures the solo windows' graphs
                 late_b += (int64_t) (serve::kHistSlots * sizeof(int32_t));   // the penalty history (QfnEngine::init_verify)
                 // the home session's set (Verifier::warm_graphs) and the first slot's (QfnEngine::warm_solo_graphs)
                 late_b += (int64_t) serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1);
                 // the sampler's sorted rows, which the first request with a long list takes
-                first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
+                if (kv_floor <= 0) first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
             }
             if (*context.mtp_on) late_b += (int64_t) serve::kDraftGraphBytes;   // MtpDrafter::prewarm
         }

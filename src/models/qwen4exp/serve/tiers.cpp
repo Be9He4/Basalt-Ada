@@ -331,9 +331,47 @@ bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
         xq_taken_.assign(host_res.size(), 0);
         for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
     }
+    std::vector<uint8_t> ram_claimed((size_t) (g.n_layers * g.n_expert), 0);
+    for (const auto& [expert, slot] : loan_return_.state.entries) ram_claimed[(size_t) expert] = 1;
+    for (const Swap& s : swaps) {
+        ram_claimed[(size_t) s.layer * g.n_expert + s.in] = 1;
+        ram_claimed[(size_t) s.lout * g.n_expert + s.out] = 1;
+    }
+    struct RamEnt { float u; int32_t rank, layer, e; };
+    struct SizeVict { uint64_t bytes; std::vector<RamEnt> v; size_t cursor = 0; };
+    std::vector<SizeVict> ram_victs;
     const bool direct_ssd = src.direct_decode_active();
+    const bool tier2 = src.complement_ready() && direct_ssd;
+    auto vict_group = [&](uint64_t b) -> SizeVict* {
+        for (auto& g0 : ram_victs) if (g0.bytes == b) return &g0;
+        return nullptr;
+    };
+    if (tier2) {
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const uint64_t bb = (uint64_t) lay.blob_bytes(l);
+            SizeVict* vg = vict_group(bb);
+            if (vg == nullptr) { ram_victs.push_back({bb, {}, 0}); vg = &ram_victs.back(); }
+            const float* u = drive.d.usage.data() + l * g.n_expert;
+            const int32_t* r = host_res.data() + l * g.n_expert;
+            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                if (r[e] >= 0 || ram_claimed[idx] || !src.has_resident(l, e)) continue;
+                vg->v.push_back({u[e], prof_rank[idx], (int32_t) l, e});
+            }
+        }
+        for (auto& vg : ram_victs) {
+            const size_t keep = std::min<size_t>(vg.v.size(), 32);
+            std::partial_sort(vg.v.begin(), vg.v.begin() + (ptrdiff_t) keep, vg.v.end(),
+                              [](const RamEnt& a, const RamEnt& b) {
+                                  return a.u != b.u ? a.u < b.u
+                                                    : (a.rank != b.rank ? a.rank > b.rank
+                                                                        : (a.layer != b.layer ? a.layer > b.layer : a.e > b.e));
+                              });
+            vg.v.resize(keep);
+        }
+    }
     int ssd_swaps = 0;
-    const int ssd_cap = adapt_bounce_cap > 0 ? std::min(4, adapt_bounce_cap) : 4;
+    const int ssd_cap = adapt_bounce_cap > 0 ? std::min(kMaxSsdSwaps, adapt_bounce_cap) : kMaxSsdSwaps;
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
@@ -355,31 +393,69 @@ bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
         if (slot < 0) return true;
-        const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
-                          !src.has_resident(s.lout, s.out);
+        bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
+                    !src.has_resident(s.lout, s.out);
+        int32_t evict_l = -1, evict_e = -1;
+        SizeVict* demote_vg = nullptr;
+        if (!xchg && from_ssd && tier2 && !src.has_resident(s.lout, s.out)) {
+            SizeVict* vg = vict_group((uint64_t) lay.blob_bytes(s.lout));
+            if (vg != nullptr) {
+                const size_t out_idx = (size_t) s.lout * (size_t) g.n_expert + (size_t) s.out;
+                const float u_out = drive.d.usage[out_idx];
+                const int32_t rk_out = prof_rank[out_idx];
+                while (vg->cursor < vg->v.size()) {
+                    const RamEnt& cand = vg->v[vg->cursor];
+                    const size_t cidx = (size_t) cand.layer * (size_t) g.n_expert + (size_t) cand.e;
+                    if (ram_claimed[cidx]) { ++vg->cursor; continue; }
+                    const bool better = (cand.u + 0.25f < u_out) ||
+                                        (cand.u == 0.0f && u_out == 0.0f && cand.rank > rk_out);
+                    if (better) {
+                        evict_l = cand.layer;
+                        evict_e = cand.e;
+                        demote_vg = vg;
+                        xchg = true;
+                    }
+                    break;
+                }
+            }
+        }
         uint64_t off = 0;
         if (xchg) {
             uint8_t* dst = src.spare_take(s.lout, off);
-            if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
-            const size_t bytes = (size_t) lay.blob_bytes(s.lout);
-            if (defer_copies) {
-                evicts.push_back({dst, xcache.device_slot(slot), bytes, s.lout, slot});
-            } else {
-                if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
-                                    cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
-                    basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
-                                 (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
-                    (void) cudaStreamSynchronize(adapt_stream);
-                    src.spare_return(s.lout, off);
-                    return false;
+            if (dst == nullptr) {
+                if (evict_l >= 0) {
+                    xchg = false;
+                    evict_l = -1;
+                    evict_e = -1;
+                } else {
+                    ++n_noplace;
+                    return true;   // no free place: a later round
                 }
-                if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            } else {
+                const size_t bytes = (size_t) lay.blob_bytes(s.lout);
+                if (defer_copies) {
+                    evicts.push_back({dst, xcache.device_slot(slot), bytes, s.lout, slot});
+                } else {
+                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
+                                        cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                        basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                     (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                        (void) cudaStreamSynchronize(adapt_stream);
+                        src.spare_return(s.lout, off);
+                        return false;
+                    }
+                    if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                }
+                if (evict_l >= 0) {
+                    ram_claimed[(size_t) evict_l * g.n_expert + evict_e] = 1;
+                    ++demote_vg->cursor;
+                }
             }
         }
         if (p2p) peer.hold(s.layer, s.in);
         if (from_ssd) ++ssd_swaps;
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p});
+                      peer.valid() && peer.has(s.layer, s.in), p2p, evict_l, evict_e, -1});
         return true;
     };
     auto rollback_xq = [&]() {
@@ -441,6 +517,66 @@ bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
         }
         xq_stage = 1;
     }
+    // 2-tier SSD -> RAM promotion during xq_round (after xq_settle has synced prior copies):
+    // promote hot SSD experts into RAM replacing untouched or colder RAM experts of matching blob size.
+    if (tier2) {
+        for (const XSwap& x : xq) {
+            ram_claimed[(size_t) x.layer * g.n_expert + x.in] = 1;
+            ram_claimed[(size_t) x.lout * g.n_expert + x.out] = 1;
+            if (x.evict_l >= 0) ram_claimed[(size_t) x.evict_l * g.n_expert + x.evict_e] = 1;
+        }
+        struct SsdCand { float u; int32_t rank, layer, e; };
+        std::vector<SsdCand> scands;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const float* u = drive.d.usage.data() + l * g.n_expert;
+            const int32_t* r = host_res.data() + l * g.n_expert;
+            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                if (r[e] >= 0 || ram_claimed[idx] || u[e] < 1.5f || src.has_resident(l, e)) continue;
+                if (peer.valid() && peer.has(l, e)) continue;
+                scands.push_back({u[e], prof_rank[idx], (int32_t) l, e});
+            }
+        }
+        if (!scands.empty()) {
+            const size_t k = std::min<size_t>(scands.size(), (size_t) kMaxRamPromos * 4);
+            std::partial_sort(scands.begin(), scands.begin() + (ptrdiff_t) k, scands.end(),
+                              [](const SsdCand& a, const SsdCand& b) {
+                                  return a.u != b.u ? a.u > b.u : a.rank < b.rank;
+                              });
+            struct RamPromo { int32_t l, e, cl, ce; uint64_t off; uint8_t* dst; };
+            std::vector<RamPromo> promos;
+            std::vector<std::pair<int32_t, int32_t>> pairs;
+            std::vector<uint8_t*> dsts;
+            for (size_t i = 0; i < k && (int) promos.size() < kMaxRamPromos; ++i) {
+                const SsdCand& sc = scands[i];
+                SizeVict* vg = vict_group((uint64_t) lay.blob_bytes(sc.layer));
+                if (vg == nullptr) continue;
+                while (vg->cursor < vg->v.size() &&
+                       ram_claimed[(size_t) vg->v[vg->cursor].layer * g.n_expert + vg->v[vg->cursor].e])
+                    ++vg->cursor;
+                if (vg->cursor >= vg->v.size()) continue;
+                const RamEnt& rv = vg->v[vg->cursor];
+                if (!(rv.u == 0.0f || rv.u + 1.0f < sc.u)) continue;
+                uint64_t off = 0;
+                uint8_t* dst = src.spare_take(sc.layer, off);
+                if (dst == nullptr) continue;
+                ram_claimed[(size_t) rv.layer * g.n_expert + rv.e] = 1;
+                ++vg->cursor;
+                promos.push_back({sc.layer, sc.e, rv.layer, rv.e, off, dst});
+                pairs.emplace_back(sc.layer, sc.e);
+                dsts.push_back(dst);
+            }
+            if (!promos.empty()) {
+                const bool rok = src.read_blobs_direct(pairs.data(), dsts.data(), (int) pairs.size());
+                for (const RamPromo& rp : promos) {
+                    if (rok && src.spare_land(rp.l, rp.e, rp.off))
+                        src.spare_release(rp.cl, rp.ce);
+                    else
+                        src.spare_return(rp.l, rp.off);
+                }
+            }
+        }
+    }
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
 }
@@ -496,9 +632,8 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
         if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
-        // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
-        constexpr bool kLandedWords = false;
-        xq_words = kLandedWords && xq_pin != nullptr && ver.landed_ok();
+        // rounds differently from the CPU's: off with --reproducible, a swap's experts are used only from the step that lands them
+        xq_words = !o.reproducible && xq_pin != nullptr && ver.landed_ok();
         if (xq_words) {
             ++xq_no;
             uint32_t* w = xq_pin + (size_t) (xq_no % kXqPinRounds) * (size_t) (g.n_layers + 1);
@@ -518,23 +653,23 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
         xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
         if (deferred) {   // the RAM copies are queued once the next window is launched, and run beside it
-            if (adapt_bounce != nullptr && src.direct_decode_active()) {
-                std::vector<size_t> sidx;
-                std::vector<std::pair<int32_t, int32_t>> spairs;
-                std::vector<uint8_t*> sdsts;
-                for (size_t i = 0; i < xq.size(); ++i) {
-                    if (xq[i].p2p || srcp->pinned(xq[i].layer, xq[i].in)) continue;
-                    if ((int) sidx.size() >= adapt_bounce_cap) break;
-                    sidx.push_back(i);
-                    spairs.emplace_back(xq[i].layer, xq[i].in);
-                    sdsts.push_back(adapt_bounce + (size_t) (sidx.size() - 1) * adapt_bounce_stride);
-                }
-                if (!sidx.empty() && src.read_blobs_direct(spairs.data(), sdsts.data(), (int) spairs.size())) {
-                    for (size_t k = 0; k < sidx.size(); ++k) xq[sidx[k]].bounce_slot = (int16_t) k;
-                }
-            }
             auto copies = [this, pw, timing] {
                 const basalt::core::OnDevice on(0);
+                if (adapt_bounce != nullptr && src.direct_decode_active()) {
+                    std::vector<size_t> sidx;
+                    std::vector<std::pair<int32_t, int32_t>> spairs;
+                    std::vector<uint8_t*> sdsts;
+                    for (size_t i = 0; i < xq.size(); ++i) {
+                        if (xq[i].p2p || srcp->pinned(xq[i].layer, xq[i].in)) continue;
+                        if ((int) sidx.size() >= adapt_bounce_cap) break;
+                        sidx.push_back(i);
+                        spairs.emplace_back(xq[i].layer, xq[i].in);
+                        sdsts.push_back(adapt_bounce + (size_t) (sidx.size() - 1) * adapt_bounce_stride);
+                    }
+                    if (!sidx.empty() && src.read_blobs_direct(spairs.data(), sdsts.data(), (int) spairs.size())) {
+                        for (size_t k = 0; k < sidx.size(); ++k) xq[sidx[k]].bounce_slot = (int16_t) k;
+                    }
+                }
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
                 std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
                 for (uint32_t i = 0; i < (uint32_t) xq.size(); ++i)
@@ -570,7 +705,9 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (defer_copies || std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
+            if (defer_copies || std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+                    return x.p2p || x.bounce_slot >= 0 || srcp->pinned(x.layer, x.in);
+                }))
                 ver.set_post_launch(std::move(copies));
             else
                 copies();
@@ -591,8 +728,10 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
         if (!ok) continue;
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
         if (x.xchg && !x.p2p) {
-            if (nowait) xq_spare_released.emplace_back(x.layer, x.in);
-            else src.spare_release(x.layer, x.in);
+            const int32_t rl = x.evict_l >= 0 ? x.evict_l : x.layer;
+            const int32_t re = x.evict_l >= 0 ? x.evict_e : x.in;
+            if (nowait) xq_spare_released.emplace_back(rl, re);
+            else src.spare_release(rl, re);
         }
         if (nowait) xq_released.emplace_back(x.layer, x.in);
         else srcp->release(x.layer, x.in);
