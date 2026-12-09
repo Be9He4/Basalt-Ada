@@ -239,6 +239,24 @@ void QfnDflash2::reset(int64_t resume_pos) {
     reset_store(main_store(), resume_pos);
 }
 
+void QfnDflash2::forget_before(int store, int64_t pos) {
+    if (store < 0 || store >= (int) stores_.size()) return;
+    if (commit_pending_ && commit_store_ == store && commit_stream_) {
+        cudaStreamSynchronize(commit_stream_);
+        commit_pending_ = false;
+        commit_next_l_ = 0;
+    }
+    Store& st = stores_[(size_t) store];
+    st.kv_start = std::max<int64_t>(pos, 0);
+    if (pos > 0) st.kv_pos = std::max(st.kv_pos, st.kv_start);
+}
+
+void QfnDflash2::skip_prompt_gap(int store, int64_t tail) {
+    if (store < 0 || store >= (int) stores_.size()) return;
+    Store& st = stores_[(size_t) store];
+    if (st.kv_start > 0) st.kv_start = std::max(st.kv_start, tail);
+}
+
 bool QfnDflash2::copy_store(int src_store, int dst_store, int64_t upto, cudaStream_t stream, std::string& err) {
     if (!loaded_) return true;
     if (src_store < 0 || src_store >= (int) stores_.size() || dst_store < 0 || dst_store >= (int) stores_.size()) {
@@ -717,7 +735,7 @@ bool QfnDflash2::commit_kv_from_acc(int store, int n, int64_t pos0, cudaStream_t
                                          ring_cap_);
     }
     st.kv_pos = pos0 + n;
-    st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
+    st.kv_start = std::max<int64_t>(std::min(st.kv_start, pos0), st.kv_pos - sliding_window_);
     const cudaError_t e = cudaPeekAtLastError();
     if (e != cudaSuccess) {
         err = std::string("dflash2 commit_kv: ") + cudaGetErrorString(e);

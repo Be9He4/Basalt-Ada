@@ -117,6 +117,10 @@ public:
 
     void reset(int64_t resume_pos = 0);
     void reset_store(int store, int64_t resume_pos = 0);
+    /// A slot copy leaves its drafter's rings behind: start attention at `pos`; 0 clears the floor.
+    void forget_before(int store, int64_t pos);
+    /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
+    void skip_prompt_gap(int store, int64_t tail);
     bool copy_store(int src_store, int dst_store, int64_t upto, cudaStream_t stream, std::string& err);
 
     uint64_t vram_bytes() const { return vram_bytes_; }
