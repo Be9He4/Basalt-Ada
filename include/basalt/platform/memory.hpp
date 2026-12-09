@@ -260,12 +260,22 @@ uint64_t ram_guard_drops();
 void ram_guard_pause(bool paused);
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
+/// Windows: moves the process's unlocked pages out of its working set (locked and page-locked memory stays), so the
+/// OS can give them to other programs or page them out. Elsewhere a no-op.
+void trim_working_set();
+/// How long a request keeps running after a trim at RamLevel::Critical before the guard stops it, as long as the
+/// reading stays above the hard floor: the trim's give-backs and the page file get time to bring RAM back.
+inline constexpr uint64_t kRamTrimGraceMs = 30000;
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
 /// reads again; see reclaim_due for when it gives back again.
 /// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

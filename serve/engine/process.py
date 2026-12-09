@@ -70,6 +70,9 @@ ENGINE_SILENCE_S = 300.0
 # afterwards a chunk may take PP_SLACK x the previous one's time.
 PP_CHUNK_MAX = 32768
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
+# A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+SHARED_HEAD_MIN = 1024
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
 # The read of the engine's READY line has a timeout: a blocking read that never returns would hold the request turn
@@ -127,7 +130,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRIM ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -741,6 +744,12 @@ class ProcessEngine:
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 
+    def trim(self, timeout: float = 300.0) -> dict:
+        """TRIM: parked and live conversations go to the disk tier and the engine gives back the RAM it can without a
+        reload; returns {"before_mib", "after_mib"} (free RAM). Caller holds the service FIFO. ValueError carries the
+        engine's refusal."""
+        return self._vram_command("TRIM", timeout, reply="TRIM ")
+
     def can_sleep(self) -> bool:
         return suspend.available()
 
@@ -789,8 +798,8 @@ class ProcessEngine:
         """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
-    def _vram_command(self, command: str, timeout: float) -> dict:
-        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+    def _vram_command(self, command: str, timeout: float, reply: str = "VRAM ") -> dict:
+        """Send a VRAM, SLEEP, WAKE or TRIM command and read its reply line (`reply`: its first word)."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
@@ -811,11 +820,13 @@ class ProcessEngine:
             line = line.strip()
             if line.startswith("ERR"):
                 raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
-            if line.startswith("VRAM "):
+            if line.startswith(reply):
                 out = {}
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
+                if reply != "VRAM ":
+                    return out
                 self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
                 self.info["vram"] = out
                 return out
@@ -1759,11 +1770,24 @@ class ProcessEngine:
             return None
 
         def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
+            m = meet[b]
+            return m if 0 < m < size and m >= self.slot_held[b] else 0
+
+        def shared_head(b):
+            # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
+            # both start with: the engine counts it up to the slot's checkpoint at its end); worth that conversation's
+            # last turn only when it saves a long read, else an empty slot keeps its K/V
+            m = meet[b]
+            return m if SHARED_HEAD_MIN <= m < size else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
-            return top if held_prefix(top) > 0 else min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
+            if held_prefix(top) > 0:
+                return top
+            head = max(pool, key=lambda b: (shared_head(b), -self.slot_used[b]))
+            if shared_head(head) > 0:
+                return head
+            return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:

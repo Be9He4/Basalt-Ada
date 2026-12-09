@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -143,7 +144,8 @@ bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, co
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer);
 
 
 class QfnRequest;
@@ -208,6 +210,7 @@ class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
         : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+    ~QfnRuntime();
     int init_before_input() override;
     int init_after_input() override;
     void after_input_start() override;
@@ -261,6 +264,27 @@ private:
         std::vector<std::pair<int32_t, int32_t>> lent;
     };
     std::vector<PfPart> pf_parts{};
+    // The worker feeds copies; the serving thread alone publishes residency.
+    struct LoanReturn {
+        serve_loans::LoanReturnState state;
+        std::vector<cudaEvent_t> events;
+        std::atomic<size_t> recorded{0};
+        std::atomic<bool> done{false};
+        size_t windows = 0;
+        std::string copy_error;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
+        bool residency_pending = false;   // reload from the host table before the next consumer
+        std::thread worker;
+
+        bool reserves(size_t expert) const { return state.reserves(expert); }
+    } loan_return_;
+    struct LoanEvents;
+    bool loan_return_ready_ = false;
+    bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
+    bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
@@ -328,20 +352,15 @@ private:
     // the VRAM tier follows the conversation
     // the peer's experts are candidates too, so the ones a workload routes most move to
     // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU
-    // routings a peer expert needs above CUDA0's victim before it moves
-    static constexpr float promote_margin = 10.0f;
-    // the count at which a CPU-tier expert routed about once lately takes a slot the round leaves unused
-    static constexpr float once_bar = 1.0f;
-    // at most this many of them a round: more copies cost the CPU tier host memory bandwidth on routing that rarely
-    // comes back (JSON output)
-    static constexpr size_t kOnceSwaps = 16;
-    // the round's swaps, best first: the most-routed missing experts against the least-routed resident ones, per
-    // layer, or over all layers (`across`: the incoming expert takes a slot of the outgoing one's layer `lout`)
-    struct Swap { float gain; int32_t layer, in, out, lout; };
+    using Swap = serve::Swap;
+    static constexpr float promote_margin = serve::kPromoteMargin;
     // a layer whose peer experts take more than this share of its 10 routed entries per token promotes them without
     // the margin (a layer's peer share, not the step's, sets how late the peer is)
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
+    serve::SwapRanker ranker_{};
+    std::vector<Swap> ranked_swaps_{};
+    std::vector<uint8_t> xq_taken_{};
     bool adapt_fast{};
     float fast_decay{};
     static constexpr int kAdaptBounce = 32;
@@ -393,6 +412,7 @@ private:
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    size_t vram_sweep_used = 0;   // total_b - free_b at the last release_vram_backing sweep
     Clock::time_point kv_mapped_at{};   // last elastic KV map time (paged-driver telemetry lag guard, #1420)
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -434,6 +454,12 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
+    /// waits for the adaptive copies the worker is queuing: they read the round's swaps (xq) and write their
+    /// results, so no step may read or clear that round while the worker still indexes it.  Idempotent.
+    void ba_join() {
+        if (ba_job) ba_thr.join();
+        ba_job = false;
+    }
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};
@@ -464,11 +490,10 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
-    void rank_swaps(std::vector<Swap>& swaps, bool across);
-    void rank_once(std::vector<Swap>& swaps, size_t room);
+    bool rank_swaps(bool across, size_t base, size_t cap, size_t saturation);
     bool adapt();
     void xq_settle();
-    bool xq_round(std::vector<Swap>* ranked = nullptr);
+    bool xq_round(bool pre_ranked = false);
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
@@ -480,6 +505,7 @@ private:
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note() override;
+    void vram_commit_sweep() override;
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);

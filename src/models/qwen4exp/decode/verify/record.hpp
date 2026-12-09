@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
 
@@ -21,16 +22,20 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t l);
+    bool pre(int64_t step);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t l);
+    bool post(int64_t step);
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
-    void stamp(int64_t l, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+    void stamp(int64_t step, int i) const {
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
+    int64_t step_phys(int64_t step) const {
+        const auto& la = kernels::loop_adapter();
+        return la.loaded() ? la.step(step).phys_layer : step;
+    }
 
     Verifier& v_;
     int T;
@@ -50,12 +55,17 @@ struct Verifier::WindowRecorder {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
-    // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
-    // L2 at its end
-    const bool dec_hc = kernels::hc_fused_supported();
-    // on sm_89 (56 SMs, no PDL) fusing the FFN read + router holds all SMs and blocks shared_expert overlap;
-    // keep the attention-side read + inline q8_1 fused, and leave FFN read + router overlapped with shared_expert.
-    const bool dec_hc_ffn = (BASALT_CUDA_CC >= 90) && dec_hc;
+    // each hyper-connection read (and the FFN read's router on 512-expert Flash-Next) as one kernel; the next read's
+    // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
+    const bool dec_hc = kernels::hc_fused_supported() && g.hc == 4 &&
+                        ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+    // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
+    // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+    // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.
+    const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
+        if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
+        return (BASALT_CUDA_CC >= 90) || (ne != 512);
+    }(NE);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
@@ -68,6 +78,8 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
     int64_t gdn_first = -1;
+    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
+    bool cur_pending = false;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet

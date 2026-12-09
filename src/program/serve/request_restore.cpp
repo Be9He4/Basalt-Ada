@@ -75,6 +75,7 @@ void Request::respell_prompt() {
         if (i < best_imgs->size()) runtime_.req_imgs[i].start = (*best_imgs)[i].start;
         else runtime_.req_imgs[i].start += delta;
     }
+    n = grown;   // the image hook below rebuilds the row table at the grown length
     sync_image_starts();
     if (req_reply > 0 && req_reply >= meet.resume) req_reply += delta;
     const std::string src = from_slot < 0
@@ -83,7 +84,6 @@ void Request::respell_prompt() {
                                            : "slot " + std::to_string(from_slot));
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", src.c_str(), (long long) from, (long long) delta);
-    n = grown;
 }
 
 Flow Request::restore() {
@@ -270,7 +270,21 @@ Flow Request::restore() {
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
-        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
+        // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
+        // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
+        // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
+        // floor, far below what a long conversation's image needs.
+        basalt::core::Admission why;
+        bool admitted = runtime_.capture_admit(need, floor, &why);
+        if (!admitted) {
+            basalt::platform::ram_guard_reclaim_now();
+            basalt::platform::release_free_heap();
+            admitted = runtime_.capture_admit(need, floor, &why);
+            if (admitted)
+                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
+                                  "experts view given back, and it fits", (long long) on_disk.tokens);
+        }
+        if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
                               (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
         } else if (!runtime_.disk.load(on_disk, image, de)) {
