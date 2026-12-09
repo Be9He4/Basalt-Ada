@@ -100,6 +100,7 @@ public:
     /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
     /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
+    static constexpr int kPromptCommitChunk = 256;
     float* taps(int lane) const { return lane_[lane].taps; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
@@ -191,6 +192,7 @@ private:
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
         int rows = 0;      // tap rows: a commit's rows
+        int work_rows = 0; // max rows processed per commit chunk
         int kv_rows = 0;   // rows of kb and vb
         float* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows

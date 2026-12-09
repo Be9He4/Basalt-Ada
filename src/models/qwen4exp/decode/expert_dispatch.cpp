@@ -131,7 +131,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
+    const bool direct_ssd = d.src != nullptr && d.src->direct_decode_active();
+    if (!direct_ssd && n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
@@ -278,6 +279,73 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] < 0) { any_cpu = true; break; }
     const auto c1 = std::chrono::steady_clock::now();
+    ExpertSource::SsdBatch ssd_batch;
+    int32_t ssd_experts[kMaxWindowEntries];
+    int n_ssd = 0;
+    int njobs = 0;
+    int n_ram_jobs = 0;
+    ExpertJobMulti ram_jobs[kMaxWindowEntries];
+    ExpertJobMulti ssd_jobs[kMaxWindowEntries];
+    int16_t ssd_job_of_idx[kMaxWindowEntries];
+    if (direct_ssd && any_cpu) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t i = t * k + j;
+                const int64_t e = ids[i];
+                float* row = out + (size_t) i * H;
+                if (e < 0 && ext) {
+                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    continue;
+                }
+                if (e < 0 || e >= d.n_expert) {
+                    d.failed = true;
+                    d.fail = "a routed expert id is out of range";
+                    d.fail_layer = d.layers;
+                    d.fail_expert = e;
+                    return;
+                }
+                d.map.note((int) d.layers, (int) e);
+                if (kind[i] >= 0) {
+                    if (kind[i] == 0) ++d.cache_hits;
+                    else ++d.offload_entries;
+                    if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                    if (!(ext || (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                          (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                        std::memset(row, 0, (size_t) H * sizeof(float));
+                    continue;
+                }
+                ++d.cache_refused;
+                int16_t& jo = d.job_of[(size_t) e];
+                if (jo >= 0 && (jo < kMaxWindowEntries ? ram_jobs[jo].nt : ssd_jobs[jo - kMaxWindowEntries].nt) == MAXT)
+                    jo = -1;
+                if (jo < 0) {
+                    const uint8_t* rb = d.src->resident_blob(d.layers, e);
+                    if (rb != nullptr) {
+                        const uint8_t* b = d.src->blob(d.layers, e);
+                        jo = (int16_t) n_ram_jobs;
+                        ExpertJobMulti& nj = ram_jobs[n_ram_jobs++];
+                        nj.blob = b != nullptr ? b : rb;
+                        nj.nt = 0;
+                    } else {
+                        jo = (int16_t) (kMaxWindowEntries + n_ssd);
+                        ssd_experts[n_ssd] = (int32_t) e;
+                        ssd_job_of_idx[n_ssd] = (int16_t) n_ssd;
+                        ExpertJobMulti& nj = ssd_jobs[n_ssd++];
+                        nj.blob = nullptr;
+                        nj.nt = 0;
+                    }
+                    ++njobs;
+                }
+                ExpertJobMulti& jb = jo < kMaxWindowEntries ? ram_jobs[jo] : ssd_jobs[jo - kMaxWindowEntries];
+                jb.act[jb.nt] = &d.act_multi[(size_t) t];
+                jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * act_stride : nullptr;
+                jb.out[jb.nt] = row;
+                ++jb.nt;
+                ++d.multi_entries;
+            }
+        }
+        if (n_ssd > 0) d.src->submit_ssd_batch(d.layers, ssd_experts, n_ssd, ssd_batch);
+    }
     if (any_cpu) {
         // a token whose experts all run on a GPU (CUDA0 or the peer) needs no CPU activation
         for (int64_t t = 0; t < n_tok; ++t) {
@@ -293,8 +361,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
-    int njobs = 0;
-    for (int64_t t = 0; t < n_tok; ++t)
+    if (!direct_ssd || !any_cpu) {
+        for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
@@ -348,11 +416,47 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++jb.nt;
             ++d.multi_entries;
         }
+    }
     const auto c3 = std::chrono::steady_clock::now();
-    // the pool takes at most kMaxSplitMulti jobs a batch
-    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0));
+    if (direct_ssd && any_cpu) {
+        for (int j0 = 0; j0 < n_ram_jobs; j0 += ExpertPool::kMaxSplitMulti)
+            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], ram_jobs + j0,
+                                           std::min(ExpertPool::kMaxSplitMulti, n_ram_jobs - j0));
+        if (n_ssd > 0) {
+            int done_ssd = 0;
+            int32_t ready_idx[16];
+            const uint8_t* ready_blob[16];
+            ExpertJobMulti run_buf[16];
+            while (done_ssd < n_ssd) {
+                const int got = d.src->poll_ssd_batch(ssd_batch, true, ready_idx, ready_blob, 16);
+                if (got <= 0) break;
+                int nb = 0;
+                for (int r = 0; r < got; ++r) {
+                    const int idx = ready_idx[r];
+                    if (ready_blob[r] == nullptr) {
+                        d.failed = true;
+                        d.fail = "the expert source could not produce a blob";
+                        d.fail_layer = d.layers;
+                        d.fail_expert = ssd_experts[idx];
+                        ++d.missing;
+                        d.src->release_ssd_batch(ssd_batch);
+                        return;
+                    }
+                    ExpertJobMulti jb = ssd_jobs[ssd_job_of_idx[idx]];
+                    jb.blob = ready_blob[r];
+                    run_buf[nb++] = jb;
+                }
+                if (nb > 0) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], run_buf, nb);
+                done_ssd += got;
+            }
+            d.src->release_ssd_batch(ssd_batch);
+        }
+    } else {
+        // the pool takes at most kMaxSplitMulti jobs a batch
+        for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
+            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
+                                           std::min(ExpertPool::kMaxSplitMulti, njobs - j0));
+    }
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {

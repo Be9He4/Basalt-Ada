@@ -47,6 +47,7 @@ int QfnEngine::init_slots() {
     commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
+    solo_cum_ = basalt::core::DraftCumAdapt(draft_table());
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;

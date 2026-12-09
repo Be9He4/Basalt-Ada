@@ -317,7 +317,7 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; int16_t bounce_slot = -1; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
@@ -334,6 +334,10 @@ private:
     uint32_t xq_no{};
     bool xq_words{};
     uint32_t* xq_pin{};
+    static constexpr int kAdaptBounce = 24;
+    uint8_t* adapt_bounce{};
+    int adapt_bounce_cap{};
+    size_t adapt_bounce_stride{};
     cudaEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};

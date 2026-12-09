@@ -331,9 +331,14 @@ bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
         xq_taken_.assign(host_res.size(), 0);
         for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
     }
+    const bool direct_ssd = src.direct_decode_active();
+    int ssd_swaps = 0;
+    const int ssd_cap = adapt_bounce_cap > 0 ? std::min(4, adapt_bounce_cap) : 4;
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
+        const bool from_ssd = !p2p && !src.has_resident(s.layer, s.in);
+        if (from_ssd && direct_ssd && ssd_swaps >= ssd_cap) return true;
         if (p2p && src.has_resident(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
@@ -372,6 +377,7 @@ bool QfnEngine::xq_round(bool pre_ranked, bool defer_copies) {
             }
         }
         if (p2p) peer.hold(s.layer, s.in);
+        if (from_ssd) ++ssd_swaps;
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
                       peer.valid() && peer.has(s.layer, s.in), p2p});
         return true;
@@ -512,6 +518,21 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
         xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
         if (deferred) {   // the RAM copies are queued once the next window is launched, and run beside it
+            if (adapt_bounce != nullptr && src.direct_decode_active()) {
+                std::vector<size_t> sidx;
+                std::vector<std::pair<int32_t, int32_t>> spairs;
+                std::vector<uint8_t*> sdsts;
+                for (size_t i = 0; i < xq.size(); ++i) {
+                    if (xq[i].p2p || srcp->pinned(xq[i].layer, xq[i].in)) continue;
+                    if ((int) sidx.size() >= adapt_bounce_cap) break;
+                    sidx.push_back(i);
+                    spairs.emplace_back(xq[i].layer, xq[i].in);
+                    sdsts.push_back(adapt_bounce + (size_t) (sidx.size() - 1) * adapt_bounce_stride);
+                }
+                if (!sidx.empty() && src.read_blobs_direct(spairs.data(), sdsts.data(), (int) spairs.size())) {
+                    for (size_t k = 0; k < sidx.size(); ++k) xq[sidx[k]].bounce_slot = (int16_t) k;
+                }
+            }
             auto copies = [this, pw, timing] {
                 const basalt::core::OnDevice on(0);
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
@@ -523,7 +544,9 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
-                    const uint8_t* b = srcp->blob(x.layer, x.in);
+                    const uint8_t* b = x.bounce_slot >= 0
+                                           ? (adapt_bounce + (size_t) x.bounce_slot * adapt_bounce_stride)
+                                           : srcp->blob(x.layer, x.in);
                     const size_t bytes = (size_t) lay2.blob_bytes(x.layer);
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
                                                         cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
@@ -677,6 +700,18 @@ int QfnEngine::init_tiers() {
             cudaSuccess) {
         cudaGetLastError();
         xq_pin = nullptr;
+    }
+    adapt_bounce = nullptr;
+    adapt_bounce_cap = 0;
+    adapt_bounce_stride = (size_t) basalt::kernels::cpu::expert_layout().max_blob;
+    if (adapt_fast && src.direct_decode_active() && adapt_bounce_stride > 0) {
+        if (cudaHostAlloc((void**) &adapt_bounce, (size_t) kAdaptBounce * adapt_bounce_stride, cudaHostAllocPortable) ==
+            cudaSuccess) {
+            adapt_bounce_cap = kAdaptBounce;
+        } else {
+            cudaGetLastError();
+            adapt_bounce = nullptr;
+        }
     }
     p2p_ev = nullptr;   // the copies out of the peer's slots, which a promotion's reassign refills
     if (cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {

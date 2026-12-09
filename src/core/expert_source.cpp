@@ -193,6 +193,150 @@ bool available_memory_bytes(uint64_t& bytes, bool pinned) {
 
 // ================================ THE FILE-BACKED SOURCE ================================
 
+struct FileExpertSource::DirectDecode {
+    static constexpr uint64_t kAlign = basalt::platform::DirectFile::alignment();
+    static constexpr int kSlots = 48;
+    static constexpr int kMaxPrefetchInflight = 2;
+    static constexpr int kAdaptSlots = 24;
+
+    struct Slot {
+        int32_t layer = -1;
+        int32_t expert = -1;
+        uint32_t skip = 0;
+        uint32_t bytes = 0;
+        uint32_t gen = 0;
+        uint8_t state = 0;    // 0 = empty, 1 = inflight, 2 = ready, 3 = failed
+        uint8_t pinned = 0;   // pinned by active SsdBatch
+        uint8_t is_prefetch = 0;
+        uint64_t lru = 0;
+    };
+
+    basalt::platform::DirectFile file;
+    uint8_t* slab = nullptr;
+    size_t slot_stride = 0;
+    Slot slots[kSlots];
+    std::mutex mu;
+    int inflight = 0;
+    int prefetch_inflight = 0;
+    uint32_t next_gen = 1;
+    uint64_t clock = 0;
+
+    // Dedicated DirectFile + aligned bounce buffer for adapt_thr parallel SSD reads (lazy init).
+    std::mutex adapt_mu;
+    basalt::platform::DirectFile adapt_file;
+    uint8_t* adapt_slab = nullptr;
+    std::string path;
+
+    ~DirectDecode() {
+        file.close();
+        if (slab != nullptr) {
+            basalt::platform::DirectFile::free_aligned(slab);
+            slab = nullptr;
+        }
+        adapt_file.close();
+        if (adapt_slab != nullptr) {
+            basalt::platform::DirectFile::free_aligned(adapt_slab);
+            adapt_slab = nullptr;
+        }
+    }
+
+    static uint64_t make_tag(int slot_idx, uint32_t gen) {
+        return ((uint64_t) gen << 16) | (uint64_t) (slot_idx & 0xffff);
+    }
+
+    bool init(const std::string& p, uint64_t max_blob) {
+        path = p;
+        slot_stride = (size_t) (((max_blob + kAlign + kAlign - 1) / kAlign) * kAlign);
+        std::string why;
+        if (!file.open(p, why, /*workers=*/8, /*mapped_elsewhere=*/true)) {
+            basalt::log::warn("basalt", "FileExpertSource: async DirectDecode unavailable (%s); using mmap", why.c_str());
+            return false;
+        }
+        slab = (uint8_t*) basalt::platform::DirectFile::alloc_aligned((size_t) kSlots * slot_stride);
+        if (slab == nullptr) {
+            file.close();
+            return false;
+        }
+        return true;
+    }
+
+    uint8_t* slot_buf(int s) const { return slab + (size_t) s * slot_stride; }
+
+    void apply_completions_locked(const basalt::platform::Completion* done, int n) {
+        for (int i = 0; i < n; ++i) {
+            if (done[i].tag == basalt::platform::DirectFile::WAKE_TAG) continue;
+            const int s = (int) (done[i].tag & 0xffffu);
+            const uint32_t g = (uint32_t) (done[i].tag >> 16);
+            if (s < 0 || s >= kSlots) continue;
+            Slot& sl = slots[s];
+            if (sl.state != 1 || sl.gen != g) continue;
+            --inflight;
+            if (sl.is_prefetch) { --prefetch_inflight; sl.is_prefetch = 0; }
+            sl.state = (done[i].ok && done[i].bytes >= sl.skip + sl.bytes) ? 2 : 3;
+        }
+    }
+
+    void reap_nonblocking_locked() {
+        if (inflight <= 0) return;
+        basalt::platform::Completion done[32];
+        for (;;) {
+            const int n = file.wait(done, 32, 0);
+            if (n <= 0) break;
+            apply_completions_locked(done, n);
+            if (inflight <= 0) break;
+        }
+    }
+
+    int find_slot_locked(int32_t layer, int32_t expert) const {
+        for (int s = 0; s < kSlots; ++s) {
+            const Slot& sl = slots[s];
+            if ((sl.state == 1 || sl.state == 2) && sl.layer == layer && sl.expert == expert) return s;
+        }
+        return -1;
+    }
+
+    int alloc_slot_locked() const {
+        int best = -1;
+        uint64_t best_lru = UINT64_MAX;
+        for (int s = 0; s < kSlots; ++s) {
+            const Slot& sl = slots[s];
+            if (sl.pinned || sl.state == 1) continue;
+            if (sl.state == 0 || sl.state == 3) return s;
+            if (sl.lru < best_lru) { best_lru = sl.lru; best = s; }
+        }
+        return best;
+    }
+
+    bool submit_slot_locked(int s, int32_t layer, int32_t expert, uint64_t raw_off, uint32_t blob_bytes,
+                            bool pinned, bool is_prefetch) {
+        const uint64_t aligned_off = raw_off & ~(kAlign - 1);
+        const uint32_t skip = (uint32_t) (raw_off - aligned_off);
+        const uint32_t aligned_len = (uint32_t) (((uint64_t) skip + (uint64_t) blob_bytes + kAlign - 1) & ~(kAlign - 1));
+        if (aligned_len > slot_stride) return false;
+        Slot& sl = slots[s];
+        sl.layer = layer;
+        sl.expert = expert;
+        sl.skip = skip;
+        sl.bytes = blob_bytes;
+        sl.gen = next_gen++;
+        if (next_gen == 0) next_gen = 1;
+        sl.state = 1;
+        sl.pinned = pinned ? 1 : 0;
+        sl.is_prefetch = is_prefetch ? 1 : 0;
+        sl.lru = ++clock;
+        std::string err;
+        if (!file.submit(aligned_off, slot_buf(s), aligned_len, make_tag(s, sl.gen), err)) {
+            sl.state = 0;
+            sl.pinned = 0;
+            sl.is_prefetch = 0;
+            return false;
+        }
+        ++inflight;
+        if (is_prefetch) ++prefetch_inflight;
+        return true;
+    }
+};
+
 FileExpertSource::FileExpertSource() = default;
 FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
 
@@ -328,10 +472,19 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     expert_bytes_ = std::move(expert_bytes);
     expert_off_ = std::move(expert_off);
+    uint64_t max_blob = 0;
+    for (uint64_t b : layer_blob_bytes_) max_blob = std::max(max_blob, b);
+    auto dd = std::make_unique<DirectDecode>();
+    if (max_blob > 0 && dd->init(path_, max_blob)) direct_decode_ = std::move(dd);
     return true;
 }
 
+void FileExpertSource::release_direct_decode() {
+    direct_decode_.reset();
+}
+
 void FileExpertSource::close() {
+    direct_decode_.reset();
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -476,6 +629,202 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, blob_bytes_at(l, e));
     }
     return true;
+}
+
+bool FileExpertSource::direct_decode_active() const {
+    return direct_decode_ != nullptr;
+}
+
+void FileExpertSource::prefetch_ssd(int64_t layer, const int32_t* ids, int count) {
+    if (!direct_decode_ || ids == nullptr || count <= 0 || layer < 0 || layer >= n_layers_) return;
+    DirectDecode& dd = *direct_decode_;
+    std::lock_guard<std::mutex> lk(dd.mu);
+    for (int i = 0; i < count; ++i) {
+        if (dd.prefetch_inflight >= DirectDecode::kMaxPrefetchInflight) break;
+        const int32_t e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        if (complement_ready_) {
+            const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            if (complement_offsets_[idx] != kNoComplement || (!override_.empty() && override_[idx] != nullptr)) continue;
+        }
+        if (dd.find_slot_locked((int32_t) layer, e) >= 0) continue;
+        const int s = dd.alloc_slot_locked();
+        if (s < 0) break;
+        const uint64_t blob_bytes = blob_bytes_at(layer, e);
+        const uint64_t raw_off = file_off_ + blob_off_at(layer, e);
+        if (dd.submit_slot_locked(s, (int32_t) layer, e, raw_off, (uint32_t) blob_bytes, false, true)) {
+            file_read_bytes_.fetch_add(blob_bytes, std::memory_order_relaxed);
+            if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool FileExpertSource::submit_ssd_batch(int64_t layer, const int32_t* experts, int count, SsdBatch& batch) {
+    batch.layer = (int32_t) layer;
+    batch.count = 0;
+    if (!direct_decode_ || experts == nullptr || count <= 0 || layer < 0 || layer >= n_layers_) return false;
+    if (count > SsdBatch::kMax) count = SsdBatch::kMax;
+    DirectDecode& dd = *direct_decode_;
+    batch.count = count;
+    std::lock_guard<std::mutex> lk(dd.mu);
+    dd.reap_nonblocking_locked();
+    for (int i = 0; i < count; ++i) {
+        const int32_t e = experts[i];
+        batch.experts[i] = e;
+        batch.delivered[i] = 0;
+        batch.slot[i] = -1;
+        if (e < 0 || e >= n_expert_) continue;
+        int s = dd.find_slot_locked((int32_t) layer, e);
+        if (s >= 0) {
+            dd.slots[s].pinned = 1;
+            dd.slots[s].lru = ++dd.clock;
+            batch.slot[i] = s;
+            continue;
+        }
+        s = dd.alloc_slot_locked();
+        if (s < 0) continue;   // overflow falls back cleanly to mapped_blob
+        const uint64_t blob_bytes = blob_bytes_at(layer, e);
+        const uint64_t raw_off = file_off_ + blob_off_at(layer, e);
+        if (dd.submit_slot_locked(s, (int32_t) layer, e, raw_off, (uint32_t) blob_bytes, true, false)) {
+            batch.slot[i] = s;
+            file_read_bytes_.fetch_add(blob_bytes, std::memory_order_relaxed);
+            if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+
+int FileExpertSource::poll_ssd_batch(SsdBatch& batch, bool block, int32_t* out_idx, const uint8_t** out_blob, int max_out) {
+    if (!direct_decode_ || batch.count <= 0 || max_out <= 0) return 0;
+    DirectDecode& dd = *direct_decode_;
+    std::unique_lock<std::mutex> lk(dd.mu);
+    for (;;) {
+        dd.reap_nonblocking_locked();
+        int got = 0;
+        int pending = 0;
+        for (int i = 0; i < batch.count; ++i) {
+            if (batch.delivered[i]) continue;
+            const int s = batch.slot[i];
+            if (s < 0) {
+                if (got < max_out) {
+                    const uint8_t* fb = mapped_blob(batch.layer, batch.experts[i]);
+                    if (fb != nullptr) {
+                        file_read_bytes_.fetch_add(blob_bytes_at(batch.layer, batch.experts[i]), std::memory_order_relaxed);
+                        if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    out_idx[got] = i;
+                    out_blob[got] = fb;
+                    batch.delivered[i] = 1;
+                    ++got;
+                } else {
+                    ++pending;
+                }
+                continue;
+            }
+            const DirectDecode::Slot& sl = dd.slots[s];
+            if (sl.state == 2) {
+                if (got < max_out) {
+                    out_idx[got] = i;
+                    out_blob[got] = dd.slot_buf(s) + sl.skip;
+                    batch.delivered[i] = 1;
+                    ++got;
+                } else {
+                    ++pending;
+                }
+            } else if (sl.state == 3) {
+                if (got < max_out) {
+                    out_idx[got] = i;
+                    out_blob[got] = mapped_blob(batch.layer, batch.experts[i]);
+                    batch.delivered[i] = 1;
+                    ++got;
+                } else {
+                    ++pending;
+                }
+            } else {
+                ++pending;
+            }
+        }
+        if (got > 0 || !block || pending == 0 || dd.inflight <= 0) return got;
+        lk.unlock();
+        basalt::platform::Completion done[16];
+        const int n = dd.file.wait(done, 16, -1);
+        lk.lock();
+        if (n > 0) dd.apply_completions_locked(done, n);
+    }
+}
+
+void FileExpertSource::release_ssd_batch(SsdBatch& batch) {
+    if (!direct_decode_ || batch.count <= 0) return;
+    DirectDecode& dd = *direct_decode_;
+    std::lock_guard<std::mutex> lk(dd.mu);
+    for (int i = 0; i < batch.count; ++i) {
+        const int s = batch.slot[i];
+        if (s >= 0 && s < DirectDecode::kSlots) dd.slots[s].pinned = 0;
+        batch.slot[i] = -1;
+    }
+    batch.count = 0;
+}
+
+bool FileExpertSource::read_blobs_direct(const std::pair<int32_t, int32_t>* pairs, uint8_t* const* dsts, int count) {
+    if (!direct_decode_ || pairs == nullptr || dsts == nullptr || count <= 0) return false;
+    DirectDecode& dd = *direct_decode_;
+    std::lock_guard<std::mutex> lk(dd.adapt_mu);
+    if (!dd.adapt_file.is_open()) {
+        std::string why;
+        if (!dd.adapt_file.open(dd.path, why, /*workers=*/8, /*mapped_elsewhere=*/true)) return false;
+        dd.adapt_slab = (uint8_t*) basalt::platform::DirectFile::alloc_aligned((size_t) DirectDecode::kAdaptSlots * dd.slot_stride);
+        if (dd.adapt_slab == nullptr) {
+            dd.adapt_file.close();
+            return false;
+        }
+    }
+    bool all_ok = true;
+    struct JobMeta { uint32_t skip, bytes; int idx; };
+    JobMeta meta[DirectDecode::kAdaptSlots];
+    for (int base = 0; base < count; base += DirectDecode::kAdaptSlots) {
+        const int n = std::min(DirectDecode::kAdaptSlots, count - base);
+        int inflight = 0;
+        for (int i = 0; i < n; ++i) {
+            const int idx = base + i;
+            const int32_t l = pairs[idx].first, e = pairs[idx].second;
+            if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_ || dsts[idx] == nullptr) { all_ok = false; continue; }
+            const uint64_t blob_bytes = blob_bytes_at(l, e);
+            if (const uint8_t* rb = resident_blob(l, e)) {
+                std::memcpy(dsts[idx], rb, (size_t) blob_bytes);
+                continue;
+            }
+            const uint64_t raw_off = file_off_ + blob_off_at(l, e);
+            const uint64_t aligned_off = raw_off & ~(DirectDecode::kAlign - 1);
+            const uint32_t skip = (uint32_t) (raw_off - aligned_off);
+            const uint32_t aligned_len = (uint32_t) (((uint64_t) skip + blob_bytes + DirectDecode::kAlign - 1) & ~(DirectDecode::kAlign - 1));
+            std::string err;
+            if (aligned_len <= dd.slot_stride &&
+                dd.adapt_file.submit(aligned_off, dd.adapt_slab + (size_t) i * dd.slot_stride, aligned_len, (uint64_t) i, err)) {
+                meta[i] = {skip, (uint32_t) blob_bytes, idx};
+                ++inflight;
+                file_read_bytes_.fetch_add(blob_bytes, std::memory_order_relaxed);
+                if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                all_ok = copy_from_files(l, e, dsts[idx]) && all_ok;
+            }
+        }
+        basalt::platform::Completion done[DirectDecode::kAdaptSlots];
+        while (inflight > 0) {
+            const int got = dd.adapt_file.wait(done, DirectDecode::kAdaptSlots, -1);
+            for (int c = 0; c < got; ++c) {
+                if (done[c].tag == basalt::platform::DirectFile::WAKE_TAG) continue;
+                const int i = (int) done[c].tag;
+                --inflight;
+                const JobMeta& jm = meta[i];
+                if (done[c].ok && done[c].bytes >= jm.skip + jm.bytes) {
+                    std::memcpy(dsts[jm.idx], dd.adapt_slab + (size_t) i * dd.slot_stride + jm.skip, jm.bytes);
+                } else {
+                    all_ok = copy_from_files(pairs[jm.idx].first, pairs[jm.idx].second, dsts[jm.idx]) && all_ok;
+                }
+            }
+        }
+    }
+    return all_ok;
 }
 
 uint64_t FileExpertSource::expert_bytes() const {
@@ -1198,10 +1547,21 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
-    const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
+    const uint64_t reserve = direct_decode_active()
+                                 ? (basalt::platform::ram_reserve() > 0 ? basalt::platform::ram_reserve() + (3584ull << 20) : 0)
+                                 : plan_reserve(basalt::platform::ram_reserve());
+    const uint64_t keep = direct_decode_active() ? 0 : file_cache_keep(avail, reserve, pin, want, file_cache_);
+    uint64_t room =
         ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    if (pin && direct_decode_active()) {
+        uint64_t pin_lim = 0;
+        std::string pin_why;
+        constexpr uint64_t kPinRuntimeReserve = 1024ull << 20;
+        if (host_pin_budget(pin_lim, pin_why)) {
+            const uint64_t pin_cap = pin_lim > kPinRuntimeReserve ? pin_lim - kPinRuntimeReserve : 0;
+            if (pin_cap < room) room = pin_cap;
+        }
+    }
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;

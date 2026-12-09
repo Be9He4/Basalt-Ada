@@ -147,10 +147,7 @@ bool Verifier::dm_init(std::string& err) {
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
-                          });
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows;
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -236,8 +233,12 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->layer_bytes.resize((size_t) g.n_layers);
+        w->layer_down_off.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            w->layer_bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
+            w->layer_down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
+        }
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }

@@ -34,19 +34,21 @@ constexpr int kGgmlQ8_0 = 8;
 // widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
-    int64_t rows = 0, act = 0, kv = 0;
+    int64_t rows = 0, work = 0, act = 0, kv = 0;
 };
-LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows) {
+LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows, int64_t work_rows = 0) {
     const int64_t NT = (int64_t) c.targets.size(), AQ = (int64_t) c.n_head * c.head_dim;
+    const int64_t w = work_rows > 0 ? std::min(rows, work_rows) : rows;
     LaneSize z;
     z.rows = rows;
-    z.act = std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
-    z.kv = std::max(draft_rows, std::min((int64_t) c.layers * rows, (int64_t) Dflash2Drafter::kTapRows));
+    z.work = w;
+    z.act = std::max(w * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
+    z.kv = std::max(draft_rows, std::min((int64_t) c.layers * w, (int64_t) Dflash2Drafter::kTapRows));
     return z;
 }
 uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z) {
     const int64_t NT = (int64_t) c.targets.size(), KV = (int64_t) c.n_kv * c.head_dim;
-    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
+    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.work * n_embd * 4 + 2 * z.kv * KV * 4 + z.work * 3 * 4);
 }
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
@@ -160,7 +162,7 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
     const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, std::max(window_rows, 1), rows)) +
-                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0));
+                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0, kPromptCommitChunk));
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
@@ -522,20 +524,22 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
     rows_max_ = RB;
     // lane 0: a window's rows and the drafts' (it holds the draft's activations and K/V rows); lane 1: a prompt chunk's
-    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB), lane_size(c_, N, kTapRows, 0)};
+    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB),
+                            lane_size(c_, N, kTapRows, 0, kPromptCommitChunk)};
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         const LaneSize& z = zs[k];
         ln.rows = (int) z.rows;
+        ln.work_rows = (int) z.work;
         ln.kv_rows = (int) z.kv;
         ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
         // zeroed: the start's warm commit reads row 0 before any window has written the taps (qfn_solo.cpp)
         if (ok && cudaMemset(ln.taps, 0, (size_t) z.rows * NT * N * 4) != cudaSuccess) ok = false;
         ln.act = dev((size_t) z.act * 2, ok);
-        ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
+        ln.ctx = (float*) dev((size_t) z.work * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
         ln.vb = (float*) dev((size_t) z.kv * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) z.rows * 3 * 4, ok);
+        ln.pos3 = (int32_t*) dev((size_t) z.work * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
             ok = false;
     }
@@ -597,9 +601,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;
-        need(N * NT, {N}, ln.rows);
-        need(N, {KV, KV}, ln.rows);
-        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        need(N * NT, {N}, ln.work_rows);
+        need(N, {KV, KV}, ln.work_rows);
+        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.work_rows);
         if (k == 0) {
             need(N, {4LL * groups}, RB);
             need(N, {AQ, KV, KV}, RB);
@@ -848,36 +852,41 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
-    if (ln.at + n > (int64_t) kStages * ln.rows) ln.at = 0;
-    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
-    ln.at += n;
-    for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
-    std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
-    {
-        const Mat* w[1] = {&fc_};
-        const int64_t r[1] = {N};
-        float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
-    }
-    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
-    kernels::RopeSpec rope;
-    rope.rot = c_.head_dim;
-    rope.theta = c_.theta;
-    const int per = kv_layers(ln, n);
-    for (int l0 = 0; l0 < c_.layers; l0 += per) {
-        const int l1 = std::min(c_.layers, l0 + per);
-        kv_project(ln, n, l0, l1, s);
-        for (int l = l0; l < l1; ++l) {
-            const Layer& D = L_[(size_t) l];
-            const Ring& rg = rings_[(size_t) sess][(size_t) l];
-            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * n * KV, ln.vb + (size_t) (l - l0) * n * KV, nullptr,
-                                     D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k, rg.v, pos, s, c_.head_dim,
-                                     false, cap_);
+    const int step = std::max(1, ln.work_rows);
+    for (int off = 0; off < n; off += step) {
+        const int chunk = std::min(step, n - off);
+        if (ln.at + chunk > (int64_t) kStages * ln.rows) ln.at = 0;
+        int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+        ln.at += chunk;
+        for (int t = 0; t < chunk; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + off + t);
+        cudaMemcpyAsync(ln.pos3, hp, (size_t) chunk * 3 * 4, cudaMemcpyHostToDevice, s);
+        std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+        wg::pack(ln.taps + (size_t) (row0 + off) * K, K, K, chunk, ln.act, s);
+        {
+            const Mat* w[1] = {&fc_};
+            const int64_t r[1] = {N};
+            float* y[1] = {ln.ctx};
+            gemm(w, r, y, 1, K, ln.act, chunk, ln.ws, s, kernels::q8mma::Table::Fc);
         }
+        wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, chunk, ln.act, nullptr, s);
+        kernels::RopeSpec rope;
+        rope.rot = c_.head_dim;
+        rope.theta = c_.theta;
+        const int per = kv_layers(ln, chunk);
+        for (int l0 = 0; l0 < c_.layers; l0 += per) {
+            const int l1 = std::min(c_.layers, l0 + per);
+            kv_project(ln, chunk, l0, l1, s);
+            for (int l = l0; l < l1; ++l) {
+                const Layer& D = L_[(size_t) l];
+                const Ring& rg = rings_[(size_t) sess][(size_t) l];
+                kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * chunk * KV,
+                                         ln.vb + (size_t) (l - l0) * chunk * KV, nullptr, D.k_norm, c_.eps, rope,
+                                         ln.pos3, chunk, 0, c_.n_kv, nullptr, rg.k, rg.v, pos + off, s, c_.head_dim,
+                                         false, cap_);
+            }
+        }
+        pdl.reset();
     }
-    pdl.reset();
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     return true;

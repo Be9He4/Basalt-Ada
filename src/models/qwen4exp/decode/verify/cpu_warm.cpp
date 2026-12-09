@@ -101,10 +101,22 @@ void warm_select(CpuWarm& c) {
             score[e] += w[j] / sum;
         }
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    int best_ram = -1;
+    int best_ssd = -1;
+    const bool do_ssd = c.src != nullptr && c.src->direct_decode_active();
+    for (int e = 0; e < NE; ++e) {
+        if (score[e] <= 0.0f) continue;
+        if (c.src->resident_blob(c.layer, e) != nullptr) {
+            if (best_ram < 0 || score[e] > score[best_ram]) best_ram = e;
+        } else if (do_ssd && score[e] >= 0.30f) {
+            if (best_ssd < 0 || score[e] > score[best_ssd]) best_ssd = e;
+        }
+    }
+    if (best_ssd >= 0) {
+        const int32_t id = best_ssd;
+        c.src->prefetch_ssd(c.layer, &id, 1);
+    }
+    c.blob = best_ram >= 0 ? c.src->resident_blob(c.layer, best_ram) : nullptr;
 }
 
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
@@ -122,9 +134,11 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
     if (c.blob == nullptr) return;
+    const size_t down_off = c.layer_down_off[(size_t) c.layer];
+    const size_t bytes = c.layer_bytes[(size_t) c.layer];
     uint64_t x = 0;
     for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
+        const size_t r0 = part == 0 ? 0 : down_off, r1 = part == 0 ? down_off : bytes;
         const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
         const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
         for (size_t o = b0; o < b1; o += 4096) {

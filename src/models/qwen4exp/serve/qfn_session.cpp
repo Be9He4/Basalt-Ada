@@ -26,6 +26,7 @@ void sort_small(int* v, int n, Less less) {
 
 void QfnSession::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
+    if (solo_now()) e_.solo_cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;

@@ -151,6 +151,7 @@ QfnEngine::~QfnEngine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
+        if (adapt_bounce != nullptr) { cudaFreeHost(adapt_bounce); adapt_bounce = nullptr; adapt_bounce_cap = 0; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
     }
     for (auto& st : stages) {

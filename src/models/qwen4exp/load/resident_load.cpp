@@ -60,42 +60,51 @@ int resident_load(Context& context) {
             return 1;
         }
         // The experts no GPU tier holds, and the RAM there is for them: when the copy cannot hold them all, the rest
-        // are read from the file through the OS file cache, which keeps its floor free beside the reserve.  Every
-        // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
-        // the driver's tracking of its own pages.
+        // are read from the file. With async DirectDecode active, off-RAM decode reads stay in a fixed scratch ring
+        // rather than faulting mapped pages into the working set, so the OS file cache floor is not held back from RAM.
         src.set_file_cache(*context.file_cache);
+        uint64_t plan_budget = o.resident_budget;
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
-            const uint64_t total = basalt::platform::total_physical_memory();
-            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
-            const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);
+            // With async DirectDecode active, off-RAM decode reads stay in a fixed scratch ring rather than faulting
+            // mapped pages into the working set; keep 512 MiB headroom above plan_reserve.
             uint64_t cache_keep =
-                basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
-            if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
+                src.direct_decode_active()
+                    ? (512ull << 20)
+                    : basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
+            if (o.resident_pin && !src.direct_decode_active())
+                cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
-            const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
-            const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
-            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
-            const uint64_t file_bytes = complement - std::min(copy, room_total);
-            if (o.resident_budget > 0 && requested > room_avail) {
-                constexpr double kGiB = 1073741824.0;
-                basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
-                                     "available, %.1f GiB reserve/cache/driver overhead); total-room cap %s",
-                             gib_text(o.resident_budget).c_str(), gib_text(room_avail).c_str(), (double) avail / kGiB,
-                             (double) (avail > room_avail ? avail - room_avail : 0) / kGiB,
-                             gib_text(room_total).c_str());
+            uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            if (o.resident_pin && src.direct_decode_active() && room < complement) {
+                uint64_t pin_lim = 0;
+                std::string pin_why;
+                constexpr uint64_t kPinRuntimeReserve = 1024ull << 20;
+                if (basalt::core::host_pin_budget(pin_lim, pin_why)) {
+                    const uint64_t pin_cap = pin_lim > kPinRuntimeReserve ? pin_lim - kPinRuntimeReserve : 0;
+                    if (pin_cap < room) room = pin_cap;
+                }
             }
-            if (avail > 0) {
+            const uint64_t budget_eff = o.resident_budget > 0
+                                            ? o.resident_budget
+                                            : (src.direct_decode_active() ? room : auto_resident_bytes);
+            if (o.resident_budget == 0 && src.direct_decode_active() && room > 0 && room < complement)
+                plan_budget = room;
+            const uint64_t copy = std::min({budget_eff, complement, room});
+            const uint64_t file_bytes = complement - copy;
+            if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy target %.1f GiB",
-                                  (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
-                                  (double) file_bytes / kGiB, (double) copy / kGiB);
+                                     "experts on SSD, RAM copy <= %.1f GiB",
+                                  (double) (avail - room) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
+                                  (double) file_bytes / kGiB,
+                                  (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
+            } else if (avail > 0 && file_bytes == 0 && src.direct_decode_active()) {
+                src.release_direct_decode();
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
@@ -103,7 +112,7 @@ int resident_load(Context& context) {
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, plan_budget, &rank);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
