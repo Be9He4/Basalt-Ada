@@ -329,7 +329,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }

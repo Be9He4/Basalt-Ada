@@ -96,6 +96,7 @@ struct GqaWindowSeg {
     int64_t cap = 0;
     bool block = false;
     KvInt8 q8 = {};   ///< the int8 cache instead: every segment of a call int8 or none
+    bool causal = false;
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of

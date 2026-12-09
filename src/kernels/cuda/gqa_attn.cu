@@ -1496,7 +1496,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.hi = g.hi;
         r.window = g.window;
         r.cap = g.cap;
-        r.causal = 0;
+        r.causal = g.causal ? 1 : 0;
         r.block = g.block ? 1 : 0;
         const int64_t lo = std::max<int64_t>(0, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);

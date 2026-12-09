@@ -257,16 +257,34 @@ bool Verifier::sample_rows(int S, std::string& err) {
                         basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > basalt::kernels::kSamplerNarrowMax);
     }
     if (wide && !exact_head_rows(S, err)) return false;
-    for (int t = 0; t < S; ++t) {
-        basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
-        const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
-        sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        if (!pen) sp.penalty_last_n = 0;
-        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
-                                       pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
-                                       m_out_ + t, cs_);
-        any = true;
+    for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
+        const int n = last_seg_len_[sg];
+        for (int j = 0; j < n; ++j) {
+            const int t = r0 + j;
+            basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+            if (sp.n_drawn > 0) {
+                if (j < sp.n_drawn && sp.drafts != nullptr && sp.q_ids != nullptr && sp.q_p != nullptr) {
+                    sp.drafts += j;
+                    sp.q_ids += (size_t) j * (size_t) sp.q_n;
+                    sp.q_p += (size_t) j * (size_t) sp.q_n;
+                    sp.n_drawn = 1;
+                } else {
+                    sp.n_drawn = 0;
+                    sp.drafts = nullptr;
+                    sp.q_ids = nullptr;
+                    sp.q_p = nullptr;
+                    sp.q_n = 0;
+                }
+            }
+            const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
+            if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
+            sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
+            if (!pen) sp.penalty_last_n = 0;
+            basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                           pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
+                                           m_out_ + t, cs_);
+            any = true;
+        }
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;

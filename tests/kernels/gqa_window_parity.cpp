@@ -287,6 +287,23 @@ int main(int argc, char** argv) {
         std::printf("gqa_window_attn_segs: %d segments of %d rows in one launch = each alone: %s (%d differ)\n", NSEG, T,
                     seg_diff ? "NO" : "yes", seg_diff);
         if (seg_diff) ++fails;
+        // causal = true across segments (DFlash2 batched block attention)
+        for (int k = 0; k < NSEG; ++k) segs[k].causal = true;
+        basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs, NSEG, sscr, scells, dso, S);
+        ck(cudaStreamSynchronize(S), "causal segments attention");
+        ck(cudaMemcpy(all.data(), dso, all.size() * 4, cudaMemcpyDeviceToHost), "copy causal");
+        int causal_diff = 0;
+        for (int k = 0; k < NSEG; ++k) {
+            const basalt::kernels::GqaWindowSeg& g = segs[k];
+            basalt::kernels::gqa_window_attn(dsq + (size_t) k * T * NH * HD, g.k_cache, g.v_cache, NH, NKV, HD, g.pos0, T, g.hi, g.window,
+                                             g.cap, sscr, scells, done, S, true, {}, true);
+            ck(cudaStreamSynchronize(S), "causal window attention");
+            ck(cudaMemcpy(one.data(), done, one.size() * 4, cudaMemcpyDeviceToHost), "copy causal one");
+            if (std::memcmp(one.data(), &all[(size_t) k * T * NH * HD], one.size() * 4)) ++causal_diff;
+        }
+        std::printf("gqa_window_attn_segs causal: %d segments = each alone: %s (%d differ)\n", NSEG,
+                    causal_diff ? "NO" : "yes", causal_diff);
+        if (causal_diff) ++fails;
         if (bench) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);

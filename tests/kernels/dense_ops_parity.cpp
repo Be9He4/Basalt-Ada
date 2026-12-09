@@ -259,6 +259,31 @@ int main() {
         if (!bf16_bit) ++fails;
         cudaFree(dref); cudaFree(dadd); cudaFree(dy16); cudaFree(dref16);
     }
+    {   // dyn_conv2 multi-block (block_T = 8 over 3 blocks = 24 rows): bitwise identical to 3 separate 8-row calls
+        const int BT = 8, NB = 3, TB = BT * NB, G = 16, groups = H / G, LD = 4 * groups;
+        auto x = randn((size_t) TB * H), dyn = randn((size_t) TB * LD, 0.3f), base = randn(2 * (size_t) H, 0.5f);
+        auto res = randn((size_t) TB * H);
+        float *dx = up(x), *dd = up(dyn), *db = up(base);
+        float *dadd_all = up(res), *dadd_one = up(res);
+        uint16_t *dy16_all = nullptr, *dy16_one = nullptr;
+        cudaMalloc(&dy16_all, (size_t) TB * H * 2);
+        cudaMalloc(&dy16_one, (size_t) TB * H * 2);
+        basalt::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, dadd_all, TB, H, G, S, BT);
+        basalt::kernels::dyn_conv2_bf16(dx, dd + 2 * groups, LD, db, dy16_all, TB, H, G, S, BT);
+        for (int b = 0; b < NB; ++b) {
+            basalt::kernels::dyn_conv2_add(dx + (size_t) b * BT * H, dd + (size_t) b * BT * LD + 2 * groups, LD, db,
+                                           dadd_one + (size_t) b * BT * H, BT, H, G, S);
+            basalt::kernels::dyn_conv2_bf16(dx + (size_t) b * BT * H, dd + (size_t) b * BT * LD + 2 * groups, LD, db,
+                                            dy16_one + (size_t) b * BT * H, BT, H, G, S);
+        }
+        auto va = down(dadd_all, (size_t) TB * H), vo = down(dadd_one, (size_t) TB * H);
+        auto b16a = down(dy16_all, (size_t) TB * H), b16o = down(dy16_one, (size_t) TB * H);
+        const bool ok_add = std::memcmp(va.data(), vo.data(), va.size() * 4) == 0;
+        const bool ok_bf16 = std::memcmp(b16a.data(), b16o.data(), b16a.size() * 2) == 0;
+        std::printf("dyn_conv2 block_T=8     add:%s bf16:%s\n", ok_add ? "bitwise" : "FAIL", ok_bf16 ? "bitwise" : "FAIL");
+        if (!ok_add || !ok_bf16) ++fails;
+        cudaFree(dadd_all); cudaFree(dadd_one); cudaFree(dy16_all); cudaFree(dy16_one);
+    }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 16, P = 7;
         std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);

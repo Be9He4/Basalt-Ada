@@ -203,6 +203,9 @@ private:
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
+    int df2_drawn_n_ = 0;
+    int64_t df2_drawn_pos_ = -1;
+    int32_t df2_drawn_anchor_ = -1;
 };
 
 // Flash-Next's serving state over the shared one.

@@ -602,7 +602,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
 // (bitwise window_gemm's pack after mode 0)
 template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 uint16_t* out16, int64_t T, int64_t H, int group) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, int block_T) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -611,7 +611,7 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > 0) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    if (t > 0 && (block_T <= 0 || (t % block_T) != 0)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     if constexpr (Mode == 0) out[i] = acc;
     else if constexpr (Mode == 1) out[i] += acc;
     else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
@@ -1053,26 +1053,26 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream) {
+               int group, void* stream, int block_T) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group);
+               (uint16_t*) nullptr, T, H, group, block_T);
     check("dyn_conv2");
 }
 
 void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-                   int group, void* stream) {
+                   int group, void* stream, int block_T) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group);
+               (uint16_t*) nullptr, T, H, group, block_T);
     check("dyn_conv2_add");
 }
 
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
-                    int group, void* stream) {
+                    int group, void* stream, int block_T) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
-               (float*) nullptr, (uint16_t*) out, T, H, group);
+               (float*) nullptr, (uint16_t*) out, T, H, group, block_T);
     check("dyn_conv2_bf16");
 }
 
