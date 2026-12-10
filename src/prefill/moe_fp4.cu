@@ -1806,6 +1806,7 @@ void run_batch(const Batch& b, void* stream) {
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 
+bool batch_supported() { return true; }
 void warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
@@ -2353,6 +2354,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 
+bool batch_supported() { return false; }
 bool tma_fits(int, int) { return false; }
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;

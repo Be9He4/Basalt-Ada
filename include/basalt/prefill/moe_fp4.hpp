@@ -154,6 +154,8 @@ struct Batch {
     /// in dm.
     uint16_t* dm16 = nullptr;
 };
+/// Whether run_batch is supported on this CUDA architecture (sm_100+; sm_89 uses run_group).
+bool batch_supported();
 /// Whether run_batch takes the TMA kernels for these widths.
 bool tma_fits(int n_embd, int ff);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
