@@ -152,12 +152,16 @@ constexpr int kAdaActBytes = kAdaSt * kAdaBt * kAdaBk;
 constexpr int kAdaWBytes = kAdaSt * kAdaBr * kAdaBk;
 constexpr int kAdaSmem = kAdaActBytes + kAdaWBytes;
 
+enum class AdaFp8Mode { F32, BF16, SharedDown, SwiGlu };
+
 struct AdaFp8Args {
     const std::uint8_t* x;
     const float* x_scales;
     const std::uint8_t* w;
     const std::uint16_t* w_scales;
     void* y;
+    const float* beta;
+    const float* routed;
     int rows, k, tokens, tok_tiles;
 };
 
@@ -182,7 +186,7 @@ __device__ __forceinline__ void ada_cp16z(void* dst, const void* src, int n) {
 }
 __device__ __forceinline__ int ada_sw64(int row, int byte) { return row * kAdaBk + (byte ^ ((row & 3) << 4)); }
 
-template <bool BF16>
+template <AdaFp8Mode Mode>
 __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_constant__ AdaFp8Args p) {
     __shared__ __align__(128) unsigned char smem[kAdaSmem];
     unsigned char* const act_s = smem;
@@ -190,7 +194,9 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
 
     const int b = (int) blockIdx.x;
     const int tt = b % p.tok_tiles, rt = b / p.tok_tiles;
-    const int row0 = rt * kAdaBr, tok0 = tt * kAdaBt;
+    const int half = p.rows / 2;
+    const int out_row0 = rt * (Mode == AdaFp8Mode::SwiGlu ? (kAdaBr / 2) : kAdaBr);
+    const int tok0 = tt * kAdaBt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / kAdaWr, wrw = warp % kAdaWr;
     const int k_tiles = p.k / kAdaBk;
 
@@ -208,8 +214,17 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
         constexpr int W_CHUNKS = (kAdaBr * kAdaBk) / 16;
         for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
             const int r = idx >> 2, c = (idx & 3) * 16;
-            const int wr = row0 + r;
-            const bool ok = wr < p.rows;
+            int wr;
+            bool ok;
+            if constexpr (Mode == AdaFp8Mode::SwiGlu) {
+                const int local = r & 63;
+                const int off = r >= 64 ? half : 0;
+                ok = out_row0 + local < half;
+                wr = off + out_row0 + local;
+            } else {
+                wr = out_row0 + r;
+                ok = wr < p.rows;
+            }
             ada_cp16z(ws + ada_sw64(r, c), ok ? (p.w + (std::int64_t) wr * p.k + k0 + c) : p.w, ok ? 16 : 0);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -239,9 +254,12 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
                 ada_ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
                           ada_su(as + ada_sw64(wtk * kAdaWtok + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
-            for (int mr = 0; mr < kAdaMr; ++mr)
-                ada_ldsm2(b_frag[mr][0], b_frag[mr][1],
-                          ada_su(ws + ada_sw64(wrw * kAdaWrow + mr * 8 + b_row, ks * 32 + b_col)));
+            for (int mr = 0; mr < kAdaMr; ++mr) {
+                const int wrow = Mode == AdaFp8Mode::SwiGlu
+                                     ? ((mr >= 4 ? 64 : 0) + wrw * (kAdaWrow / 2) + (mr & 3) * 8 + b_row)
+                                     : (wrw * kAdaWrow + mr * 8 + b_row);
+                ada_ldsm2(b_frag[mr][0], b_frag[mr][1], ada_su(ws + ada_sw64(wrow, ks * 32 + b_col)));
+            }
 #pragma unroll
             for (int mt = 0; mt < kAdaMt; ++mt)
 #pragma unroll
@@ -259,30 +277,58 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
             const int tk = tok0 + wtk * kAdaWtok + mt * 16 + (lane >> 2) + h * 8;
             if (tk >= p.tokens) continue;
             const float as = __ldg(p.x_scales + tk);
-            float* orow = static_cast<float*>(p.y) + (std::int64_t) tk * p.rows;
-            __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * p.rows;
+            if constexpr (Mode == AdaFp8Mode::SwiGlu) {
+                __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * half;
 #pragma unroll
-            for (int mr = 0; mr < kAdaMr; ++mr) {
-                const int r = row0 + wrw * kAdaWrow + mr * 8 + 2 * (lane & 3);
-                if (r >= p.rows) continue;
-                const auto ws2 = __bfloat1622float2(
-                    __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + r)));
-                const float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws2.x),
-                                             __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws2.y));
-                if constexpr (BF16)
-                    *reinterpret_cast<__nv_bfloat162*>(brow + r) = __floats2bfloat162_rn(v.x, v.y);
-                else
-                    *reinterpret_cast<float2*>(orow + r) = v;
+                for (int mr = 0; mr < kAdaMr / 2; ++mr) {
+                    const int r = out_row0 + wrw * (kAdaWrow / 2) + mr * 8 + 2 * (lane & 3);
+                    if (r >= half) continue;
+                    const auto wsg = __bfloat1622float2(
+                        __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + r)));
+                    const auto wsu = __bfloat1622float2(
+                        __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + half + r)));
+                    const float g0 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), wsg.x);
+                    const float g1 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), wsg.y);
+                    const float u0 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h], as), wsu.x);
+                    const float u1 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h + 1], as), wsu.y);
+                    *reinterpret_cast<__nv_bfloat162*>(brow + r) =
+                        __floats2bfloat162_rn(fp8_tma::silu(g0) * u0, fp8_tma::silu(g1) * u1);
+                }
+            } else {
+                float* orow = static_cast<float*>(p.y) + (std::int64_t) tk * p.rows;
+                __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * p.rows;
+                const float bt = Mode == AdaFp8Mode::SharedDown ? __ldg(p.beta + tk) : 0.0f;
+#pragma unroll
+                for (int mr = 0; mr < kAdaMr; ++mr) {
+                    const int r = out_row0 + wrw * kAdaWrow + mr * 8 + 2 * (lane & 3);
+                    if (r >= p.rows) continue;
+                    const auto ws2 = __bfloat1622float2(
+                        __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + r)));
+                    const float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws2.x),
+                                                 __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws2.y));
+                    if constexpr (Mode == AdaFp8Mode::BF16) {
+                        *reinterpret_cast<__nv_bfloat162*>(brow + r) = __floats2bfloat162_rn(v.x, v.y);
+                    } else if constexpr (Mode == AdaFp8Mode::SharedDown) {
+                        const float2 base = p.routed
+                                                ? *reinterpret_cast<const float2*>(p.routed + (std::int64_t) tk * p.rows + r)
+                                                : make_float2(0.0f, 0.0f);
+                        *reinterpret_cast<float2*>(orow + r) = make_float2(fmaf(bt, v.x, base.x), fmaf(bt, v.y, base.y));
+                    } else {
+                        *reinterpret_cast<float2*>(orow + r) = v;
+                    }
+                }
             }
         }
 }
 
-template <bool BF16>
-void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s) {
+template <AdaFp8Mode Mode>
+void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s, const float* beta = nullptr,
+                     const float* routed = nullptr) {
     const int tok_tiles = (g.tokens + kAdaBt - 1) / kAdaBt;
-    const int row_tiles = (g.rows + kAdaBr - 1) / kAdaBr;
-    const AdaFp8Args args{g.x, g.x_scales, g.w, g.w_scales, y, g.rows, g.k, g.tokens, tok_tiles};
-    fp8_a8_gemm_ada_kernel<BF16><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
+    const int row_tiles = Mode == AdaFp8Mode::SwiGlu ? ((g.rows / 2 + kAdaBr / 2 - 1) / (kAdaBr / 2))
+                                                     : ((g.rows + kAdaBr - 1) / kAdaBr);
+    const AdaFp8Args args{g.x, g.x_scales, g.w, g.w_scales, y, beta, routed, g.rows, g.k, g.tokens, tok_tiles};
+    fp8_a8_gemm_ada_kernel<Mode><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 #endif  // BASALT_CUDA_CC >= 120
@@ -304,7 +350,7 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 #if BASALT_CUDA_CC >= 120
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
 #else
-    launch_ada_gemm<true>(g, y, (cudaStream_t) stream);
+    launch_ada_gemm<AdaFp8Mode::BF16>(g, y, (cudaStream_t) stream);
 #endif
 }
 
@@ -313,13 +359,13 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
 #if BASALT_CUDA_CC >= 120
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
 #else
-    launch_ada_gemm<false>(g, y, (cudaStream_t) stream);
+    launch_ada_gemm<AdaFp8Mode::F32>(g, y, (cudaStream_t) stream);
 #endif
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
-#if BASALT_CUDA_CC >= 120
     check(g);
+#if BASALT_CUDA_CC >= 120
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const LinearBf16Output out{reinterpret_cast<__nv_bfloat16*>(y), g.rows / 2};
@@ -341,15 +387,13 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
 #else
-    (void) g; (void) y; (void) stream_;
-    basalt::log::error("basalt", "fp8_a8_swiglu requires sm_120+ TMA/FP8 tensor cores");
-    std::abort();
+    launch_ada_gemm<AdaFp8Mode::SwiGlu>(g, y, (cudaStream_t) stream_);
 #endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
-#if BASALT_CUDA_CC >= 120
     check(g);
+#if BASALT_CUDA_CC >= 120
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
@@ -364,9 +408,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
 #else
-    (void) g; (void) beta; (void) routed; (void) y; (void) stream_;
-    basalt::log::error("basalt", "fp8_a8_shared_down requires sm_120+ TMA/FP8 tensor cores");
-    std::abort();
+    launch_ada_gemm<AdaFp8Mode::SharedDown>(g, y, (cudaStream_t) stream_, beta, routed);
 #endif
 }
 

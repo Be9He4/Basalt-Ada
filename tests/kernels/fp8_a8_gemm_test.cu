@@ -391,6 +391,82 @@ int main(int argc, char** argv) {
 #endif
         }
     }
+    {
+        const int half_max = ROWS / 2;
+        uint16_t* y_sw = nullptr;
+        float *dbeta = nullptr, *drouted = nullptr;
+        ck(cudaMalloc(&y_sw, (size_t) 257 * half_max * 2), "malloc y_sw");
+        ck(cudaMalloc(&dbeta, 257 * 4), "malloc dbeta");
+        ck(cudaMalloc(&drouted, (size_t) 257 * ROWS * 4), "malloc drouted");
+        std::vector<float> hbeta(257), hrouted((size_t) 257 * ROWS);
+        for (int t = 0; t < 257; ++t) hbeta[t] = 0.25f + 0.01f * (float) (t % 17);
+        for (size_t i = 0; i < hrouted.size(); ++i) hrouted[i] = 0.1f * (float) ((int) (i % 13) - 6);
+        ck(cudaMemcpy(dbeta, hbeta.data(), hbeta.size() * 4, cudaMemcpyHostToDevice), "H2D beta");
+        ck(cudaMemcpy(drouted, hrouted.data(), hrouted.size() * 4, cudaMemcpyHostToDevice), "H2D routed");
+        for (const int rows_sw : {64, 256}) {
+            const int half = rows_sw / 2;
+            for (const int T : {1, 73, 257}) {
+                bk::Fp8A8Gemm gs{dx, dxs, dw, dws, rows_sw, K, T};
+                bk::fp8_a8_swiglu_bf16(gs, y_sw, nullptr);
+                ck(cudaDeviceSynchronize(), "swiglu");
+                std::vector<uint16_t> out((size_t) T * half);
+                ck(cudaMemcpy(out.data(), y_sw, out.size() * 2, cudaMemcpyDeviceToHost), "D2H swiglu");
+                double worst_sw = 0.0;
+                for (int t = 0; t < T; t += (T > 8 ? 16 : 1)) {
+                    for (int r = 0; r < half; ++r) {
+                        double sg = 0.0, su = 0.0, ag = 0.0, au = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const double xk = in.xf[(size_t) t * K + k];
+                            const double pg = xk * in.wf[(size_t) r * K + k];
+                            const double pu = xk * in.wf[(size_t) (half + r) * K + k];
+                            sg += pg; su += pu; ag += std::fabs(pg); au += std::fabs(pu);
+                        }
+                        const double scg = (double) in.xs[t] * (double) bf16f(in.ws[r]);
+                        const double scu = (double) in.xs[t] * (double) bf16f(in.ws[half + r]);
+                        const double gv = sg * scg, uv = su * scu;
+                        const double ref = (gv / (1.0 + std::exp(-gv))) * uv;
+                        const double tol = 2.0 * (K * std::ldexp(1.0, -21) * ag * scg * std::fabs(uv) +
+                                                  std::fabs(gv) * K * std::ldexp(1.0, -21) * au * scu +
+                                                  std::fabs(ref) * std::ldexp(1.0, -7)) + 1e-20;
+                        const double err = std::fabs((double) bf16f(out[(size_t) t * half + r]) - ref) / tol;
+                        worst_sw = std::max(worst_sw, err);
+                        if (!(err <= 1.0)) FAIL("swiglu rows=%d T=%d t=%d r=%d err=%.3g", rows_sw, T, t, r, err);
+                    }
+                }
+                std::printf("ok: fp8_a8_swiglu_bf16 rows=%d T=%d worst=%.3g of bound\n", rows_sw, T, worst_sw);
+            }
+        }
+        for (const bool with_routed : {false, true}) {
+            bk::Fp8A8Gemm gd{dx, dxs, dw, dws, ROWS, K, 73};
+            bk::fp8_a8_shared_down_f32(gd, dbeta, with_routed ? drouted : nullptr, dy, nullptr);
+            ck(cudaDeviceSynchronize(), "shared_down");
+            std::vector<float> out((size_t) 73 * ROWS);
+            ck(cudaMemcpy(out.data(), dy, out.size() * 4, cudaMemcpyDeviceToHost), "D2H shared_down");
+            double worst_sd = 0.0;
+            for (int t = 0; t < 73; t += 12) {
+                for (int r = 0; r < ROWS; ++r) {
+                    double s = 0.0, a = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double p0 = (double) in.xf[(size_t) t * K + k] * (double) in.wf[(size_t) r * K + k];
+                        s += p0; a += std::fabs(p0);
+                    }
+                    const double sc = (double) in.xs[t] * (double) bf16f(in.ws[r]);
+                    const double base = with_routed ? (double) hrouted[(size_t) t * ROWS + r] : 0.0;
+                    const double ref = (double) hbeta[t] * (s * sc) + base;
+                    const double tol = std::fabs((double) hbeta[t]) * K * std::ldexp(1.0, -21) * a * sc * 1.1 +
+                                       std::ldexp(1.0, -7) * std::fabs(ref) + 1e-20;
+                    const double err = std::fabs((double) out[(size_t) t * ROWS + r] - ref) / tol;
+                    worst_sd = std::max(worst_sd, err);
+                    if (!(err <= 1.0)) FAIL("shared_down routed=%d t=%d r=%d err=%.3g", (int) with_routed, t, r, err);
+                }
+            }
+            std::printf("ok: fp8_a8_shared_down_f32 routed=%d T=73 worst=%.3g of bound\n", (int) with_routed, worst_sd);
+        }
+        cudaFree(y_sw);
+        cudaFree(dbeta);
+        cudaFree(drouted);
+    }
+
     cudaFree(dx);
     cudaFree(dw);
     cudaFree(dxs);

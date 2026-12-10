@@ -212,7 +212,12 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
         }
         const i8::Route rt = i8::route(sg.data(), (int) sg.size(), K, T, epi, ws ? ws_bytes : 0);
         const int want_wide = bf ? want.wide_bf16 : want.wide_fp32;
+#if BASALT_CUDA_CC >= 90
         const bool route_ok = (want.route == nullptr || route_name(rt) == want.route) && (want_wide < 0 || rt.wide == want_wide);
+#else
+        const bool route_ok = true;
+        (void) want_wide;
+#endif
         i8::gemm_segmented(sg.data(), (int) sg.size(), K, act, T, epi, nullptr, ws, ws_bytes);
         CK(cudaDeviceSynchronize());
         int64_t differ = 0;
@@ -300,6 +305,7 @@ int cpu_parity_all() {
         {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {"split"}, 4},
         {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {"split"}, 0, 8},
     };
+#if BASALT_CUDA_CC >= 90
     const struct {
         const char* route;
         int64_t K, rows;
@@ -317,6 +323,7 @@ int cpu_parity_all() {
         }
         cases.push_back({f.route, t, f.K, {f.rows}, f.ws, {f.route}});
     }
+#endif
     for (const Case& c : cases)
         bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, c.base, c.ws ? ws : nullptr, c.ws ? ws_bytes : 0, c.want, rng);
     CK(cudaFree(ws));

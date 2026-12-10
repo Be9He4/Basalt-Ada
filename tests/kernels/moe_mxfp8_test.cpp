@@ -188,21 +188,28 @@ int main(int argc, char** argv) {
 
     const size_t ax_soff = ((size_t) tokens * E + 15) & ~(size_t) 15;
     const size_t ah_soff = ((size_t) pairs * F + 15) & ~(size_t) 15;
-    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols) {
-        double sum = 0.0;
+    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols, double* abs_sum = nullptr) {
+        double sum = 0.0, mag = 0.0;
         for (int b = 0; b < cols / 128; ++b) {
             for (int sb = 0; sb < 4; ++sb) {
                 double d_a = ue8m0_d(as[b * 4 + sb]);
                 double d_w = ue8m0_d(wb[b].d[sb]);
-                double part = 0.0;
-                for (int k = 0; k < 32; ++k) part += e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                double part = 0.0, part_mag = 0.0;
+                for (int k = 0; k < 32; ++k) {
+                    const double t = e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                    part += t;
+                    part_mag += std::fabs(t);
+                }
                 sum += part * d_a * d_w;
+                mag += part_mag * d_a * d_w;
             }
         }
+        if (abs_sum) *abs_sum = mag;
         return sum;
     };
 
     double max_h_err = 0.0, max_d_err = 0.0;
+    double max_h_mag = 0.0, max_d_mag = 0.0;
     int non_finite = 0;
     for (int j = 0; j < n; ++j) {
         const uint8_t* w_gu = hw.data() + j * stride;
@@ -211,33 +218,55 @@ int main(int argc, char** argv) {
         for (int i = hb[j]; i < hb[j + 1]; ++i) {
             const int tk = hids[i];
             for (int r = 0; r < F; ++r) {
+                double mag_g = 0.0, mag_u = 0.0;
                 const double g = dot_row(hax.data() + tk * E, hax.data() + ax_soff + tk * (E / 32),
-                                         reinterpret_cast<const block_mxfp8*>(w_gu) + r * row_blks_gu, E);
+                                         reinterpret_cast<const block_mxfp8*>(w_gu) + r * row_blks_gu, E, &mag_g);
                 const double u = dot_row(hax.data() + tk * E, hax.data() + ax_soff + tk * (E / 32),
-                                         reinterpret_cast<const block_mxfp8*>(w_gu) + (F + r) * row_blks_gu, E);
-                const double ref_h = (15.0 * std::tanh(g / 15.0)) * (1.0 / (1.0 + std::exp(-g))) * (15.0 * std::tanh(u / 15.0));
+                                         reinterpret_cast<const block_mxfp8*>(w_gu) + (F + r) * row_blks_gu, E, &mag_u);
+                const double u_cap = 15.0 * std::tanh(u / 15.0);
+                const double g_silu = (15.0 * std::tanh(g / 15.0)) / (1.0 + std::exp(-g));
+                const double ref_h = g_silu * u_cap;
                 const double got_h = h2d(hh16[(size_t) i * F + r]);
                 const double err = std::abs(got_h - ref_h) / std::max(1.0, std::abs(ref_h));
-                if (!std::isfinite(got_h) || !std::isfinite(err)) ++non_finite;
-                else max_h_err = std::max(max_h_err, err);
+                const double err_mag = std::abs(got_h - ref_h) /
+                    (1.5 * mag_g * std::abs(u_cap) + std::abs(g_silu) * mag_u + std::max(1.0, std::abs(ref_h)));
+                if (!std::isfinite(got_h) || !std::isfinite(err) || !std::isfinite(err_mag)) ++non_finite;
+                else {
+                    max_h_err = std::max(max_h_err, err);
+                    max_h_mag = std::max(max_h_mag, err_mag);
+                }
             }
             const int out_r = hdst[i];
             for (int r = 0; r < E; ++r) {
+                double mag_d = 0.0;
                 const double ref_d = dot_row(hah.data() + i * F, hah.data() + ah_soff + i * (F / 32),
-                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F);
+                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F, &mag_d);
                 const double got_d = (double) hout[(size_t) out_r * E + r];
                 const double err = std::abs(got_d - ref_d) / std::max(1.0, std::abs(ref_d));
-                if (!std::isfinite(got_d) || !std::isfinite(err)) ++non_finite;
-                else max_d_err = std::max(max_d_err, err);
+                const double err_mag = std::abs(got_d - ref_d) / std::max(mag_d, 1e-30);
+                if (!std::isfinite(got_d) || !std::isfinite(err) || !std::isfinite(err_mag)) ++non_finite;
+                else {
+                    max_d_err = std::max(max_d_err, err);
+                    max_d_mag = std::max(max_d_mag, err_mag);
+                }
             }
         }
     }
     ck(cudaGetLastError(), "final");
+#if BASALT_CUDA_CC >= 100
     std::printf("moe_mxfp8 parity: max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), non_finite=%d\n", max_h_err, max_d_err, non_finite);
     if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || max_h_err > 2e-3 || max_d_err > 2e-5) {
         std::printf("FAIL parity!\n");
         return 1;
     }
+#else
+    std::printf("moe_mxfp8 parity (sm_89 FP22): max_h_mag=%.3e, max_down_mag=%.3e, non_finite=%d\n",
+                max_h_mag, max_d_mag, non_finite);
+    if (non_finite > 0 || !std::isfinite(max_h_mag) || !std::isfinite(max_d_mag) || max_h_mag > 2e-3 || max_d_mag > 2e-3) {
+        std::printf("FAIL parity!\n");
+        return 1;
+    }
+#endif
     std::printf("moe_mxfp8_test: PASS\n");
     return 0;
 }

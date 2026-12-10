@@ -2184,7 +2184,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         HcFusedArgs& h = L.a;
         bool q8 = false;
         if (h.q_down == nullptr) {
-            const bool i8 = a.i8_down != nullptr && a.i8_up != nullptr;   // the int8-row form needs no 8-bit down and up
+            const bool i8 = d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr;   // the int8-row form needs no 8-bit down and up
             q8 = (hc8_lookup(a.w_down, &h.q_down, &h.s_down) || i8) && (hc8_lookup(a.w_up, &h.q_up, &h.s_up) || i8) &&
                  (a.w_inject == nullptr || hc8_lookup(a.w_inject, &h.q_inject, &h.s_inject));
             for (int r = 0; q8 && r < 4; ++r) {
@@ -2194,7 +2194,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
                 if (h.pf[r] != nullptr && hc8_lookup(h.pf[r], &q, &sc, &bytes)) { h.pf[r] = q; h.pf_bytes[r] = bytes; }
             }
         } else {
-            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || (a.i8_down != nullptr && a.i8_up != nullptr)) &&
+            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || (d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr)) &&
                  (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
         }
         if (!q8) {

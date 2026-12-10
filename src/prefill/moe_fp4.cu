@@ -1934,7 +1934,7 @@ struct AdaGemmArgs {
     uint16_t* dst_f16;
     int64_t ld_dst;
     int n, w_cols, half;
-    float cg, cu;
+    float cg, cu, swiglu_limit;
     bool gelu;
 };
 
@@ -1967,10 +1967,17 @@ __device__ __forceinline__ float ada_gelu_gate(float g, float u, float4 s) {
 __device__ __forceinline__ float ada_swiglu_cap(float g, float u, float4 s, float cg, float cu, float inv_cg, float inv_cu) {
     g *= s.x;
     u *= s.y;
-    const float tg = ada_fast_tanh(g * inv_cg);
-    const float tu = ada_fast_tanh(u * inv_cu);
+    const float tg = cg > 0.0f ? cg * ada_fast_tanh(g * inv_cg) : g;
+    const float tu = cu > 0.0f ? cu * ada_fast_tanh(u * inv_cu) : u;
     const float sig = ada_fast_sigmoid(g);
-    return __fmul_rn(__fmul_rn(cg * tg, sig), cu * tu) * s.z;
+    return __fmul_rn(__fmul_rn(tg, sig), tu) * s.z;
+}
+__device__ __forceinline__ float ada_swiglu_clamped(float g, float u, float4 s, float limit) {
+    g *= s.x;
+    u *= s.y;
+    g = fminf(g, limit);
+    u = fminf(fmaxf(u, -limit), limit);
+    return __fmul_rn(__fdividef(g, 1.0f + expf(-g)), u) * s.z;
 }
 __device__ __forceinline__ float ada_swiglu_plain(float g, float u, float4 s) {
     float g1, u1, t, e, d, rc, q, p, h;
@@ -2131,8 +2138,8 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
     const int base_m = warp_m * 64 + group;
     if constexpr (SWIGLU) {
         const float4 tail = *reinterpret_cast<const float4*>(blob + a.tail_off);
-        const bool sc = a.cg > 0.0f;
-        const float inv_cg = sc ? 1.0f / a.cg : 0.0f, inv_cu = sc ? 1.0f / a.cu : 0.0f;
+        const bool sc = a.cg > 0.0f || a.cu > 0.0f;
+        const float inv_cg = a.cg > 0.0f ? 1.0f / a.cg : 0.0f, inv_cu = a.cu > 0.0f ? 1.0f / a.cu : 0.0f;
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
@@ -2149,6 +2156,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                     if (a.gelu) {
                         v0 = ada_gelu_gate(g0, u0, tail);
                         v1 = ada_gelu_gate(g1, u1, tail);
+                    } else if (a.swiglu_limit > 0.0f) {
+                        v0 = ada_swiglu_clamped(g0, u0, tail, a.swiglu_limit);
+                        v1 = ada_swiglu_clamped(g1, u1, tail, a.swiglu_limit);
                     } else if (sc) {
                         v0 = ada_swiglu_cap(g0, u0, tail, a.cg, a.cu, inv_cg, inv_cu);
                         v1 = ada_swiglu_cap(g1, u1, tail, a.cg, a.cu, inv_cg, inv_cu);
@@ -2301,6 +2311,7 @@ void run(const Product& p, void* stream) {
     a.half = (int) (p.w_rows / 2);
     a.cg = p.gate_softcap;
     a.cu = p.up_softcap;
+    a.swiglu_limit = p.swiglu_limit;
     a.gelu = p.gelu;
     const dim3 grid = flat ? dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) p.blocks)
                            : dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) ((p.max_rows + kAdaBT - 1) / kAdaBT),

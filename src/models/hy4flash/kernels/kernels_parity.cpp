@@ -1879,6 +1879,9 @@ int main() {
         test_mmq_expert(12, "mmq experts Q4_K");
         test_mmq_expert(14, "mmq experts Q6_K");
         test_prompt_vs_decode_nvfp4();
+#if BASALT_CUDA_CC >= 89
+        test_fp4_batch_nvfp4();
+#endif
         std::printf(failures ? "FAILED\n" : "all ok\n");
         return failures ? 1 : 0;
     }
