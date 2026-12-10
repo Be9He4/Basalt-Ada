@@ -632,8 +632,9 @@ bool QfnEngine::xq_advance(bool wait, bool defer_copies) {
         if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
-        // rounds differently from the CPU's: off with --reproducible, a swap's experts are used only from the step that lands them
-        xq_words = !o.reproducible && xq_pin != nullptr && ver.landed_ok();
+        // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
+        constexpr bool kLandedWords = false;
+        xq_words = kLandedWords && xq_pin != nullptr && ver.landed_ok();
         if (xq_words) {
             ++xq_no;
             uint32_t* w = xq_pin + (size_t) (xq_no % kXqPinRounds) * (size_t) (g.n_layers + 1);
