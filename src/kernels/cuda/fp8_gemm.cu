@@ -119,6 +119,14 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
+void check(const Fp8A8Gemm& g) {
+    if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
+        g.k % 128 != 0 || g.rows % 64 != 0) {
+        basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
+        std::abort();
+    }
+}
+
 #if BASALT_CUDA_CC >= 120
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
@@ -135,13 +143,147 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
 }
+#else
+constexpr int kAdaBt = 64, kAdaBr = 128, kAdaBk = 64, kAdaSt = 2;
+constexpr int kAdaWt = 2, kAdaWr = 2, kAdaNt = kAdaWt * kAdaWr * 32;
+constexpr int kAdaWtok = kAdaBt / kAdaWt, kAdaWrow = kAdaBr / kAdaWr;
+constexpr int kAdaMt = kAdaWtok / 16, kAdaMr = kAdaWrow / 8;
+constexpr int kAdaActBytes = kAdaSt * kAdaBt * kAdaBk;
+constexpr int kAdaWBytes = kAdaSt * kAdaBr * kAdaBk;
+constexpr int kAdaSmem = kAdaActBytes + kAdaWBytes;
 
-void check(const Fp8A8Gemm& g) {
-    if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
-        g.k % 128 != 0 || g.rows % 64 != 0) {
-        basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
-        std::abort();
+struct AdaFp8Args {
+    const std::uint8_t* x;
+    const float* x_scales;
+    const std::uint8_t* w;
+    const std::uint16_t* w_scales;
+    void* y;
+    int rows, k, tokens, tok_tiles;
+};
+
+__device__ __forceinline__ unsigned ada_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void ada_ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a));
+}
+__device__ __forceinline__ void ada_ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ void ada_mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
+                                             unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ada_cp16z(void* dst, const void* src, int n) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ada_su(dst)), "l"(src), "r"(n) : "memory");
+}
+__device__ __forceinline__ int ada_sw64(int row, int byte) { return row * kAdaBk + (byte ^ ((row & 3) << 4)); }
+
+template <bool BF16>
+__global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_constant__ AdaFp8Args p) {
+    __shared__ __align__(128) unsigned char smem[kAdaSmem];
+    unsigned char* const act_s = smem;
+    unsigned char* const w_s = smem + kAdaActBytes;
+
+    const int b = (int) blockIdx.x;
+    const int tt = b % p.tok_tiles, rt = b / p.tok_tiles;
+    const int row0 = rt * kAdaBr, tok0 = tt * kAdaBt;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / kAdaWr, wrw = warp % kAdaWr;
+    const int k_tiles = p.k / kAdaBk;
+
+    auto issue_stage = [&](int kt, int st) {
+        unsigned char* const as = act_s + st * kAdaBt * kAdaBk;
+        unsigned char* const ws = w_s + st * kAdaBr * kAdaBk;
+        const int k0 = kt * kAdaBk;
+        constexpr int A_CHUNKS = (kAdaBt * kAdaBk) / 16;
+        for (int idx = tid; idx < A_CHUNKS; idx += kAdaNt) {
+            const int r = idx >> 2, c = (idx & 3) * 16;
+            const int tk = tok0 + r;
+            const bool ok = tk < p.tokens;
+            ada_cp16z(as + ada_sw64(r, c), ok ? (p.x + (std::int64_t) tk * p.k + k0 + c) : p.x, ok ? 16 : 0);
+        }
+        constexpr int W_CHUNKS = (kAdaBr * kAdaBk) / 16;
+        for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
+            const int r = idx >> 2, c = (idx & 3) * 16;
+            const int wr = row0 + r;
+            const bool ok = wr < p.rows;
+            ada_cp16z(ws + ada_sw64(r, c), ok ? (p.w + (std::int64_t) wr * p.k + k0 + c) : p.w, ok ? 16 : 0);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float acc[kAdaMt][kAdaMr][4] = {};
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
+
+    if (k_tiles > 0) issue_stage(0, 0);
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        if (kt + 1 < k_tiles) {
+            issue_stage(kt + 1, (kt + 1) & 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+        const int st = kt & 1;
+        const unsigned char* const as = act_s + st * kAdaBt * kAdaBk;
+        const unsigned char* const ws = w_s + st * kAdaBr * kAdaBk;
+#pragma unroll
+        for (int ks = 0; ks < kAdaBk / 32; ++ks) {
+            unsigned a[kAdaMt][4], b_frag[kAdaMr][2];
+#pragma unroll
+            for (int mt = 0; mt < kAdaMt; ++mt)
+                ada_ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                          ada_su(as + ada_sw64(wtk * kAdaWtok + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+            for (int mr = 0; mr < kAdaMr; ++mr)
+                ada_ldsm2(b_frag[mr][0], b_frag[mr][1],
+                          ada_su(ws + ada_sw64(wrw * kAdaWrow + mr * 8 + b_row, ks * 32 + b_col)));
+#pragma unroll
+            for (int mt = 0; mt < kAdaMt; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < kAdaMr; ++mr)
+                    ada_mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], a[mt][0], a[mt][1],
+                                 a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
+        }
+        __syncthreads();
     }
+
+#pragma unroll
+    for (int mt = 0; mt < kAdaMt; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wtk * kAdaWtok + mt * 16 + (lane >> 2) + h * 8;
+            if (tk >= p.tokens) continue;
+            const float as = __ldg(p.x_scales + tk);
+            float* orow = static_cast<float*>(p.y) + (std::int64_t) tk * p.rows;
+            __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * p.rows;
+#pragma unroll
+            for (int mr = 0; mr < kAdaMr; ++mr) {
+                const int r = row0 + wrw * kAdaWrow + mr * 8 + 2 * (lane & 3);
+                if (r >= p.rows) continue;
+                const auto ws2 = __bfloat1622float2(
+                    __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + r)));
+                const float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws2.x),
+                                             __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws2.y));
+                if constexpr (BF16)
+                    *reinterpret_cast<__nv_bfloat162*>(brow + r) = __floats2bfloat162_rn(v.x, v.y);
+                else
+                    *reinterpret_cast<float2*>(orow + r) = v;
+            }
+        }
+}
+
+template <bool BF16>
+void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s) {
+    const int tok_tiles = (g.tokens + kAdaBt - 1) / kAdaBt;
+    const int row_tiles = (g.rows + kAdaBr - 1) / kAdaBr;
+    const AdaFp8Args args{g.x, g.x_scales, g.w, g.w_scales, y, g.rows, g.k, g.tokens, tok_tiles};
+    fp8_a8_gemm_ada_kernel<BF16><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 #endif  // BASALT_CUDA_CC >= 120
 }  // namespace
@@ -158,24 +300,20 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 }
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
-#if BASALT_CUDA_CC >= 120
     check(g);
+#if BASALT_CUDA_CC >= 120
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_120+ TMA/FP8 tensor cores");
-    std::abort();
+    launch_ada_gemm<true>(g, y, (cudaStream_t) stream);
 #endif
 }
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
-#if BASALT_CUDA_CC >= 120
     check(g);
+#if BASALT_CUDA_CC >= 120
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_120+ TMA/FP8 tensor cores");
-    std::abort();
+    launch_ada_gemm<false>(g, y, (cudaStream_t) stream);
 #endif
 }
 
