@@ -57,6 +57,10 @@ struct Prefill::Impl {
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
     uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
+    // Looped-Qwen4 scratch (allocated only when loop_adapter().loaded())
+    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_mprev = nullptr;
+    float *loop_mid = nullptr, *loop_delta = nullptr, *loop_rms = nullptr;
+    uint16_t *loop_cat16 = nullptr, *loop_mid16 = nullptr;
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
