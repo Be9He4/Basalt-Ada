@@ -202,7 +202,11 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             pass
         else:
             e = loc[3]
-            if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            if loc[0] == "gguf" and name in converted and converted[name].get("dst_type") == "Q8_0":
+                q8_nb = (t.elements // 32) * 34
+                if e["type"] != "Q8_0" or e["type_id"] != 8 or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] or e["bytes"] != q8_nb:
+                    bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, expected Q8_0 {list(t.shape)} {q8_nb}")
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -240,6 +244,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 if loc[3] != exp_k or loc[2] != exp_len or exp_sha != pack_bytes_hash(name, loc) \
                         or (src_sha is not None and src_sha != a):
                     return name, False
+            elif loc[0] == "gguf" and name in converted and converted[name].get("dst_type") == "Q8_0":
+                q8_bytes, _ = S.q8_0_tensor(raw, t.type_name)
+                exp_sha = hashlib.sha256(q8_bytes).hexdigest()
+                src_sha = converted[name].get("source_sha256")
+                if len(q8_bytes) != loc[2] or exp_sha != pack_bytes_hash(name, loc) or (src_sha is not None and src_sha != a):
+                    return name, False
             elif a != pack_bytes_hash(name, loc):
                 return name, False
         return name, True
@@ -267,9 +277,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         for loc in locs:
             key = loc[0] + (" (bf16/f32 pool)" if loc[0].endswith("dense") else "")
             if loc[0] == "gguf":
-                key = "gguf (" + t.type_name + ")"
-            role[key][0] += 1
-            role[key][1] += arch.own_section_bytes(name, t)
+                key = "gguf (" + loc[3]["type"] + ")"
+                role[key][0] += 1
+                role[key][1] += loc[3]["bytes"]
+            else:
+                role[key][0] += 1
+                role[key][1] += arch.own_section_bytes(name, t)
     print("by section:")
     for k, (n, b) in sorted(role.items()):
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")

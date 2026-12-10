@@ -34,6 +34,12 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
+NATIVE_PROJ_SUFFIXES = (
+    ".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
+    ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+    ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight",
+)
 
 
 class Qwen4Exp(Arch):
@@ -45,6 +51,10 @@ class Qwen4Exp(Arch):
 
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
+
+    def needs_q8_proj(self, name: str, type_name: str, shape) -> bool:
+        return (type_name in ("BF16", "F16", "F32") and name.startswith("blk.")
+                and name.endswith(NATIVE_PROJ_SUFFIXES) and len(shape) == 2 and int(shape[0]) % 32 == 0)
 
     def split_source(self, model, kv):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the

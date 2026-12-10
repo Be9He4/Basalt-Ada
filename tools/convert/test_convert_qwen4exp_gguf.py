@@ -209,5 +209,69 @@ class MtpLostTest(unittest.TestCase):
             self.assertEqual(convert.mtp_lost_matrices(m, meta), [])
 
 
+class Bf16ProjTest(unittest.TestCase):
+    """Under --compat-bf16, float qwen4exp dense projections (such as BF16 attn_k/attn_v) are quantized to Q8_0 in gguf."""
+
+    def test_bf16_attn_k_quantizes_to_q8_0_and_verifies(self):
+        from gguf_writer import GGUFWriter
+        import verify_pack
+
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            g = GGUFWriter()
+            g.add("general.architecture", "qwen4exp")
+            g.add("qwen4exp.block_count", 1, "u32")
+            g.add("qwen4exp.embedding_length", 64, "u32")
+            g.add("qwen4exp.ssm.state_size", 8, "u32")
+            g.add("qwen4exp.ssm.group_count", 2, "u32")
+            g.add("qwen4exp.ssm.time_step_rank", 4, "u32")
+            g.add("qwen4exp.hyper_connection.low_rank", 6, "u32")
+            g.add("qwen4exp.hyper_connection.count", 4, "u32")
+            g.add("tokenizer.ggml.tokens", ["<a>", "<b>"])
+            g.add("tokenizer.chat_template", "{{ x }}")
+            w_f32 = (rng.standard_normal((16, 64)) * 0.2).astype(np.float32)
+            w_bf16 = ((w_f32.view(np.uint32) >> 16) & 0xFFFF).astype("<u2")
+            g.add_raw("blk.0.attn_k.weight", [64, 16], "BF16", w_bf16.tobytes())
+            g.add_f32("blk.0.ffn_gate_inp.weight", rng.standard_normal((2, 64)).astype(np.float32))
+            gguf = g.write(d / "m-00001-of-00001.gguf")
+            out = d / "out.basalt"
+
+            orig_exp = convert.export_tokenizer
+            convert.export_tokenizer = lambda *_: []
+            try:
+                tok_dir = d / "tok"
+                tok_dir.mkdir()
+                files = []
+                for name, data in (("tokenizer.json", b"{}"), ("vocab.json", b'{"<a>":0,"<b>":1}'),
+                                   ("merges.txt", b""), ("token_type.json", b"[1,1]"),
+                                   ("chat_template.jinja", b"{{ x }}")):
+                    p = tok_dir / name
+                    p.write_bytes(data)
+                    files.append(p)
+                convert.export_tokenizer = lambda *_: files
+                args = convert.argparse.Namespace(
+                    gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
+                    out=str(out), mtp_source=None, mtp_dense=None, draft_vocab=None,
+                    name="Tiny", compat_bf16=True, no_vision=True, force=True,
+                    sections_from=None, dry_run=False, workers=1, dense_q6k=False,
+                    nvfp4=False, checkpoint=None, dflash2=None, legacy_pack=False,
+                )
+                convert.convert(args)
+            finally:
+                convert.export_tokenizer = orig_exp
+
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            tk = meta["tensors"]["blk.0.attn_k.weight"]
+            self.assertEqual((tk["type"], tk["type_id"], tk["shape"]), ("Q8_0", 8, [64, 16]))
+            self.assertEqual(tk["bytes"], (64 * 16 // 32) * 34)
+            idx = {r.split()[0]: r.split() for r in mf.read("dense.index").decode().splitlines() if r and not r.startswith("#")}
+            self.assertEqual(idx["blk.0.attn_k.weight"][2], "0")
+            convs = {r["name"]: r for r in meta["conversions"]["tensors"]}
+            self.assertEqual(convs["blk.0.attn_k.weight"]["dst_type"], "Q8_0")
+            self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=1))
+
+
 if __name__ == "__main__":
     unittest.main()
