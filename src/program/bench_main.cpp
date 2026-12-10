@@ -30,17 +30,16 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 #include "quality_suite.hpp"
+#include "basalt_version.h"
 
 #include <errno.h>
 
-#ifndef BASALT_VERSION
-#define BASALT_VERSION "unknown"
-#endif
 #ifndef BASALT_BENCH_ENGINE
 #define BASALT_BENCH_ENGINE ""
 #endif
@@ -1064,7 +1063,11 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
+        // only random part of a prefill prompt); without it the prompts differ between invocations as before
+        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+                                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                                             ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
@@ -1324,7 +1327,7 @@ int main(int argc, char** argv) {
                     if (ok) {
                         quality.missing_ref_ids = scorer.missing_ref_ids();
                         if (quality.missing_ref_ids > 0) {
-                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (bounded by row minimum)",
+                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
                                               (long long) quality.missing_ref_ids);
                         }
                         if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
@@ -1574,6 +1577,7 @@ int main(int argc, char** argv) {
         crow.submitter = o.submitter;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
+        crow.engine_version = BASALT_VERSION;
         crow.preset = "community-1";
         crow.model = community_model;
         if (!info.count("kv") || info["kv"].empty()) {
@@ -1585,7 +1589,7 @@ int main(int argc, char** argv) {
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
         crow.os = basalt::platform::host_os_name();
-        crow.quant = info.count("quant") ? info["quant"] : "unknown";
+        crow.quant = info.count("quant") ? info["quant"] : basalt::program::kUnknownLabel;
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);
@@ -1630,7 +1634,7 @@ int main(int argc, char** argv) {
             if (quality.rows_target_outside_topk > 0)
                 rep += fmt("rows with next token outside top-K (excluded from PPL): %lld\n", (long long) quality.rows_target_outside_topk);
             if (quality.missing_ref_ids > 0)
-                rep += fmt("warning: %lld reference ids missing from top-K rows (bounded by row minimum)\n", (long long) quality.missing_ref_ids);
+                rep += fmt("warning: %lld reference ids missing from top-K rows (non-target ids bounded by row minimum)\n", (long long) quality.missing_ref_ids);
         }
     }
     if (o.format == "md" && do_kld) {

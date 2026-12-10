@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +54,7 @@ void ck(cudaError_t e, const char* what) {
 
 // ------------------------------------------------------------------------------------------------- device
 #if BASALT_CUDA_CC >= 100
+
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
@@ -551,7 +553,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
     }
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
-    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
     for (int b = lane; b < nb; b += 32) {
         float v[16];
         float m = 0.0f;
@@ -563,7 +566,9 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         }
         const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
         const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -671,8 +676,7 @@ void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) {
-    const int64_t pad = (rows + kBT - 1) / kBT * kBT;
-    return (size_t) rows * (size_t) (cols / 2) + (size_t) pad * (size_t) (cols / 16);
+    return (size_t) rows * (size_t) (cols / 2) + (size_t) padded(rows) * (size_t) (cols / 16);
 }
 
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
@@ -782,26 +786,44 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
 }
-
-#else  // BASALT_CUDA_CC < 100
+#else
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) {
-    const int64_t pad = (rows + kBT - 1) / kBT * kBT;
-    return (size_t) rows * (size_t) (cols / 2) + (size_t) pad * (size_t) (cols / 16);
+    return (size_t) rows * (size_t) (cols / 2) + (size_t) ((rows + 127) & ~127) * (size_t) (cols / 16);
 }
-static void no_fp4_dense(const char* what) {
-    basalt::log::error("basalt", "fp4 dense: %s requires sm_100+ (Blackwell)", what);
-    std::exit(1);
+void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
+    (void) x; (void) rows; (void) cols; (void) ld; (void) act; (void) gs; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
 }
-void quantize(const float*, int64_t, int64_t, int64_t, void*, float*, void*) { no_fp4_dense("quantize"); }
-void quantize_amax(const uint16_t*, const float*, int64_t, int64_t, int64_t, void*, float*, void*) { no_fp4_dense("quantize_amax"); }
-void rms_norm_quantize(const float*, const float*, float, int64_t, int64_t, void*, float*, float*, void*) { no_fp4_dense("rms_norm_quantize"); }
-void product(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, float*, int64_t, bool, void*) { no_fp4_dense("product"); }
-void product_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { no_fp4_dense("product_bf16"); }
-void product_add_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { no_fp4_dense("product_add_bf16"); }
-void rms_norm_quantize(const uint16_t*, const float*, float, int64_t, int64_t, void*, float*, uint16_t*, void*) { no_fp4_dense("rms_norm_quantize_bf16"); }
-void swiglu(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*, float*) { no_fp4_dense("swiglu"); }
+void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
+    (void) x; (void) rowmax; (void) rows; (void) cols; (void) ld; (void) act; (void) gs; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn, void* stream) {
+    (void) x; (void) w; (void) eps; (void) rows; (void) cols; (void) act; (void) gs; (void) xn; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, uint16_t* xn, void* stream) {
+    (void) x; (void) w; (void) eps; (void) rows; (void) cols; (void) act; (void) gs; (void) xn; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, bool add, void* stream) {
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) add; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
+void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
+    (void) w_gate; (void) w_up; (void) s_gate; (void) s_up; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream; (void) amax;
+    basalt::log::error("basalt", "fp4 dense requires sm_100+ block-scaled MMA"); std::exit(1);
+}
 #endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::fp4_dense

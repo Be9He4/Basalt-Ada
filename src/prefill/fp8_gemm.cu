@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -59,7 +60,6 @@ void ck(const char* what) {
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits, and a by-value argument with that alignment is not representable on every host compiler (MSVC), so the
 // argument carries the bytes at the 64-byte boundary the hardware requires and the kernel reads them as a descriptor.
-#if BASALT_CUDA_CC >= 100
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
 };
@@ -336,7 +336,6 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             }
     }
 }
-#endif  // BASALT_CUDA_CC >= 100
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
@@ -404,7 +403,8 @@ __global__ void __launch_bounds__(256) quantize_kernel(const In* __restrict__ x,
         float t = 0.0f;
         for (int i = 0; i < 8; ++i) t = fmaxf(t, red[i]);
         scale[blockIdx.x] = t / 448.0f;
-        inv_s = t > 0.0f ? 448.0f / t : 0.0f;
+        const float raw_inv = t > 0.0f ? 448.0f / t : 0.0f;
+        inv_s = isfinite(raw_inv) ? raw_inv : 0.0f;
     }
     __syncthreads();
     const float inv = inv_s;
@@ -460,7 +460,6 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     ck("quantize");
 }
 
-#if BASALT_CUDA_CC >= 100
 namespace {
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -562,14 +561,5 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
     const Segment s{w, w_rows, w_scale, dst, ld_dst};
     gemm_segmented(&s, 1, w_cols, act, rows, epi, stream);
 }
-
-#else  // BASALT_CUDA_CC < 100
-static void no_fp8(const char* what) {
-    basalt::log::error("basalt", "prefill fp8: %s requires sm_100+ (Blackwell)", what);
-    std::exit(1);
-}
-void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { no_fp8("gemm_segmented"); }
-void gemm(const uint8_t*, int64_t, int64_t, const float*, const void*, int64_t, void*, int64_t, Epilogue, void*) { no_fp8("gemm"); }
-#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace basalt::prefill::fp8
