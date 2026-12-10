@@ -197,7 +197,7 @@ struct FileExpertSource::DirectDecode {
     static constexpr uint64_t kAlign = basalt::platform::DirectFile::alignment();
     static constexpr int kSlots = 48;
     static constexpr int kMaxPrefetchInflight = 2;
-    static constexpr int kAdaptSlots = 24;
+    static constexpr int kAdaptWorkers = 8;
 
     struct Slot {
         int32_t layer = -1;
@@ -221,11 +221,97 @@ struct FileExpertSource::DirectDecode {
     uint32_t next_gen = 1;
     uint64_t clock = 0;
 
-    // Dedicated DirectFile + aligned bounce buffer for adapt_thr parallel SSD reads (lazy init).
+    // Dedicated per-worker FILE* pool for adapt_thr parallel SSD reads (lazy init).
+    struct AdaptBatch {
+        FileExpertSource* self = nullptr;
+        const std::pair<int32_t, int32_t>* pairs = nullptr;
+        uint8_t* const* dsts = nullptr;
+        const int* pending_idx = nullptr;
+        int pending_n = 0;
+        std::atomic<int> next{0};
+        std::atomic<int> active{0};
+        std::atomic<bool> all_ok{true};
+    };
     std::mutex adapt_mu;
-    basalt::platform::DirectFile adapt_file;
-    uint8_t* adapt_slab = nullptr;
+    std::FILE* adapt_files[kAdaptWorkers]{};
+    bool adapt_init = false;
+    std::mutex adapt_pool_mu;
+    std::condition_variable adapt_pool_cv;
+    std::condition_variable adapt_done_cv;
+    AdaptBatch* adapt_cur = nullptr;
+    uint64_t adapt_gen = 0;
+    bool adapt_stop = false;
+    std::vector<std::thread> adapt_workers;
     std::string path;
+
+    void run_adapt_worker(int wid, AdaptBatch& b) {
+        std::FILE* f = adapt_files[wid];
+        for (;;) {
+            const int p = b.next.fetch_add(1, std::memory_order_relaxed);
+            if (p >= b.pending_n) break;
+            const int idx = b.pending_idx[p];
+            const int32_t l = b.pairs[idx].first, e = b.pairs[idx].second;
+            const uint64_t blob_bytes = b.self->blob_bytes_at(l, e);
+            const uint64_t raw_off = b.self->file_off_ + b.self->blob_off_at(l, e);
+            bool ok = false;
+            if (f != nullptr && basalt::platform::fseek64(f, (int64_t) raw_off, SEEK_SET) == 0) {
+                size_t done = 0;
+                while (done < (size_t) blob_bytes) {
+                    const size_t got = std::fread(b.dsts[idx] + done, 1, (size_t) blob_bytes - done, f);
+                    if (got == 0) break;
+                    done += got;
+                }
+                ok = done == (size_t) blob_bytes;
+            }
+            if (ok) {
+                b.self->file_read_bytes_.fetch_add(blob_bytes, std::memory_order_relaxed);
+                if (b.self->complement_ready_) b.self->file_reads_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (!b.self->copy_from_files(l, e, b.dsts[idx])) b.all_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    bool ensure_adapt_pool_locked() {
+        if (adapt_init) return adapt_files[0] != nullptr;
+        adapt_init = true;
+        for (int w = 0; w < kAdaptWorkers; ++w) {
+            adapt_files[w] = basalt::platform::open_file_utf8(path, "rb");
+            if (adapt_files[w] != nullptr) std::setvbuf(adapt_files[w], nullptr, _IONBF, 0);
+        }
+        if (adapt_files[0] == nullptr) {
+            for (int w = 0; w < kAdaptWorkers; ++w) {
+                if (adapt_files[w] != nullptr) {
+                    std::fclose(adapt_files[w]);
+                    adapt_files[w] = nullptr;
+                }
+            }
+            return false;
+        }
+        for (int w = 1; w < kAdaptWorkers; ++w) {
+            if (adapt_files[w] == nullptr) continue;
+            adapt_workers.emplace_back([this, w] {
+                uint64_t seen = 0;
+                std::unique_lock<std::mutex> lk(adapt_pool_mu);
+                for (;;) {
+                    adapt_pool_cv.wait(lk, [&] { return adapt_stop || adapt_gen != seen; });
+                    if (adapt_stop) return;
+                    seen = adapt_gen;
+                    AdaptBatch* b = adapt_cur;
+                    lk.unlock();
+                    if (b != nullptr) {
+                        run_adapt_worker(w, *b);
+                        if (b->active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> dlk(adapt_pool_mu);
+                            adapt_done_cv.notify_one();
+                        }
+                    }
+                    lk.lock();
+                }
+            });
+        }
+        return true;
+    }
 
     ~DirectDecode() {
         file.close();
@@ -233,10 +319,19 @@ struct FileExpertSource::DirectDecode {
             basalt::platform::DirectFile::free_aligned(slab);
             slab = nullptr;
         }
-        adapt_file.close();
-        if (adapt_slab != nullptr) {
-            basalt::platform::DirectFile::free_aligned(adapt_slab);
-            adapt_slab = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(adapt_pool_mu);
+            adapt_stop = true;
+        }
+        adapt_pool_cv.notify_all();
+        for (std::thread& t : adapt_workers)
+            if (t.joinable()) t.join();
+        adapt_workers.clear();
+        for (int w = 0; w < kAdaptWorkers; ++w) {
+            if (adapt_files[w] != nullptr) {
+                std::fclose(adapt_files[w]);
+                adapt_files[w] = nullptr;
+            }
         }
     }
 
@@ -769,62 +864,52 @@ bool FileExpertSource::read_blobs_direct(const std::pair<int32_t, int32_t>* pair
     if (!direct_decode_ || pairs == nullptr || dsts == nullptr || count <= 0) return false;
     DirectDecode& dd = *direct_decode_;
     std::lock_guard<std::mutex> lk(dd.adapt_mu);
-    if (!dd.adapt_file.is_open()) {
-        std::string why;
-        if (!dd.adapt_file.open(dd.path, why, /*workers=*/8, /*mapped_elsewhere=*/true)) return false;
-        dd.adapt_slab = (uint8_t*) basalt::platform::DirectFile::alloc_aligned((size_t) DirectDecode::kAdaptSlots * dd.slot_stride);
-        if (dd.adapt_slab == nullptr) {
-            dd.adapt_file.close();
-            return false;
-        }
-    }
     bool all_ok = true;
-    struct JobMeta { uint32_t skip, bytes; int idx; };
-    JobMeta meta[DirectDecode::kAdaptSlots];
-    for (int base = 0; base < count; base += DirectDecode::kAdaptSlots) {
-        const int n = std::min(DirectDecode::kAdaptSlots, count - base);
-        int inflight = 0;
-        for (int i = 0; i < n; ++i) {
-            const int idx = base + i;
-            const int32_t l = pairs[idx].first, e = pairs[idx].second;
-            if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_ || dsts[idx] == nullptr) { all_ok = false; continue; }
-            const uint64_t blob_bytes = blob_bytes_at(l, e);
-            if (const uint8_t* rb = resident_blob(l, e)) {
-                std::memcpy(dsts[idx], rb, (size_t) blob_bytes);
-                continue;
-            }
-            const uint64_t raw_off = file_off_ + blob_off_at(l, e);
-            const uint64_t aligned_off = raw_off & ~(DirectDecode::kAlign - 1);
-            const uint32_t skip = (uint32_t) (raw_off - aligned_off);
-            const uint32_t aligned_len = (uint32_t) (((uint64_t) skip + blob_bytes + DirectDecode::kAlign - 1) & ~(DirectDecode::kAlign - 1));
-            std::string err;
-            if (aligned_len <= dd.slot_stride &&
-                dd.adapt_file.submit(aligned_off, dd.adapt_slab + (size_t) i * dd.slot_stride, aligned_len, (uint64_t) i, err)) {
-                meta[i] = {skip, (uint32_t) blob_bytes, idx};
-                ++inflight;
-                file_read_bytes_.fetch_add(blob_bytes, std::memory_order_relaxed);
-                if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                all_ok = copy_from_files(l, e, dsts[idx]) && all_ok;
-            }
+    std::vector<int> pending;
+    pending.reserve((size_t) count);
+    for (int i = 0; i < count; ++i) {
+        const int32_t l = pairs[i].first, e = pairs[i].second;
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_ || dsts[i] == nullptr) {
+            all_ok = false;
+            continue;
         }
-        basalt::platform::Completion done[DirectDecode::kAdaptSlots];
-        while (inflight > 0) {
-            const int got = dd.adapt_file.wait(done, DirectDecode::kAdaptSlots, -1);
-            for (int c = 0; c < got; ++c) {
-                if (done[c].tag == basalt::platform::DirectFile::WAKE_TAG) continue;
-                const int i = (int) done[c].tag;
-                --inflight;
-                const JobMeta& jm = meta[i];
-                if (done[c].ok && done[c].bytes >= jm.skip + jm.bytes) {
-                    std::memcpy(dsts[jm.idx], dd.adapt_slab + (size_t) i * dd.slot_stride + jm.skip, jm.bytes);
-                } else {
-                    all_ok = copy_from_files(pairs[jm.idx].first, pairs[jm.idx].second, dsts[jm.idx]) && all_ok;
-                }
-            }
+        const uint64_t blob_bytes = blob_bytes_at(l, e);
+        if (const uint8_t* rb = resident_blob(l, e)) {
+            std::memcpy(dsts[i], rb, (size_t) blob_bytes);
+            continue;
+        }
+        pending.push_back(i);
+    }
+    if (pending.empty()) return all_ok;
+    if (!dd.ensure_adapt_pool_locked()) {
+        for (int idx : pending) all_ok = copy_from_files(pairs[idx].first, pairs[idx].second, dsts[idx]) && all_ok;
+        return all_ok;
+    }
+    DirectDecode::AdaptBatch batch;
+    batch.self = this;
+    batch.pairs = pairs;
+    batch.dsts = dsts;
+    batch.pending_idx = pending.data();
+    batch.pending_n = (int) pending.size();
+    batch.all_ok.store(all_ok, std::memory_order_relaxed);
+    if (pending.size() == 1 || dd.adapt_workers.empty()) {
+        dd.run_adapt_worker(0, batch);
+    } else {
+        batch.active.store((int) dd.adapt_workers.size(), std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> plk(dd.adapt_pool_mu);
+            dd.adapt_cur = &batch;
+            ++dd.adapt_gen;
+        }
+        dd.adapt_pool_cv.notify_all();
+        dd.run_adapt_worker(0, batch);
+        {
+            std::unique_lock<std::mutex> plk(dd.adapt_pool_mu);
+            dd.adapt_done_cv.wait(plk, [&] { return batch.active.load(std::memory_order_acquire) == 0; });
+            dd.adapt_cur = nullptr;
         }
     }
-    return all_ok;
+    return batch.all_ok.load(std::memory_order_relaxed);
 }
 
 uint64_t FileExpertSource::expert_bytes() const {
