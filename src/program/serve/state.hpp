@@ -165,6 +165,13 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// The memory trim (the `TRIM` command, POST /v1/trim; also run by the guard before it would stop a request):
+    /// parked conversations go to the disk tier, `deep` (between requests only) also writes the live conversation
+    /// there, then `trim_ram` gives memory back. Engine thread only. Returns the MiB free before and after.
+    std::pair<long long, long long> trim(bool deep, const char* why);
+    /// The give-backs that are safe from any thread: the mapped experts view, the pooled checkpoint blocks, the free
+    /// heap and the working set's unlocked pages. Returns the MiB it freed (by the OS reading).
+    long long trim_ram();
     /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
@@ -389,6 +396,7 @@ public:
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::atomic<bool> ram_stop{};
+    std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_rss{};

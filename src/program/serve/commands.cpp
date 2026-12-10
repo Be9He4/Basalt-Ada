@@ -216,6 +216,7 @@ Flow Runtime::dispatch() {
                 if (spill_to_disk(false, 1) == 0) break;
             }
             if (got) break;
+            shed_if_low();   // RAM fell below the guard while idle: trim now, not when the next request waits on it
             if (parking) {
                 finish_park_prefault(true);
                 const BusyScope busy_scope("park idle");
@@ -259,6 +260,19 @@ Flow Runtime::dispatch() {
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);   // the cards' expert slots moved
+        return Flow::next;
+    }
+    // TRIM, between requests (the server's POST /v1/trim): parked and live conversations go to the disk tier and the
+    // engine gives back the RAM it can without a reload. Reply: TRIM before_mib=<free> after_mib=<free>.
+    if (line == "TRIM") {
+        if (batch_on()) {
+            std::printf("ERR TRIM: not while batch slots are decoding\n");
+        } else {
+            const auto [before, after] = trim(true, "command");
+            std::printf("TRIM before_mib=%lld after_mib=%lld\n", before, after);
+        }
+        std::fflush(stdout);
+        stats_tick(true);
         return Flow::next;
     }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)

@@ -476,6 +476,17 @@ class Router:
                                           for r in replicas]}
         return result
 
+    def trim(self):
+        """POST /v1/trim: every loaded model's engine trims; the reply is the shown model's."""
+        active = self.shown()
+        for svc in self.engines:
+            if svc is not active and svc.loaded():
+                try:
+                    svc.trim()
+                except (ValueError, EngineDied):
+                    pass
+        return active.trim()
+
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()
