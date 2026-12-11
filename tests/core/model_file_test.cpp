@@ -311,6 +311,17 @@ int main() {
         model_sources(mf_do, s_do);
         check(s_do.dflash2.offset == mf_do.range("dflash2/data").offset && s_do.dflash2.bytes == data_df.size(),
               "dflash2/data still resolves when dflash2 section is absent");
+
+        const std::string p_no_df = write_model(d.path / "df_none.basalt", {{"meta", meta_plain}});
+        ModelFile mf_none;
+        check(mf_none.open(p_no_df, derr) && mf_none.load_meta(derr), "open pack with no dflash2 section");
+        model_sources(mf_none, s_named);
+        check(s_named.dflash2.empty() && s_named.model_path == p_no_df,
+              "reusing ModelSources resets prior dflash2 range when next pack has none");
+        model_sources(mf_fb, s_do);
+        check(s_do.dflash2.path == p_fallback && s_do.dflash2.offset == mf_fb.range("dflash2").offset &&
+                  s_do.dflash2.bytes == legacy_df.size(),
+              "reusing ModelSources overwrites prior dflash2 range on fallback");
     }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
