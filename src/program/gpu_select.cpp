@@ -96,7 +96,9 @@ NvmlCards read_nvml() {
                 char u[96] = {0};
                 if (uuid && uuid(h, u, sizeof u) == 0) id = u;
                 int ma = 0, mi = 0;
-                if (cc && cc(h, &ma, &mi) == 0) { c.cc_major = ma; c.cc_minor = mi; }
+                const int got = cc ? cc(h, &ma, &mi) : -1;
+                if (got == 3) continue;   // NVML_ERROR_NOT_SUPPORTED: no compute capability, not a CUDA card (an NPU)
+                if (got == 0) { c.cc_major = ma; c.cc_minor = mi; }
                 MemInfo m{};
                 if (mem && mem(h, &m) == 0) c.vram = m.total;
                 unsigned width = 0, mhz = 0;
@@ -177,11 +179,14 @@ bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda
 // a peer card of any other pre-Blackwell arch (or an sm_89 card without PEER_ADA) is rejected here
 // rather than failing later with 'no kernel image' at the first peer launch.
 bool gpu_peer_supported(const GpuCard& c) {
+    if (c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor)) return true;
 #if defined(BASALT_PEER_ADA)
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor) || (c.cc_major == 8 && c.cc_minor == 9);
-#else
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor);
+    if (c.cc_major == 8 && c.cc_minor == 9) return true;
 #endif
+#if defined(BASALT_PEER_AMPERE)
+    if (c.cc_major == 8 && c.cc_minor == 6) return true;
+#endif
+    return false;
 }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
@@ -258,18 +263,25 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) sum += v;
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split and tensor this capability only
+    // the cards after the main one: a peer takes this build's capability, sm_89 in -DPEER_ADA=ON, or sm_86 in -DPEER_AMPERE=ON; split and tensor this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
         const bool ada = g.cc_major == 8 && g.cc_minor == 9;
+        const bool ampere = g.cc_major == 8 && g.cc_minor == 6;
+        const char* peer_hint = ada    ? "; peer takes sm_89 in a -DPEER_ADA=ON build"
+                                : ampere ? "; peer takes sm_86 in a -DPEER_AMPERE=ON build"
+                                         : nullptr;
+        const char* peer_paren = ada    ? " (peer takes sm_89 in a -DPEER_ADA=ON build)"
+                                 : ampere ? " (peer takes sm_86 in a -DPEER_AMPERE=ON build)"
+                                          : "";
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
-                              (ada ? "; peer takes sm_89 in a -DPEER_ADA=ON build" : "; peer runs on " + core::cuda_cc_name() + " cards"));
+                              (peer_hint ? std::string(peer_hint) : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
-                          (ada ? " (peer takes sm_89 in a -DPEER_ADA=ON build)" : ""));
+                          peer_paren);
         }
     }
     return c;
@@ -292,10 +304,14 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
                "; gpu names " + std::to_string(c.cards.size());
-    // an sm_89 peer (a -DPEER_ADA=ON build) runs only the peer kernels that build compiles for it
+    // an sm_89/sm_86 peer in a non-native build (-DPEER_ADA=ON / -DPEER_AMPERE=ON) runs only the peer kernels that build compiles for it;
+    // when sm_89 IS this build's own capability, every model's peer kernels are already compiled for sm_89
     for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
-        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 9)
+        if (k >= 0 && (size_t) k < visible.size() &&
+            !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor) &&
+            ((visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 9) ||
+             (visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 6)))
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
     return {};
@@ -377,7 +393,8 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
-           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) + "}";
+           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +
+           ",\"visible_count\":" + std::to_string(visible.size()) + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

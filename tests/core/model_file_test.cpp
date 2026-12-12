@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -163,6 +164,164 @@ int main() {
         hc8_set_table(back);
         check(hc8_find(c.name, 3, 64) != nullptr && hc8_find(c.name, 3, 32) == nullptr && hc8_find("x", 3, 64) == nullptr,
               "hc8_find matches name and shape");
+    }
+
+    std::printf("4. integer bounds, malformed GGUF view, range and hc8 overflow guards\n");
+    {
+        Json j;
+        std::string jerr;
+        const std::string jtxt =
+            R"({"u64_max":18446744073709551615,"u64_over":18446744073709551616,)"
+            R"("i64_min":-9223372036854775808,"i64_under":-9223372036854775809,"neg_zero":-0})";
+        check(parse_json(jtxt.data(), jtxt.size(), j, jerr), "parse boundary integers: " + jerr);
+        const Json* umax = j.get("u64_max");
+        const Json* uover = j.get("u64_over");
+        const Json* imin = j.get("i64_min");
+        const Json* iunder = j.get("i64_under");
+        const Json* nzero = j.get("neg_zero");
+        check(umax && umax->type == Json::Type::Int && !umax->neg &&
+                  umax->u64() == std::numeric_limits<uint64_t>::max(),
+              "20-digit UINT64_MAX parses as exact Int");
+        check(uover && uover->type == Json::Type::Float, "UINT64_MAX + 1 falls back to Float");
+        check(imin && imin->type == Json::Type::Int && imin->neg &&
+                  imin->i64() == std::numeric_limits<int64_t>::min(),
+              "INT64_MIN parses as exact signed Int without UB");
+        check(iunder && iunder->type == Json::Type::Float, "INT64_MIN - 1 falls back to Float");
+        check(nzero && nzero->type == Json::Type::Int && !nzero->neg && nzero->u64() == 0,
+              "-0 normalizes to non-negative zero");
+    }
+    {
+        uint8_t buf[4] = {};
+        std::string rerr;
+        FileRange overflow_range(path, std::numeric_limits<uint64_t>::max() - 10, 0);
+        check(!read_range_at(overflow_range, 20, buf, sizeof buf, rerr) &&
+                  rerr.find("overflow") != std::string::npos,
+              "read_range_at rejects uint64 offset overflow: " + rerr);
+    }
+    {
+        const std::vector<std::string> bad_metas = {
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":-1,"shape":[4],"offset":0}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":4294967296,"shape":[4],"offset":0}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[-4],"offset":0}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":-1}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":999999}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":0,"bytes":-8}}})",
+        };
+        for (size_t idx = 0; idx < bad_metas.size(); ++idx) {
+            const std::string bp = write_model(d.path / ("bad_meta_" + std::to_string(idx) + ".basalt"),
+                                               {{"meta", bad_metas[idx]}, {"gguf", gg}});
+            ModelFile bm;
+            std::string berr;
+            check(bm.open(bp, berr) && bm.load_meta(berr) && !bm.register_gguf_view(berr),
+                  "malformed tensor metadata #" + std::to_string(idx) + " refused: " + berr);
+        }
+    }
+    {
+        Hc8Header hh{};
+        std::memcpy(hh.magic, "BASALTH8", 8);
+        hh.version = 1;
+        hh.n_entries = 1;
+        Hc8Entry he{};
+        std::memcpy(he.name, "blk.0.overflow", 14);
+        he.rows = 0x80000000u;
+        he.cols = 0x80000000u;   // rows*cols (2^62) + rows*srow*2 (3*2^62) wraps to 0 mod 2^64, while cols % 32 == 0
+        he.srow = 0xC0000000u;
+        he.offset = 256;
+        he.bytes = 0;
+        std::string bad_hc8(256, '\0');
+        std::memcpy(bad_hc8.data(), &hh, sizeof hh);
+        std::memcpy(bad_hc8.data() + sizeof hh, &he, sizeof he);
+        const std::string hp = write_model(d.path / "bad_hc8.basalt", {{"hc8", bad_hc8}});
+        ModelFile hm;
+        std::string herr;
+        std::map<std::string, Hc8Copy> out_hc8;
+        check(hm.open(hp, herr) && !hc8_read(hm.range("hc8"), out_hc8, herr),
+              "hc8_read rejects rows*cols uint64 overflow: " + herr);
+    }
+    {
+        const std::string fp8_sec(64, '\0');
+        const std::string ok_meta =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":8,"codes":0,"scales":32}}}})";
+        const std::string ok_path = write_model(d.path / "ok_hcfp8.basalt", {{"meta", ok_meta}, {"hc_fp8", fp8_sec}});
+        ModelFile ok_mf;
+        std::string ferr;
+        check(ok_mf.open(ok_path, ferr) && ok_mf.load_meta(ferr) && hc_fp8_read(ok_mf, ferr),
+              "hc_fp8_read accepts valid entry: " + ferr);
+        const HcFp8Copy* found = hc_fp8_find("w", 4, 8);
+        check(found != nullptr && found->codes == ok_mf.range("hc_fp8").offset &&
+                  found->scales == ok_mf.range("hc_fp8").offset + 32,
+              "hc_fp8_find resolves section-relative offsets");
+
+        const std::vector<std::string> bad_fp8 = {
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":9223372036854775808,"cols":2,"codes":0,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":4611686018427387905,"codes":0,"scales":8}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":2,"cols":2,"codes":18446744073709551615,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":2,"cols":2,"codes":0,"scales":18446744073709551615}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":-1,"cols":4,"codes":0,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":"8","codes":0,"scales":0}}}})",
+        };
+        for (size_t idx = 0; idx < bad_fp8.size(); ++idx) {
+            const std::string bp = write_model(d.path / ("bad_fp8_" + std::to_string(idx) + ".basalt"),
+                                               {{"meta", bad_fp8[idx]}, {"hc_fp8", fp8_sec}});
+            ModelFile bm;
+            std::string berr;
+            check(bm.open(bp, berr) && bm.load_meta(berr) && !hc_fp8_read(bm, berr),
+                  "hc_fp8_read rejects invalid/overflow entry #" + std::to_string(idx) + ": " + berr);
+        }
+        check(hc_fp8_find("w", 4, 8) == nullptr, "failed hc_fp8_read clears previous table entries");
+    }
+
+    std::printf("5. dflash2 section resolution\n");
+    {
+        const std::string legacy_df(64, 'L');
+        const std::string data_df(96, 'D');
+        const std::string meta_named =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"dflash2":{"section":"dflash2/data"}})";
+        const std::string p_named = write_model(
+            d.path / "df_named.basalt",
+            {{"meta", meta_named}, {"dflash2", legacy_df}, {"dflash2/data", data_df}});
+        ModelFile mf_named;
+        std::string derr;
+        ModelSources s_named;
+        check(mf_named.open(p_named, derr) && mf_named.load_meta(derr), "open pack with legacy dflash2 and dflash2/data");
+        model_sources(mf_named, s_named);
+        check(s_named.dflash2.offset == mf_named.range("dflash2/data").offset &&
+                  s_named.dflash2.bytes == data_df.size(),
+              "meta.dflash2.section takes precedence over legacy dflash2 section");
+
+        const std::string meta_missing_sec =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"dflash2":{"section":"dflash2/absent"}})";
+        const std::string p_fallback = write_model(
+            d.path / "df_fallback.basalt",
+            {{"meta", meta_missing_sec}, {"dflash2", legacy_df}, {"dflash2/data", data_df}});
+        ModelFile mf_fb;
+        ModelSources s_fb;
+        check(mf_fb.open(p_fallback, derr) && mf_fb.load_meta(derr), "open pack with absent meta.dflash2.section");
+        model_sources(mf_fb, s_fb);
+        check(s_fb.dflash2.offset == mf_fb.range("dflash2").offset && s_fb.dflash2.bytes == legacy_df.size(),
+              "absent meta.dflash2.section falls back to dflash2");
+
+        const std::string meta_plain = R"({"format":"basalt","gguf_kv":{},"tensors":{}})";
+        const std::string p_data_only = write_model(
+            d.path / "df_data_only.basalt",
+            {{"meta", meta_plain}, {"dflash2/data", data_df}});
+        ModelFile mf_do;
+        ModelSources s_do;
+        check(mf_do.open(p_data_only, derr) && mf_do.load_meta(derr), "open pack with only dflash2/data");
+        model_sources(mf_do, s_do);
+        check(s_do.dflash2.offset == mf_do.range("dflash2/data").offset && s_do.dflash2.bytes == data_df.size(),
+              "dflash2/data still resolves when dflash2 section is absent");
+
+        const std::string p_no_df = write_model(d.path / "df_none.basalt", {{"meta", meta_plain}});
+        ModelFile mf_none;
+        check(mf_none.open(p_no_df, derr) && mf_none.load_meta(derr), "open pack with no dflash2 section");
+        model_sources(mf_none, s_named);
+        check(s_named.dflash2.empty() && s_named.model_path == p_no_df,
+              "reusing ModelSources resets prior dflash2 range when next pack has none");
+        model_sources(mf_fb, s_do);
+        check(s_do.dflash2.path == p_fallback && s_do.dflash2.offset == mf_fb.range("dflash2").offset &&
+                  s_do.dflash2.bytes == legacy_df.size(),
+              "reusing ModelSources overwrites prior dflash2 range on fallback");
     }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;

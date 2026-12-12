@@ -3,7 +3,9 @@
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
+#include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::program::serve {
 
@@ -65,8 +67,43 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     }
 }
 
+// the recorder's last look at an engine that is ending (a stall the watchdog found, or any other abrupt exit):
+// the recorder's own thread writes the file, so this works while the command thread is stuck.  Bounded: it must
+// never keep the engine from ending.  Nothing on stdout.  `why` names the dump and the log line ("stall", "error").
+void last_look_dump(const char* why) {
+    auto& rec = basalt::core::trace::Recorder::get();
+    if (!rec.running()) return;   // no recorder running: nothing to ask for
+    int slices = 100;   // 20 ms slices: the asking and the waiting together stay within 2 s
+    uint64_t ticket = 0;
+    while (slices > 0 && (ticket = rec.request_dump(why)) == 0) {   // refused while a dump is being written:
+        if (!rec.running()) break;                                  // ask again every 20 ms; a recorder that
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // ended is not asked for again
+        --slices;
+    }
+    if (ticket == 0) {
+        basalt::log::error("basalt serve", "no %s dump: the recorder refused one", why);
+        return;
+    }
+    std::string path, err;
+    for (int i = 0; i < slices; ++i) {   // 20 ms polls, what is left of the 2 s
+        const auto st = rec.take_result(ticket, path, err);
+        if (st == basalt::core::trace::DumpState::done) {
+            if (err.empty()) basalt::log::error("basalt serve", "%s dump %s", why, path.c_str());
+            else basalt::log::error("basalt serve", "%s dump failed: %s", why, err.c_str());
+            return;
+        }
+        if (st == basalt::core::trace::DumpState::gone) {
+            basalt::log::error("basalt serve", "no %s dump: its result is gone", why);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    basalt::log::error("basalt serve", "no %s dump: still being written after 2 s", why);
+}
+
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
+    report_park_pool();
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
                                                                     restored, restored_ms));
@@ -79,6 +116,45 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
         guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
     if (verdict) *verdict = a;
     return (bool) a;
+}
+
+bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
+    basalt::core::Admission why;
+    if (capture_admit(need, floor, &why)) return true;
+    if (!conversations) return false;
+    (void) shed_park_pool();
+    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
+        return false;   // (no telemetry is not a shortage: it never sheds)
+    size_t handed = 0;
+    const size_t shed = conversations->evict_until_fits(
+        [&] {
+            basalt::platform::release_free_heap();
+            return capture_admit(need, floor);
+        },
+        [&] {
+            // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
+            // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
+            for (auto& sc : conversations->take_spilled())
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                    disk.put(std::move(sc), disk_queue_cap()))
+                    ++handed;
+        });
+    if (shed)
+        basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
+                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
+    return capture_admit(need, floor);
+}
+
+uint64_t Runtime::untiered_park_floor() const {
+    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+}
+
+size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
+    basalt::core::Admission room;
+    if (!capture_admit(0, untiered_park_floor(), &room)) return 0;
+    const size_t headroom = (size_t) (room.available - room.floor);
+    return full_segments ? std::min(headroom, *full_segments * basalt::core::ConversationBuffer::segment_bytes)
+                         : headroom;
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
@@ -110,8 +186,10 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
 }
 
 bool Runtime::next_line(std::string& out) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -120,9 +198,11 @@ bool Runtime::next_line(std::string& out) {
 
 // the same, waiting at most `ms`: 1 a line, 0 none came, -1 the input ended
 int Runtime::next_line_within(std::string& out, int ms) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    if (!in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; }))
-        return 0;
+    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+    if (!came) return 0;
     if (in_lines.empty()) return -1;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -131,7 +211,29 @@ int Runtime::next_line_within(std::string& out, int ms) {
 
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
-    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
+    uint64_t avail = 0, floor = 0;
+    if (basalt::platform::ram_guard_level(&avail, &floor) != basalt::platform::RamLevel::Critical) {
+        if (ram_trim_ms.load(std::memory_order_relaxed) >= 0 &&
+            basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok)
+            ram_trim_ms.store(-1);   // RAM came back: the next critical spell trims again
+        return false;
+    }
+    // Critical: trim first (only the give-backs that are safe from any thread; the decode loop's shed moved the
+    // parked conversations to disk already), then let the request run on for a grace window while the OS pages the
+    // trimmed memory out. Below the hard floor, or still critical after the window, the request stops as before.
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t at = ram_trim_ms.load();
+    if (at < 0 && ram_trim_ms.compare_exchange_strong(at, now)) {
+        const long long got = trim_ram();
+        basalt::log::warn("basalt serve", "RAM critical (%llu MiB free < %llu MiB guard): trimmed %+lld MiB, the "
+                          "request runs on for up to %llu s", (unsigned long long) (avail >> 20),
+                          (unsigned long long) (floor >> 20), got,
+                          (unsigned long long) (basalt::platform::kRamTrimGraceMs / 1000));
+        at = now;
+    }
+    const bool above_hard = basalt::platform::available_memory() >= basalt::platform::ram_hard_floor(floor);
+    if (above_hard && now - at < (int64_t) basalt::platform::kRamTrimGraceMs) return false;
     ram_stop.store(true);
     return true;
 }
@@ -154,7 +256,15 @@ int Runtime::init_protocol() {
             basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
-            std::string_view((const char*) cj.data(), cj.size()).find("\"pre\": \"" + std::string(pre_.name) + "\"") != std::string_view::npos) {
+            [&] {   // the pre-tokenizer the pack's tokenizer.json names (the adapter's first one when it lists none)
+                const std::string_view json((const char*) cj.data(), cj.size());
+                auto named = [&](const basalt::model::ModelAdapter::PreTokenizer& p) {
+                    return json.find("\"pre\": \"" + std::string(p.name) + "\"") != std::string_view::npos;
+                };
+                for (const auto& p : pres_)
+                    if (named(p)) { pre_ = p; return true; }
+                return named(pre_);
+            }()) {
             text_tokenizer.set_pretokenize(pre_.split);
             text_tokenizer.set_ignore_merges(pre_.ignore_merges);
             text_tokenizer.set_sentencepiece(pre_.sentencepiece);
@@ -212,6 +322,7 @@ int Runtime::init_protocol() {
         auto read_exact = [&](size_t n, std::string& out) -> bool {
             while (buf.size() < n) {
                 const std::ptrdiff_t got = read_some();
+                if (got == -2) return false;
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) return false;
                 buf.append(chunk, (size_t) got);
@@ -220,11 +331,12 @@ int Runtime::init_protocol() {
             buf.erase(0, n);
             return true;
         };
-        // PROMPT <nbytes> [plain=a:b,...] + nbytes of text: the same, held by handle and answered at once "PROMPT
-        // <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
-        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] + nbytes of UTF-8: tokenize here and hand
-        // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends
-        // inside the payload.
+        // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
+        // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
+        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
+        // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
+        // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
+        // payload.
         auto take_text = [&](const std::string& head_line, std::string& line_out) -> bool {
             std::vector<std::string> tk;
             {
@@ -234,15 +346,23 @@ int Runtime::init_protocol() {
             const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
-            std::string plain_text;
+            std::string plain_text, cut_text;
+            bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
+                else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
-                else if (nbytes < 0) nbytes = std::atoll(tk[i].c_str());
+                else if (nbytes < 0) {
+                    char* nb_end = nullptr;
+                    errno = 0;
+                    const long long parsed = std::strtoll(tk[i].c_str(), &nb_end, 10);
+                    if (nb_end != tk[i].c_str() && *nb_end == '\0' && errno == 0) nbytes = parsed;
+                }
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
-                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
+                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]";
                 return true;
             }
             std::string payload;
@@ -259,9 +379,22 @@ int Runtime::init_protocol() {
                 p = (size_t) (e2 - plain_text.c_str());
                 if (p < plain_text.size() && plain_text[p] == ',') ++p;
             }
+            std::vector<size_t> cuts;
+            for (size_t p = 0; p < cut_text.size();) {
+                char* e = nullptr;
+                const unsigned long long c = std::strtoull(cut_text.c_str() + p, &e, 10);
+                if (e == cut_text.c_str() + p || (!cuts.empty() && c <= cuts.back()) || c > payload.size()) {
+                    line_out = "ERR_GENT bad cut list: ascending byte offsets into the text";
+                    return true;
+                }
+                cuts.push_back((size_t) c);
+                p = (size_t) (e - cut_text.c_str());
+                if (p < cut_text.size() && cut_text[p] == ',') ++p;
+            }
             std::vector<int32_t> tids;
             std::string terr;
-            if (!text_tokenizer.encode(payload, true, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
                 const uint64_t handle = hold_prompt({std::move(tids), false});
@@ -273,13 +406,25 @@ int Runtime::init_protocol() {
             std::lock_guard<std::mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;
             gent_ids[seq] = std::move(tids);
-            while (gent_ids.size() > 8) gent_ids.erase(gent_ids.begin());   // a request that never claimed its ids
+            constexpr size_t kGentIdsMax = 256;
+            while (gent_ids.size() > kGentIdsMax) gent_ids.erase(gent_ids.begin());   // cap unclaimed requests
             line_out = head + " @" + std::to_string(seq);
             return true;
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
+                // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
+                // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
+                if (trace_state_.load() != 0) continue;
+                auto& rec = basalt::core::trace::Recorder::get();
+                if (!rec.running()) trace_state_.store(3);
+                else if (const uint64_t t = rec.request_dump("command")) {
+                    trace_ticket_.store(t);   // the ticket before state 1, so the command thread finds it
+                    trace_state_.store(1);
+                } else trace_state_.store(2);
+            }
             if (l.rfind("PROMPTI", 0) == 0) {
                 take_prompt_ids(l);
                 continue;
@@ -322,20 +467,22 @@ int Runtime::init_protocol() {
     ram_stop.store(false);
 
     after_input_start();
-    {
-        // what is left once everything is allocated: a GPU filled to the brim may not fail but page, and a page-in
-        // while the verify graph spins on a host flag stalls the request for good
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        const int64_t free_mib = (int64_t) (free_b >> 20);
-        if (free_mib >= vram_floor_mib()) {
-            basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
-        } else {
-            basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
-                                 "programs that use the GPU", (long long) free_mib);
-        }
-    }
     return 0;
+}
+
+// What is left once everything is allocated, which init_after_input calls after the start's last allocations: a GPU
+// filled to the brim may not fail but page, and a page-in while the verify graph spins on a host flag stalls the request
+// for good
+void Runtime::note_free_vram() {
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const int64_t free_mib = (int64_t) (free_b >> 20);
+    if (free_mib >= vram_floor_mib()) {
+        basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+    } else {
+        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
+                             "programs that use the GPU", (long long) free_mib);
+    }
 }
 
 int Runtime::announce() {
@@ -371,7 +518,7 @@ int Runtime::announce() {
     // forever.  Before it does, it reports what every part was doing (stall_report), so one occurrence says where
     // the wait is.
     {
-        const int limit = 60;   // one step (a prompt layer, a verify window) takes seconds
+        const int limit = o.stall_seconds;   // one step (a prompt layer, a verify window) takes seconds
         if (limit > 0)
             std::thread([limit] {
                 basalt::core::Progress& p = basalt::core::progress();
@@ -384,11 +531,12 @@ int Runtime::announce() {
                     if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
-                                         "the engine so the server starts it again",
+                                         "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
-                    basalt::core::release_gpu_waits(basalt::log::stream());   // no spin kernel outlives the process
-                    std::abort();
+                    basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the
+                        // recorder's own thread, at most 2 s), then: no spin kernel outlives the process, and no
+                        // fault report holds the process's memory
                 }
             }).detach();
     }
