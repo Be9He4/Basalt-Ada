@@ -30,6 +30,11 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool q8_planes = false;   ///< Q8_0 repacked to wgemm::q8_planes (int8 codes [n_out][n_in], fp16 scales [n_out][n_in/32])
+    void* q8_planes_base = nullptr;            ///< shared packed allocation when paired (owned by the q8_planes_row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
     std::vector<uint64_t> shape;
 };
 
@@ -86,7 +91,7 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
-    /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
+    /// The forward scratch every session shares (session_bufs.hpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }

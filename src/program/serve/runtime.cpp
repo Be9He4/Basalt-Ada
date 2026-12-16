@@ -126,18 +126,23 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         // One reserve across all slots. Its complete plan is charged before the producer starts;
         // the worker never reads mutable cache or slot accounting.
         if (park_prefault_ || conversations->segment_pool().bytes()) {
-            // A short request keeps a useful larger reserve. A substantially longer
-            // prompt replaces a warmup's plan before its first expensive read starts.
+            // Keep a useful reserve for nearby positions. A consumed reserve has
+            // neither a producer nor ready bytes, so repeated parks replenish it.
             if (park_prefault_pos_ >= 0 && positions <= park_prefault_pos_ + 256) return;
-            shed_park_pool();
+            finish_park_prefault(true);
         }
         if (!check_park_pool_ram()) return;
+        auto sizes = conversations->segment_pool().retain_for(slot_session(slot).park_prefault_sizes(positions));
+        report_park_pool();
+        if (sizes.empty()) {
+            park_prefault_pos_ = positions;
+            return;
+        }
         const size_t cap = (size_t) o.conversation_cache_prefault_mib << 20;
         const size_t outstanding = conversations->prefault_bytes();
         size_t limit = cap - std::min(cap, outstanding);
         if (conversations->enabled()) limit = std::min(limit, conversations->prefault_room());
         if (limit == 0) return;
-        auto sizes = slot_session(slot).park_prefault_sizes(positions);
         for (size_t& n : sizes) n += std::min<size_t>(65536, basalt::core::ConversationBuffer::segment_bytes - n);
         size_t held = 0;
         sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [&](size_t n) {
@@ -255,6 +260,9 @@ void Runtime::start_guard() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        // The tier's figures leave the engine on report_conversations()'s line and nowhere else, so a conversation this
+        // wrote to the disk tier is invisible to the server until some later, unrelated event reports.
+        if (to_disk > 0) report_conversations();
         if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
             basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
                               pooled >> 20);
@@ -291,6 +299,7 @@ void Runtime::shed_if_low() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     const long long got = trim_ram();
     basalt::log::info("basalt serve", "RAM guard: memory given back, %lld MiB free now (%+lld MiB)",
@@ -351,11 +360,16 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
             return capture_admit(need, floor, verdict);
         },
         beat);
-    if (moved.left > 0)
+    if (moved.left > 0) {
         basalt::log::info("basalt serve", "conversation cache: %zu parked conversations (%zu MiB) leave RAM to admit "
                           "%llu MiB above the %llu MiB floor, %zu of them written to disk in %.0f ms", moved.left,
                           moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (floor >> 20),
                           moved.written, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        // Conversations this wrote to disk are counted in the store, and the store's figures leave the engine only on
+        // report_conversations()'s line: without this the RAM tier's pressure emptying itself onto the disk tier is
+        // a write the disk tier never tells anyone about.
+        if (moved.written > 0) report_conversations();
+    }
     return moved.admitted;
 }
 

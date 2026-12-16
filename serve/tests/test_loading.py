@@ -283,9 +283,10 @@ class Loading(unittest.TestCase):
         self.assertIn("before it was ready", json.dumps(out[0][1]))
 
     def test_ui_shows_the_loading_text(self):
-        js = (ROOT / "serve/web/app.js").read_text(encoding="utf-8")
-        self.assertIn("\"Loading\"", js)
-        self.assertIn("Waking up", js)
+        js = "\n".join((ROOT / "serve/web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        en = (ROOT / "serve/web/i18n-en.js").read_text(encoding="utf-8")   # the English source strings live in the dictionary
+        self.assertIn("\"Loading\"", en)
+        self.assertIn("Waking up", en)
         self.assertIsNone(re.search(r"—", js))      # no em dashes in UI text
         self.assertIn('data-s="loading"', (ROOT / "serve/web/app.css").read_text(encoding="utf-8").replace(
             "[data-s=\"loading\"]", 'data-s="loading"'))

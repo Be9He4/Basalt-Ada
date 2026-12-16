@@ -494,8 +494,6 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-#else
-        __threadfence_block();
 #endif
     }
     __syncthreads();

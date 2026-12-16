@@ -19,7 +19,7 @@
 //     route's two kernels alone (plain back-to-back launches) next to an empty kernel's launch floor.
 // --dump FILE writes every read's outputs (all modes, widths and tokens, in a fixed order); --compare FILE checks this
 // build's outputs against such a file bit for bit, so one build's file is the reference for another.
-// The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_89+ GPU.
+// The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 GPU.
 //
 //     build/hc_fp8_mix_ref_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
 #include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"

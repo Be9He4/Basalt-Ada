@@ -6,7 +6,7 @@
 //     with 64-bit multiply/xor and no tensor op at all.  The source computes it on the host
 //     because "ggml has no int64 and no xor".
 //   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL in the official pack (a standalone table
-//     may also be Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
+//     may also be Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
 //     read straight from the source GGUF section of the model file.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its

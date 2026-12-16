@@ -104,7 +104,7 @@ void q8_round(const float* x, float* y, int n) {
 }
 float f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 
-// the FP4 activation rounding (quantize_kernel in moe_fp4.cu): token scale g = amax / (6 * 448), per 16 values a UE4M3
+// the FP4 activation rounding (quantize_kernel in moe_fp4_quant.cuh): token scale g = amax / (6 * 448), per 16 values a UE4M3
 // scale of block amax / (6 g), codes rounded to nearest even on x / (scale * g)
 float e4m3_round(float v) {
     static const std::array<float, 127> tab = [] {
@@ -898,22 +898,16 @@ void bench(cudaStream_t s) {
     for (int r = 0; r < R; ++r) run_mmq(ctx, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, true, s);
     cudaEventRecord(e1, s);
     ck(cudaEventSynchronize(e1), "bench");
-    float ms = 0;
-    cudaEventElapsedTime(&ms, e0, e1);
+    float ms = 0, ms4 = 0, msp = 0; cudaEventElapsedTime(&ms, e0, e1);
     const double us = 1e3 * ms / R, flop = 2.0 * (double) rows * (1280.0 * N + (double) N * FF);
     const size_t cmp_rows = 4096;
-    std::vector<float> m_gu(cmp_rows * 1280), m_dm(cmp_rows * N);
+    std::vector<float> m_gu(cmp_rows * 1280), m_dm(cmp_rows * N), f_gu(cmp_rows * 1280), f_dm(cmp_rows * N);
     ck(cudaMemcpy(m_gu.data(), b.gu.p, m_gu.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(m_dm.data(), b.dm.p, m_dm.size() * 4, cudaMemcpyDeviceToHost), "d");
     F4 f(rows, L.order.size());
     for (int w = 0; w < 2; ++w) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s);
-    cudaEventRecord(e0, s);
-    for (int r = 0; r < R; ++r) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s);
-    cudaEventRecord(e1, s);
-    ck(cudaEventSynchronize(e1), "bench fp4");
-    float ms4 = 0;
-    cudaEventElapsedTime(&ms4, e0, e1);
-    std::vector<float> f_gu(cmp_rows * 1280), f_dm(cmp_rows * N);
+    cudaEventRecord(e0, s); for (int r = 0; r < R; ++r) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s); cudaEventRecord(e1, s);
+    ck(cudaEventSynchronize(e1), "bench fp4"); cudaEventElapsedTime(&ms4, e0, e1);
     ck(cudaMemcpy(f_gu.data(), b.gu.p, f_gu.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(f_dm.data(), b.dm.p, f_dm.size() * 4, cudaMemcpyDeviceToHost), "d");
     auto rel = [](const std::vector<float>& a, const std::vector<float>& r) {
@@ -927,12 +921,8 @@ void bench(cudaStream_t s) {
     F4Run run(rows);
     auto prod = [&]() { enqueue_fp4_group(f, run, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, (int64_t) 1 << 40, s); };
     for (int w = 0; w < 2; ++w) prod();
-    cudaEventRecord(e0, s);
-    for (int r = 0; r < R; ++r) prod();
-    cudaEventRecord(e1, s);
-    ck(cudaEventSynchronize(e1), "bench production");
-    float msp = 0;
-    cudaEventElapsedTime(&msp, e0, e1);
+    cudaEventRecord(e0, s); for (int r = 0; r < R; ++r) prod(); cudaEventRecord(e1, s);
+    ck(cudaEventSynchronize(e1), "bench production"); cudaEventElapsedTime(&msp, e0, e1);
     const double flop4 = 2.0 * (double) rows * (1280.0 * N + (double) N * FF);
     std::printf("bench: FP4 expert path, %d tokens x top %d over %d experts: quantize per row + plain gate/up + SwiGLU "
                 "%.1f us (%.1f TFLOP/s), token planes + fused SwiGLU %.1f us (%.1f TFLOP/s), x%.2f\n", T, K, E,
@@ -940,34 +930,25 @@ void bench(cudaStream_t s) {
     {
         std::vector<float> p_dm(cmp_rows * N);
         ck(cudaMemcpy(p_dm.data(), b.dm.p, p_dm.size() * 4, cudaMemcpyDeviceToHost), "p_dm");
-        Dev a4x_b(fp4::token_bytes(T, N)), gsx_b((size_t) T * 4);
-        Dev h_bf((size_t) rows * FF * 2);
+        Dev a4x_b(fp4::token_bytes(T, N)), gsx_b((size_t) T * 4), h_bf((size_t) rows * FF * 2);
         Dev a4h_b(fp4::a4_bytes(rows, FF, E)), gsh_b(fp4::scale_count(rows, E) * 4);
-        Dev to_b((size_t) (E + 1) * 4), bo_b((size_t) (E + 1) * 4), dm_b((size_t) rows * N * 4);
+        Dev to_b((size_t) (E + 1) * 4), bo_b((size_t) (E + 1) * 4), dm_b((size_t) rows * N * 4), bounds_dev((size_t) (E + 1) * 4);
         std::vector<int32_t> bounds_all((size_t) (E + 1), 0);
         for (size_t j = 0; j < L.order.size(); ++j) bounds_all[(size_t) L.order[j] + 1] = L.bh[j + 1] - L.bh[j];
         for (int e = 0; e < E; ++e) bounds_all[(size_t) (e + 1)] += bounds_all[(size_t) e];
-        Dev bounds_dev((size_t) (E + 1) * 4);
         ck(cudaMemcpy(bounds_dev.p, bounds_all.data(), (size_t) (E + 1) * 4, cudaMemcpyHostToDevice), "bounds");
         auto run_batched = [&]() {
             fp4::quantize_tokens(x_dev.as<float>(), T, N, N, a4x_b.p, gsx_b.as<float>(), s);
             fp4::plan_blocks(bounds_dev.as<int32_t>(), E, to_b.as<int32_t>(), bo_b.as<int32_t>(), s);
             for (int e0 = 0; e0 < E; e0 += fp4::kMaxBatch) {
                 const int n = std::min(fp4::kMaxBatch, E - e0);
-                fp4::Batch fb;
-                fb.n_embd = N; fb.ff = FF;
-                fb.n = n;
+                fp4::Batch fb{};
+                fb.n_embd = N; fb.ff = FF; fb.n = n;
                 for (int i = 0; i < n; ++i) fb.blob[i] = blob[(size_t) (e0 + i)];
-                fb.bounds = bounds_dev.as<int32_t>() + e0;
-                fb.tile_off = to_b.as<int32_t>() + e0;
-                fb.blk_off = bo_b.as<int32_t>() + e0;
-                fb.ids = src_dev.as<int32_t>();
-                fb.a4x = a4x_b.p; fb.gsx = gsx_b.as<float>();
-                fb.tokens = T; fb.total_rows = rows;
-                fb.down_off = DOWN_OFF; fb.tail_off = TAIL_OFF;
-                fb.h_bf16 = h_bf.as<uint16_t>();
-                fb.a4h = a4h_b.p; fb.gsh = gsh_b.as<float>();
-                fb.dm = dm_b.as<float>();
+                fb.bounds = bounds_dev.as<int32_t>() + e0; fb.tile_off = to_b.as<int32_t>() + e0; fb.blk_off = bo_b.as<int32_t>() + e0;
+                fb.ids = src_dev.as<int32_t>(); fb.a4x = a4x_b.p; fb.gsx = gsx_b.as<float>();
+                fb.tokens = T; fb.total_rows = rows; fb.down_off = DOWN_OFF; fb.tail_off = TAIL_OFF;
+                fb.h_bf16 = h_bf.as<uint16_t>(); fb.a4h = a4h_b.p; fb.gsh = gsh_b.as<float>(); fb.dm = dm_b.as<float>();
                 fp4::run_batch(fb, s);
             }
         };
@@ -991,17 +972,11 @@ void bench(cudaStream_t s) {
 
 int main(int argc, char** argv) {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
-        std::printf("no CUDA device: skipped\n");
-        return 77;
-    }
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {
-        if (!mmq::fits(GGML_TYPE_NVFP4, 1280) || !mmq::fits(GGML_TYPE_NVFP4, N)) {
-            std::printf("MMQ has no NVFP4 tile on this device\n");
-            return 1;
-        }
+        if (!mmq::fits(GGML_TYPE_NVFP4, 1280) || !mmq::fits(GGML_TYPE_NVFP4, N)) { std::printf("MMQ has no NVFP4 tile on this device\n"); return 1; }
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         int rc = parity(s);
@@ -1009,17 +984,13 @@ int main(int argc, char** argv) {
         cudaStreamDestroy(s);
         // the GEMM launch's shared-memory opt-in is per device: every other device must run it too
         for (int d = 1; d < ndev && rc == 0; ++d) {
-            ck(cudaSetDevice(d), "set device");
-            std::printf("device %d\n", d);
-            cudaStream_t s2;
-            ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
-            rc = parity(s2);
-            cudaStreamDestroy(s2);
+            ck(cudaSetDevice(d), "set device"); std::printf("device %d\n", d);
+            cudaStream_t s2; ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
+            rc = parity(s2); cudaStreamDestroy(s2);
         }
         ck(cudaSetDevice(0), "set device");
         return rc;
     } catch (const std::exception& ex) {
-        std::fprintf(stderr, "prefill_mmq_nvfp4_test: %s\n", ex.what());
-        return 1;
+        std::fprintf(stderr, "prefill_mmq_nvfp4_test: %s\n", ex.what()); return 1;
     }
 }

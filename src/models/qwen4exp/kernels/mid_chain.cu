@@ -25,7 +25,6 @@ using namespace basalt::kernels;
 #define mkb_mwait mid_mkb_mwait
 #define mkb_now mid_mkb_now
 #define mkb_try mid_mkb_try
-#if BASALT_CUDA_CC >= 90
 #include "attn_chain_bound.cuh"
 #ifndef MID_NS
 #define MID_NS mkmid
@@ -83,6 +82,7 @@ __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, co
     if (tile < P_NTQ) { src = L.lwq + (size_t) tile * L.geo.tbq; bytes = L.geo.tbq; type = L.geo.tq; y = p.qkv; n_out = P_NQ; row0 = tile * 16; }
     else { const int t = tile - P_NTQ; src = L.lwz + (size_t) t * L.geo.tbz; bytes = L.geo.tbz; type = L.geo.tz; y = p.z; n_out = P_NZ; row0 = t * 16; }
 }
+#if BASALT_CUDA_CC >= 90
 // tile k of this CTA (k < ns: issued at the start) into slot k % ns
 __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, int k, char* sm) {
     const uint8_t* s; int by, ty, no, r0; float* y;
@@ -91,6 +91,7 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
     mbar_expect_tx(&P.slot[sl], by);
     bulk_w2s(sm + (size_t) sl * P.geo.slotb, s, by, &P.slot[sl]);
 }
+#endif
 
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     unsigned long long t;
@@ -650,6 +651,9 @@ void MID_FN(mid_chain_init)() {
     MidDev& d = mid_dev();
     if (d.checked) return;
     d.checked = true;
+#if BASALT_CUDA_CC < 90
+    return;
+#endif
     int dev = 0, optin = 0, sms = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -715,6 +719,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
         basalt::log::error("basalt", "mid_chain: unsupported arguments or device");
         std::exit(1);
     }
+#if BASALT_CUDA_CC >= 90
     MP p{};
     p.geo = make_geo(a.type_q, a.type_z, a.type_o, o_rc(a.T));
     p.T = a.T;
@@ -750,32 +755,11 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
         basalt::log::error("basalt", "mid_chain: %s", cudaGetErrorString(e));
         std::exit(1);
     }
-}
-#else  // BASALT_CUDA_CC < 90
-#include "basalt/log.hpp"
-#ifdef MID_VARIANT
-#define MID_FN(x) x##_a3b
 #else
-#define MID_FN(x) x
-#endif
-namespace basalt::kernels {
-#ifndef MID_VARIANT
-void mid_chain_init_a3b();
-#endif
-void MID_FN(mid_chain_init)() {
-#ifndef MID_VARIANT
-    mid_chain_init_a3b();
-#endif
-}
-#ifndef MID_VARIANT
-int mid_chain_ring_slots(int, int, int) { return 0; }
-bool mid_chain_out_exact(int, const void*, int, int) { return false; }
-#endif
-bool MID_FN(mid_chain_supported)(const MidChainArgs&) { return false; }
-void MID_FN(mid_chain)(const MidChainArgs&, void*) {
-    basalt::log::error("basalt", "mid_chain requires sm_90+ TMA");
+    (void) stream;
+    basalt::log::error("basalt", "mid_chain: requires sm_90+ TMA");
     std::exit(1);
+#endif
 }
-#endif  // BASALT_CUDA_CC >= 90
 
 }  // namespace basalt::kernels

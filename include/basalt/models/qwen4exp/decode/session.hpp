@@ -42,6 +42,7 @@ struct SessionState {
     std::vector<KvArena*> kv_extra;
     /// The range this session's layers' pool arrays share (QsaKvGroup), also among `kv_extra`'s: owned, released with the session.
     KvArena* kv_group = nullptr;
+    bool kv_remap_due = false;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
 
@@ -108,8 +109,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
-void slot_state_remap(SessionState& s);
+/// A slot whose state was given back and backed again (zeroed): reinitializes streamed/ring page tables and resets its PLE window.
+bool slot_state_remap(SessionState& s, std::string& err);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope
@@ -126,6 +127,8 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 uint64_t session_kv_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
+/// The bytes `session_kv_unmap(s, cells)` would release, over the same arenas.
+uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

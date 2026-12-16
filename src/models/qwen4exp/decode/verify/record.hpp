@@ -11,7 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -23,22 +23,18 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t step);
+    bool pre(int64_t l);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t step);
+    bool post(int64_t l);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
-    bool layer_tail(int64_t step);                    // after the layer's output: the last layer's write, a control vector
+    bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
-    void stamp(int64_t step, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
+    void stamp(int64_t l, int i) const {
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
-    int64_t step_phys(int64_t step) const {
-        const auto& la = kernels::loop_adapter();
-        return la.loaded() ? la.step(step).phys_layer : step;
-    }
+    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
 
     Verifier& v_;
     int T;
@@ -65,8 +61,8 @@ struct Verifier::WindowRecorder {
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
                          basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
-    // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
-    // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+    // on sm_89 (no PDL), fusing the router (+ glue) into the FFN read on 512-expert Flash-Next delays
+    // shared_expert fork; both HC reads remain fused under dec_hc, while dec_hc_ffn gates only the fused router.
     const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
         if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
         return (BASALT_CUDA_CC >= 90) || (ne != 512);
@@ -83,8 +79,6 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
     int64_t gdn_first = -1;
-    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
-    bool cur_pending = false;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet
@@ -93,6 +87,7 @@ struct Verifier::WindowRecorder {
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

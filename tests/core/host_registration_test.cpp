@@ -168,14 +168,21 @@ int main() {
             require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
             std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
             roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
-            int32_t* gpu = nullptr;
-            ck(cudaMalloc(&gpu, 128));
+            // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a
+            // layer split's later stages read the experts' RAM copy on their own cards.
             const auto* src = spanning.data() + boundary - 64;
-            basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
-            int32_t back[32]{};
-            ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
-            require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
-            ck(cudaFree(gpu));
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                ck(cudaSetDevice(d));
+                int32_t* gpu = nullptr;
+                ck(cudaMalloc(&gpu, 128));
+                basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
+                int32_t back[32]{};
+                ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
+                require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
+                ck(cudaFree(gpu));
+            }
+            ck(cudaSetDevice(0));
         }
         for (int i = 0; host_vmm && i < 3; ++i) {
             uint64_t mapped = 0;
@@ -184,6 +191,19 @@ int main() {
             std::memset(p, 0xa7, chunk + 1);
             std::printf("host VMM roundtrip %d\n", i);
             roundtrip(p, chunk + 1, cards);
+            vmm::free_host(p, mapped);
+        }
+        if (host_vmm) {
+            RamAllocation local_span;
+            require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
+                    "single-device host VMM allocation");
+            std::memset(local_span.data(), 0x5c, chunk + 1);
+            roundtrip(local_span.data(), chunk + 1, 1);
+            uint64_t mapped = 0;
+            uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
+            require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");
+            std::memset(p, 0x3a, chunk + 1);
+            roundtrip(p, chunk + 1, 1);
             vmm::free_host(p, mapped);
         }
         uint64_t mapped = 99;

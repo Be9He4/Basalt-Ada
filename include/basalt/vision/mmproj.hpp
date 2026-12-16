@@ -41,7 +41,8 @@ public:
     /// Reads the projector GGUF at `range` in place (a whole file, or the `vision/mmproj` section of a .basalt; mapped
     /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
     /// with `err` otherwise.
-    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
+    /// With map_only, read directly from the file view without allocating a second copy beside a running model.
+    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger", bool map_only = false);
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();

@@ -101,35 +101,29 @@ void warm_select(CpuWarm& c) {
             score[e] += w[j] / sum;
         }
     }
-    int best_ram = -1;
-    int best_ssd = -1;
-    const bool do_ssd = c.src != nullptr && c.src->direct_decode_active();
-    for (int e = 0; e < NE; ++e) {
-        if (score[e] <= 0.0f) continue;
-        if (c.src->resident_blob(c.layer, e) != nullptr) {
-            if (best_ram < 0 || score[e] > score[best_ram]) best_ram = e;
-        } else if (do_ssd && score[e] >= 0.30f) {
-            if (best_ssd < 0 || score[e] > score[best_ssd]) best_ssd = e;
-        }
-    }
-    if (best_ssd >= 0) {
-        const int32_t id = best_ssd;
-        c.src->prefetch_ssd(c.layer, &id, 1);
-    }
-    c.blob = best_ram >= 0 ? c.src->resident_blob(c.layer, best_ram) : nullptr;
+    int best = -1;
+    for (int e = 0; e < NE; ++e)
+        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
+    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
 }
 
-void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
+// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
+// read a share of it.  The pool hands out the jobs in index order, so a share job is claimed only after every slice
+// job is, and a slice job never waits: the share jobs' wait ends however many workers took part.
+void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
-    warm_logits(c, c.n_expert * w / W, c.n_expert * (w + 1) / W, stop);
-    if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
-        if (!stop.load(std::memory_order_relaxed)) warm_select(c);
-        c.ready.store(1, std::memory_order_release);
-    } else {
-        while (c.ready.load(std::memory_order_acquire) == 0) {
-            if (stop.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
+    if (j < W) {
+        warm_logits(c, c.n_expert * j / W, c.n_expert * (j + 1) / W, stop);
+        if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
+            if (!stop.load(std::memory_order_relaxed)) warm_select(c);
+            c.ready.store(1, std::memory_order_release);
         }
+        return;
+    }
+    const int w = j - W;
+    while (c.ready.load(std::memory_order_acquire) == 0) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        basalt::platform::cpu_relax();
     }
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation

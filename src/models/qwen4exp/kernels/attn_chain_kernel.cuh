@@ -92,19 +92,27 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     }
 }
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
+#if BASALT_CUDA_CC >= 90
     spin_ge(ctr, target);
     asm volatile("fence.proxy.async.global;" ::: "memory");
     pfence();
     mbar_expect_tx(bar, bytes);
     bulk_g2s(dst, src, bytes, bar);
+#else
+    (void) ctr; (void) target; (void) dst; (void) src; (void) bytes; (void) bar;
+#endif
 }
 __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple of 16
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    (void) p; (void) n;
+#endif
 }
 
 enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OX = 8, PB_OW = 9 };   // bits of the parity register

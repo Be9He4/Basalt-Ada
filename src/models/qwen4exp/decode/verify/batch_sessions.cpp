@@ -11,7 +11,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -31,9 +30,7 @@ struct SlotsArena {
     uint64_t tail_snap, segb, segf, qrows, ple_slots, ple_work, qslots, bytes;
     SlotsArena(const ModelGeometry& g, int64_t S, int64_t max_t) {
         using namespace basalt::kernels;
-        const auto& la = basalt::kernels::loop_adapter();
-        const int64_t nQ_raw = la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers();
-        const int64_t CB = 2 + max_t, TS = (shapes_of(g).idx_block - 1) * g.idx_key_dim, nQ = std::max<int64_t>(nQ_raw, 1);
+        const int64_t CB = 2 + max_t, TS = (shapes_of(g).idx_block - 1) * g.idx_key_dim, nQ = std::max<int64_t>(g.n_qsa_layers(), 1);
         const auto up = [](uint64_t v) { return (v + 255) & ~255ull; };
         tail_snap = up((uint64_t) S * CB * 4);
         segb = up(tail_snap + (uint64_t) S * nQ * TS * 4);
@@ -68,8 +65,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     const basalt::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const auto& la = basalt::kernels::loop_adapter();
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = la.loaded() ? la.n_qsa_virt() : g_->n_qsa_layers();
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -91,7 +87,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need INT8 K/V (unrotated, resident or streamed) or resident NVFP4 (rotated, mode 6)
+    // the QSA chain's segment kernels need INT8, K8V5 or NVFP4 K/V (resident or streamed; NVFP4 is rotated, mode 6)
     // in every slot; a batch's slots must all share one of these formats
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
@@ -105,9 +101,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid && !st.kv_k8v5;
+            const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode <= 1 && !st.kv_hybrid && !st.kv_k8v5;
             if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
-                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident Q4_0/NVFP4 K/V";
+                err = "verify: batch windows need INT8, K8V5, NVFP4 or resident FP16 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);
@@ -116,16 +112,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 err = "verify: batch slots must share one K/V format";
                 return false;
             }
-            // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
-            if (!st.kv_int8 && !st.kv_k8v5 && st.kv_mode != 0) {
+            // FP16 is supported by the batch chain only resident: the streamed resolve copies the quantized pools.
+            if (!st.kv_int8 && !st.kv_k8v5 && !st.kv_q4 && st.kv_mode != 0) {
                 err = "verify: a batch window's FP16 K/V must be resident (drop --kv-resident)";
                 return false;
             }
-            if ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
+            if (st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
                 err = "verify: a streamed slot holds too few pages for the resolve; raise --kv-resident";
                 return false;
             }
-            batch_stream_ = batch_stream_ || ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1);
+            batch_stream_ = batch_stream_ || st.kv_mode == 1;
         }
     }
     const SlotsArena at(*g_, S, max_t_);

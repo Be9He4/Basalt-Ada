@@ -231,23 +231,25 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
     };
 
     float acc[kAdaMt][kAdaMr][4] = {};
-    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    issue_stage(0, 0);
+
+    const int a_row = lane & 15, a_col = (lane >> 4) * 16;
     const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
 
-    if (k_tiles > 0) issue_stage(0, 0);
     for (int kt = 0; kt < k_tiles; ++kt) {
+        const int st = kt & 1;
         if (kt + 1 < k_tiles) {
-            issue_stage(kt + 1, (kt + 1) & 1);
+            issue_stage(kt + 1, st ^ 1);
             asm volatile("cp.async.wait_group 1;" ::: "memory");
         } else {
             asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
-        const int st = kt & 1;
-        const unsigned char* const as = act_s + st * kAdaBt * kAdaBk;
-        const unsigned char* const ws = w_s + st * kAdaBr * kAdaBk;
+
+        unsigned char* const as = act_s + st * kAdaBt * kAdaBk;
+        unsigned char* const ws = w_s + st * kAdaBr * kAdaBk;
 #pragma unroll
-        for (int ks = 0; ks < kAdaBk / 32; ++ks) {
+        for (int ks = 0; ks < 2; ++ks) {
             unsigned a[kAdaMt][4], b_frag[kAdaMr][2];
 #pragma unroll
             for (int mt = 0; mt < kAdaMt; ++mt)
@@ -280,19 +282,20 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
             if constexpr (Mode == AdaFp8Mode::SwiGlu) {
                 __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * half;
 #pragma unroll
-                for (int mr = 0; mr < kAdaMr / 2; ++mr) {
+                for (int mr = 0; mr < 4; ++mr) {
                     const int r = out_row0 + wrw * (kAdaWrow / 2) + mr * 8 + 2 * (lane & 3);
                     if (r >= half) continue;
-                    const auto wsg = __bfloat1622float2(
+                    const auto gs2 = __bfloat1622float2(
                         __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + r)));
-                    const auto wsu = __bfloat1622float2(
+                    const auto us2 = __bfloat1622float2(
                         __ldg(reinterpret_cast<const __nv_bfloat162*>(p.w_scales + half + r)));
-                    const float g0 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), wsg.x);
-                    const float g1 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), wsg.y);
-                    const float u0 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h], as), wsu.x);
-                    const float u1 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h + 1], as), wsu.y);
-                    *reinterpret_cast<__nv_bfloat162*>(brow + r) =
-                        __floats2bfloat162_rn(fp8_tma::silu(g0) * u0, fp8_tma::silu(g1) * u1);
+                    const float g0 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), gs2.x);
+                    const float g1 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), gs2.y);
+                    const float u0 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h], as), us2.x);
+                    const float u1 = __fmul_rn(__fmul_rn(acc[mt][mr + 4][2 * h + 1], as), us2.y);
+                    const float o0 = (g0 / (1.0f + __expf(-g0))) * u0;
+                    const float o1 = (g1 / (1.0f + __expf(-g1))) * u1;
+                    *reinterpret_cast<__nv_bfloat162*>(brow + r) = __floats2bfloat162_rn(o0, o1);
                 }
             } else {
                 float* orow = static_cast<float*>(p.y) + (std::int64_t) tk * p.rows;

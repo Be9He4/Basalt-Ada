@@ -79,7 +79,7 @@ class Hy4Flash(Arch):
         tail = stem[len(base):].strip("-_ ") if stem.startswith(base) else ""
         return f"{base} {tail}" if tail else base
 
-    def check(self, kv, own, tensors=None):
+    def check(self, kv, own):
         from model_sections import ConvertError
         t = own.get(ENGRAM_TENSOR)
         if t is None:

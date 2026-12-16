@@ -18,6 +18,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
+#include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
@@ -40,8 +41,9 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int64_t H = 2560, FF = 640;
-constexpr int TG = 22, TU = 16, TD = 42, NB = 9;
+constexpr int NB = 9;
+int64_t H = 2560, FF = 640;
+int TG = 22, TU = 16, TD = 42;
 int g_fail = 0;
 
 void ck(cudaError_t e, const char* what) {
@@ -135,9 +137,9 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
     const k::NativeExpertLayout LM = k::native_expert_layout(TG, TD, H, FF, 0.0f, TU), LA = k::native_expert_layout(TG, TD, H, FF),
                                 LB = k::native_expert_layout(TU, TD, H, FF);
     check(k::native_expert_supported(TG, TD, H, FF, TU) && k::dec_moe_formats_ok(TG, TD, H, FF, TU) &&
-              k::dec_moe_glue_ok(LM) && !k::native_expert_supported(TG, TD, H, FF, 18) &&
+              k::dec_moe_glue_ok(LM) == (TG == 22 && TU == 16) && !k::native_expert_supported(TG, TD, H, FF, 18) &&
               !k::dec_moe_formats_ok(TG, 20, H, FF, TU),
-          "IQ2_S + IQ2_XXS / Q2_0 is covered (grouped, persistent, glue); other mixes are not");
+          "mixed gate/up is covered (grouped, persistent); other mixes are not");
     // the three layouts' blobs, one slot each per expert
     const size_t slot = 3 << 20;
     uint8_t* blobs = dalloc<uint8_t>(slot * 3 * NB);
@@ -288,8 +290,10 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
         return;
     }
     // the uniform row kernels of each half, as native_gu_rows picks them
+    auto is_kq = [&](int t) { return t == 12 || t == 13; };
     auto rows = [&](int t, const uint8_t* w, size_t rb, const void* const* a, int nt, float* const* o) {
-        if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        if (is_kq(t)) cpu::kq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        else if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
         else cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
     };
     constexpr int MAXT = 8;
@@ -358,7 +362,8 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
     }
     std::printf("  CPU (%s): SwiGLU rows vs the double reference, worst row's max rel %.3e\n", avx512 ? "AVX-512" : "AVX2", max_rel);
     check(diff == 0, "CPU native_gu_rows = the uniform row kernels of each half (" + std::to_string(diff) + " differ)");
-    check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
+    if (!is_kq(TG) && !is_kq(TU))
+        check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
     check(max_rel < 1e-4, "CPU: within float rounding of the reference");
 }
 

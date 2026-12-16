@@ -1,16 +1,19 @@
 name: release
 
-# A release gets one archive per platform, built from its tag and attached to it.
-# Create the release as a draft (`gh release create v0.7.2-ada.1 --draft`, with the tag already pushed):
-# the build starts when the draft is saved, and once both archives + SHA256SUMS.txt are attached the upload job
-# publishes it. workflow_dispatch rebuilds the archives of an existing release.
+# A release gets one archive per platform, built from its tag and attached to it. Create the release as a draft (`gh release create
+# vX.Y.Z --draft`, with the tag already pushed): the build starts when the draft is saved, and once the archives are attached the
+# last job publishes it, so nobody is told of a release whose files are not there yet, and starts the Discord announcement. A release
+# created already published still gets its archives, and is left as it is.
+# workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
+# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`). A
+# publish by this workflow therefore starts the announcement itself (workflow_dispatch is the one trigger the token may use).
 on:
   release:
     types: [created]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach to (v0.7.2-ada.1)"
+        description: "Existing release tag to build and attach to (v0.3.1)"
         required: true
         type: string
 
@@ -48,21 +51,26 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
+      # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
+      # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it;
+      # nor the build machine's CUDA folder as a RUNPATH: the user's loader finds cuBLAS
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
           -DBASALT_MODELS=all
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
           -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -97,10 +105,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd dist
-          sha256sum basalt-* > SHA256SUMS.txt
-          ls -l
-          gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"
+          ls -l dist
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
       - name: Publish a draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

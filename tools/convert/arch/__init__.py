@@ -74,8 +74,11 @@ class Arch:
         """Keys added to `meta`: `tensors` are the `gguf` tensors' entries, `own` the own-section tensors' ones."""
         return {}
 
-    def check(self, kv: dict, own: dict, tensors: dict | None = None) -> None:
+    def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
+
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
 
 REGISTRY: dict[str, Arch] = {}

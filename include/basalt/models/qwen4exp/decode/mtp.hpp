@@ -139,8 +139,10 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
-    /// the token at position cell+1).  Runs in batches of up to max_t rows.
+    /// the token at position cell+1).  Runs in batches of up to max_t rows.  The cells are the main sequence's.
     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    /// As prefill, into sequence `id`'s K/V (a batch slot's own read).
+    bool prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -155,10 +157,6 @@ public:
     /// `draft` from rows that live elsewhere on the drafter's device: copied into the buffer the graphs read first.
     bool draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                     float* probs = nullptr, int* n_drafts = nullptr);
-
-    /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
-    bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                     float* probs = nullptr, int* n_drafts = nullptr);
 
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
 
@@ -261,9 +259,6 @@ public:
                    ? pend_cell0_[(size_t) id] + (int64_t) pend_tok_[(size_t) id].size() : -1;
     }
     void drop_rows(int id) { if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear(); }
-    /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
-    /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
-    int diag_top(int j, int k, int32_t* ids, float* probs) const;
     /// Called once by the next draft() right after its graphs are launched (the host's own work in their shadow).
     void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
 
@@ -295,7 +290,6 @@ private:
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err, bool reuse_row = false);
     void record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t cs);
     void end_branches();
-    bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< without the mapped staging (inputs copied on device)
     /// all_rows: copy every step / position record (the chain's too) and the threshold bits, for a graph without per-step
     /// copies
@@ -356,7 +350,6 @@ private:
     /// q8_1 row in xqr_); joined before the draft row's attention
     bool kv_defer_ = false, kv_open_ = false;
     uint8_t* xqr_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
     int32_t* pf_dev_ = nullptr;   ///< a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
@@ -374,6 +367,21 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
+    int64_t mtp_n_expert_ = 0;   // MTP draft layer's own expert count (may be 512 when grafted onto a 256-expert pruned trunk)
+    // RAM-backed MTP experts with a hot VRAM LRU cache on <=16 GiB GPUs (reclaims ~590 MiB VRAM for trunk experts)
+    static constexpr int kMtpVramSlots = 64;
+    static int vram_slots_for_device(int64_t n_expert);
+    uint8_t* experts_host_ = nullptr;
+    uint64_t experts_host_dev_ = 0;
+    int mtp_vram_slots_ = 0;
+    unsigned long long* expert_ptrs_ = nullptr;
+    std::vector<unsigned long long> h_eptr_;
+    uint32_t *h_ehits_ = nullptr, *m_ehits_ = nullptr;
+    std::vector<uint32_t> prev_ehits_;
+    std::vector<float> mtp_score_;
+    std::vector<int> mtp_slot_of_;
+    std::vector<int> mtp_slot_exp_;
+    void adapt_experts();
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

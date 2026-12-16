@@ -1,7 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "../cli/loop_adapter.hpp"
+#include "../cli/refusal.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -28,7 +28,7 @@ int weights(Context& context) {
     // and every expert (what the RAM and VRAM checks below weigh; the start's total is what its pass places).
     uint64_t model_bytes = 0, expert_total_bytes = 0, cuda0_fixed_bytes = 0;   // the latter: all but the cache fill
     for (int64_t l = 0; l < g.n_layers; ++l)
-        expert_total_bytes += (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        expert_total_bytes += basalt::kernels::cpu::expert_layout().layer_total_bytes(l);
     // The default expert mode copies every expert into RAM and keeps it there, so a machine that cannot hold them
     // would swap until it froze.  Refuse before anything is allocated.  (A shared arena may already be in RAM.)
     if (!o.mmap_experts && o.shared_expert_arena.empty()) {
@@ -93,6 +93,8 @@ int weights(Context& context) {
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
+        context.cuda0_post_sessions_bytes =
+            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             dm_bytes +
                             dense_i8.bytes(0, i8_hi, true) +
@@ -230,10 +232,14 @@ int weights(Context& context) {
             return 2;
         }
     }
-    if (!o.loop_path.empty()) {
-        std::string le;
-        if (!cli::load_loop_adapter(o, g, le)) {
-            basalt::log::error("basalt generate", "loop adapter: %s", le.c_str());
+    // the refusal-direction bank: loaded once here, before any session is carved or graph captured.  The bank rides
+    // the control vector's tables (project mode, unit directions, scale 1), so every site the vector applies -
+    // the row flows of decode, prefill and the verify recorder - applies the bank too.
+    std::string ablate_summary = "0";
+    if (!o.ablate_file.empty()) {
+        std::string ae;
+        if (!cli::load_refusal(o.ablate_file, g, ablate_summary, ae)) {
+            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
             return 2;
         }
     }
@@ -271,6 +277,7 @@ int weights(Context& context) {
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
+    context.ablate_summary = &ablate_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

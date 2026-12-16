@@ -107,7 +107,7 @@ void Mmproj::release() {
 
 Mmproj::~Mmproj() { release(); }
 
-bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
+bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector, bool map_only) {
     release();
     hp_ = {};
     projector_.clear();
@@ -127,7 +127,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     size_ = (size_t) file_bytes;
     // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
-    {
+    if (!map_only) {
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
         const int dfd = platform::open_unbuffered(path);
         void* mem = nullptr;

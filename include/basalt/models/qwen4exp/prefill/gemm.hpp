@@ -32,11 +32,12 @@ public:
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
 
-    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once on a thread of their
-    /// own over zeroed memory when the device has headroom for the temporary buffers and no other warm-up is in flight:
-    /// cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd milliseconds), which a chunk's
-    /// last, shorter sub-batch would otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the
-    /// kernel in its own buffers instead of oversubscribing device memory.  The call returns at once.
+    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once over zeroed memory
+    /// on the calling thread when the device has headroom for the temporary buffers: cuBLAS loads the kernel it picks
+    /// for a new row count on its first launch (ten-odd milliseconds), which a chunk's last, shorter sub-batch would
+    /// otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the kernel in its own buffers
+    /// instead of oversubscribing device memory.  The call blocks until the warm-up is done; each row count warms once
+    /// per engine lifetime.
     static void warm_ple_products(int64_t rows);
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
@@ -80,6 +81,9 @@ public:
     /// buffer holds; a token's rows do not depend on how many share the product.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
+    /// `native_bf16` for a resident BF16 matrix (a pack that keeps a projection there): Y[T, N] BF16 rows = X[T, K]
+    /// (BF16) . W[N, K]^T (BF16), the FP32 product rounded once; a token's rows do not depend on how many share it.
+    void bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
 
     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
     struct Q8Out {

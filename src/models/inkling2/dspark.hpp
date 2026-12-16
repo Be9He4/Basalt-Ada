@@ -84,6 +84,7 @@ public:
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
     DsHead head_args() const;
 
     DsparkGeometry geo;
@@ -344,8 +345,6 @@ private:
     bool synced_ = true;
 };
 
-/// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one
 /// is dropped with a warning.
 void dspark_finish_flags(program::CommonOptions& o);

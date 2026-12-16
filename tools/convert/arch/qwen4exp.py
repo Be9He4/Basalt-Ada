@@ -55,6 +55,8 @@ class Qwen4Exp(Arch):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 
     def needs_q8_proj(self, name: str, type_name: str, shape) -> bool:
+        if type_name == "BF16" and name.endswith((".attn_k.weight", ".attn_v.weight")):
+            return False
         return (type_name in ("BF16", "F16", "F32") and name.startswith("blk.")
                 and name.endswith(NATIVE_PROJ_SUFFIXES) and len(shape) == 2 and int(shape[0]) % 32 == 0)
 
@@ -146,8 +148,8 @@ class Qwen4Exp(Arch):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
 
-    def check(self, kv, own, tensors=None):
-        if kv.get("general.architecture") != "qwen4exp" or not tensors:
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
+        if kv is not None and kv.get("general.architecture") != "qwen4exp":
             return
         t = tensors.get(PLE_TENSOR)
         if t is None:
