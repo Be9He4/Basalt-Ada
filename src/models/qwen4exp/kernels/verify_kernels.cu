@@ -54,17 +54,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     check("ident_hits");
 }
 
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
-    cudaStream_t s = (cudaStream_t) stream;
-    if (row_bytes % 16 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
-    else if (row_bytes % 4 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
-    else
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
-    check("gather_rows");
-}
-
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     if (n <= 0) return;
     map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
@@ -101,8 +90,11 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
 
 namespace {
 // Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
-// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on), and
+// not past the draft cap after the rule (0: none).
 __device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const int cap = th_bits[1 + basalt::core::kDraftRuleWords];
+    if (cap > 0 && j + 1 >= cap) return false;
     const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
     if (r->on > 0.5f) {
         if (j >= basalt::core::kDraftRuleMax) return false;
@@ -566,6 +558,44 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+namespace {
+__global__ void hc_mean_f32_strided_kernel(const float* __restrict__ R, float* __restrict__ dst,
+                                           int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const float* base = R + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += base[(int64_t) h * n_embd];
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+__global__ void hc_mean_bf16_to_f32_strided_kernel(const uint16_t* __restrict__ Rb, float* __restrict__ dst,
+                                                   int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const uint16_t* base = Rb + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += __uint_as_float(((uint32_t) base[(int64_t) h * n_embd]) << 16);
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+}  // namespace
+
+void hc_mean_f32_strided(const float* R, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                 (cudaStream_t) stream>>>(R, dst, dst_ld, n_embd, hc);
+    check("hc_mean_f32_strided");
+}
+
+void hc_mean_bf16_to_f32_strided(const uint16_t* Rb, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok,
+                                 void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_bf16_to_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                         (cudaStream_t) stream>>>(Rb, dst, dst_ld, n_embd, hc);
+    check("hc_mean_bf16_to_f32_strided");
 }
 
 }  // namespace basalt::kernels

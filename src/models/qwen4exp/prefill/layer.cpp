@@ -1,10 +1,12 @@
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -40,8 +42,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
-            if (cudaStreamWaitEvent(m.cs, ple_wait) != cudaSuccess) {
-                err = "prefill: the PLE rows' upload wait failed";
+            const cudaError_t status = cudaStreamWaitEvent(m.cs, ple_wait);
+            if (status != cudaSuccess) {
+                err = std::string("prefill: the PLE rows' upload wait failed: ") + cudaGetErrorString(status);
                 return false;
             }
             ple_wait = nullptr;
@@ -109,7 +112,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+        float* mixed32 = (tap < 0 || owner.df_tap_hc_mean_) ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)
@@ -125,9 +128,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            if (owner.df_tap_hc_mean_)
+                basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                             owner.df_taps_ + (size_t) tap * N,
+                                                             owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+            else
+                basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+                                                   m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -181,6 +188,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
+                if (nt > 0 && owner.df_tap_hc_mean_) {
+                    basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                                 owner.df_taps_ + (size_t) k * N,
+                                                                 owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+                    break;
+                }
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
                 if (nt > 0 && hn && hd && hu) {
@@ -234,9 +247,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
-                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
-                                          cudaMemcpyDeviceToDevice, m.cs);
+                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;
