@@ -19,6 +19,7 @@ from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 import checkpoint as C  # noqa: E402
 import hy4flash_bf16 as H  # noqa: E402
+import ggufq  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
@@ -44,7 +45,7 @@ def _random_blocks(rng: np.random.RandomState, type_name: str, n_values: int) ->
 
 
 def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head: str = "BF16",
-                                   exp_modes: list[str] | None = None) -> None:
+                                   exp_modes: list[str] | None = None, pre: str | None = None) -> None:
     """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64 (MIXED: 256), inter=64).
 
     `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
@@ -98,6 +99,8 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
     # Minimal tokenizer metadata
     toks = [f"t{i}" for i in range(vocab_unpadded)]
     gw.add("tokenizer.ggml.model", "gpt2")
+    if pre is not None:
+        gw.add("tokenizer.ggml.pre", pre)
     gw.add("tokenizer.ggml.tokens", toks, "array:string")
     gw.add("tokenizer.ggml.token_type", [1] * vocab_unpadded, "array:i32")
     gw.add("tokenizer.ggml.merges", [], "array:string")
@@ -275,8 +278,8 @@ class Inkling2GgufTest(unittest.TestCase):
                 return packed[t["offset"]:t["offset"] + t["bytes"]]
 
             def deq(raw: bytes, type_name: str) -> np.ndarray:
-                return IG.ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
-                                           IG.ggufq.GGMLQuantizationType[type_name]).reshape(-1)
+                return ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
+                                           ggufq.GGMLQuantizationType[type_name]).reshape(-1)
 
             for l in range(2):
                 for suffix, st in MIXED_DENSE.items():
@@ -376,6 +379,37 @@ class Inkling2GgufTest(unittest.TestCase):
             m = ModelFile(out)
             self.assertIn("0 40 40 ", m.read("experts.layout").decode())
             self.assertTrue(m.verify("experts"))
+
+    @needs_regex
+    def test_pretokenizer_normalized_to_inkling2(self):
+        """GGUF pre-tokenizer `gpt-4o` (llama.cpp) or omitted normalizes to `inkling2` with INKLING2_PATTERNS."""
+        import tokenizer
+        for pre in ("gpt-4o", None):
+            with self.subTest(pre=pre), tempfile.TemporaryDirectory() as d:
+                td = pathlib.Path(d)
+                src = td / f"tiny-{pre or 'none'}.gguf"
+                out = td / f"tiny-{pre or 'none'}.basalt"
+                _write_synthetic_inkling2_gguf(src, "BF16", pre=pre)
+                r = self._run_convert(src, out)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                m = ModelFile(str(out))
+                meta = json.loads(m.read("meta"))
+                tok_cfg = json.loads(m.read("tokenizer/tokenizer.json"))
+                self.assertEqual(meta["gguf_kv"]["tokenizer.ggml.pre"], "inkling2")
+                self.assertEqual(tok_cfg["pre"], "inkling2")
+                self.assertEqual(tok_cfg["pre_patterns"], tokenizer.INKLING2_PATTERNS)
+
+    @needs_regex
+    def test_unsupported_pretokenizer_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src = td / "tiny-qwen35.gguf"
+            out = td / "tiny-qwen35.basalt"
+            _write_synthetic_inkling2_gguf(src, "BF16", pre="qwen35")
+            r = self._run_convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("unsupported tokenizer.ggml.pre", r.stderr + r.stdout)
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

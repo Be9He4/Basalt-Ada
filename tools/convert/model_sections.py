@@ -15,6 +15,7 @@ import pathlib
 import re
 import struct
 import sys
+import time
 import warnings
 from collections import deque
 from uuid import uuid4
@@ -52,10 +53,19 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
     """Publish a complete pack atomically and respect --force even when another writer finished first."""
     try:
-        if force:
+        if os.name == "nt":
+            # Windows scanners can keep a completed multi-GiB pack open without FILE_SHARE_DELETE.
+            move = os.replace if force else os.rename
+            for attempt in range(121):
+                try:
+                    move(partial, out)
+                    break
+                except OSError as e:
+                    if getattr(e, "winerror", None) != 32 or attempt == 120:
+                        raise
+                    time.sleep(0.5)
+        elif force:
             os.replace(partial, out)
-        elif os.name == "nt":
-            os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
             os.link(partial, out)               # create the destination name only if it is still absent
     except FileExistsError:

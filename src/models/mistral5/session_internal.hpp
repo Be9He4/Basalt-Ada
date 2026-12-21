@@ -61,6 +61,10 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
+/// Grouped gateless products for a decode window or one slice of staged prompt rows.
+void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
+                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
 
@@ -172,7 +176,8 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
