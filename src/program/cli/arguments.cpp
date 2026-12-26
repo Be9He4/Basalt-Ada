@@ -212,6 +212,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
@@ -223,6 +224,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
+        break;
+    case Flag::conversation_cache_park_mode:
+        o.conversation_cache_park_mode = text == "stream" ? CommonOptions::ConversationParkMode::Stream
+                                        : text == "image" ? CommonOptions::ConversationParkMode::Image
+                                                          : CommonOptions::ConversationParkMode::Auto;
         break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
@@ -278,7 +284,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: o.kv_resident = v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
@@ -288,6 +294,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
+    case Flag::prompt_replay: o.prompt_replay = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;
     case Flag::rope_freq_base: o.rope.freq_base = v.real; break;

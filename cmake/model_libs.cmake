@@ -24,6 +24,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
+  src/models/qwen4exp/load/lora.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -53,6 +54,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/session.cpp
   src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/slot_read.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/serve.cpp
   src/models/qwen4exp/serve/solo.cpp
@@ -62,6 +64,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/verify.cpp
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
+  src/models/qwen4exp/cli/loop_adapter.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/refusal.cpp
@@ -78,6 +81,9 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  if(BASALT_CUDA_CC LESS 90)   # (it has no kernels from sm_90 up)
+    list(APPEND _qwen4exp_kernel_archives prefill_f16)
+  endif()
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
@@ -106,6 +112,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  # a record on the wrong device is fenced by draining the stream, not left as a stale event (GPU only)
+  add_executable(qwen4exp_record_event_test tests/models/qwen4exp/serve/record_event_test.cpp)
+  target_include_directories(qwen4exp_record_event_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_record_event_test PRIVATE warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_record_event_test COMMAND qwen4exp_record_event_test)
+  set_tests_properties(qwen4exp_record_event_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(adaptive_swap_test tests/models/qwen4exp/serve/adaptive_swap_test.cpp)
   target_include_directories(adaptive_swap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(adaptive_swap_test PRIVATE warnings)
@@ -114,6 +126,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_verify_table_puts_test COMMAND qwen4exp_verify_table_puts_test)
+  # the weights a layer's read-ahead takes into L2: which matrices, in which order and form, within the room (host only)
+  add_executable(qwen4exp_read_ahead_list_test tests/models/qwen4exp/read_ahead_list_test.cpp)
+  target_include_directories(qwen4exp_read_ahead_list_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_read_ahead_list_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME qwen4exp_read_ahead_list_test COMMAND qwen4exp_read_ahead_list_test)
   add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
@@ -125,9 +142,14 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
   # an image the expert cache cannot lend for is named by what it needs (#2886; host only)
   add_executable(qwen4exp_image_refusal_test tests/models/qwen4exp/serve/image_refusal_test.cpp)
-  target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_image_refusal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_image_refusal_test COMMAND qwen4exp_image_refusal_test)
+  # two-rank TP=2 prompt cancellation barrier and abort/drain handling (#2765; host only)
+  add_executable(qwen4exp_tp_prompt_coord_test tests/models/qwen4exp/serve/tp_prompt_coord_test.cpp)
+  target_include_directories(qwen4exp_tp_prompt_coord_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_tp_prompt_coord_test PRIVATE warnings Threads::Threads)
+  basalt_cpu_test(NAME qwen4exp_tp_prompt_coord_test COMMAND qwen4exp_tp_prompt_coord_test)
   # the elastic-KV regrow publishes only refills whose copies landed (#2822; host only)
   add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
   target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -169,6 +191,20 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dense_i8_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dense_i8_test COMMAND qwen4exp_dense_i8_test)
+  # --lora's three logic tests (host only): a real PEFT-shaped file merges through every stored order; every refusal
+  # names its cause and the metadata outlives its parser; the merge equals an independent reference bit for bit.
+  add_executable(qwen4exp_lora_positive_test tests/models/qwen4exp/lora_positive_test.cpp)
+  target_include_directories(qwen4exp_lora_positive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_positive_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_positive_test COMMAND qwen4exp_lora_positive_test)
+  add_executable(qwen4exp_lora_negative_test tests/models/qwen4exp/lora_negative_test.cpp)
+  target_include_directories(qwen4exp_lora_negative_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_negative_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_negative_test COMMAND qwen4exp_lora_negative_test)
+  add_executable(qwen4exp_lora_differential_test tests/models/qwen4exp/lora_differential_test.cpp)
+  target_include_directories(qwen4exp_lora_differential_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_differential_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_differential_test COMMAND qwen4exp_lora_differential_test)
   # what the DFlash 2 loader accepts from a pack: tensor spans and the shapes it rounds (host only)
   add_executable(qwen4exp_dflash2_checks_test tests/models/qwen4exp/dflash2_checks_test.cpp)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -323,6 +359,7 @@ if(BASALT_MODEL_INKLING2)
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu
   src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu)
+set_target_properties(inkling2_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
@@ -449,7 +486,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
-  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu)
+  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
@@ -473,6 +510,11 @@ if(BUILD_TESTING)
   target_link_libraries(qwen35_checkpoint_round_trip PRIVATE model_qwen35 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
   set_tests_properties(qwen35_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # a run of one-row windows keeps the GDN state: its greedy tokens are one window's picks (a 27B pack; skipped without)
+  add_executable(qwen35_one_row_state_test tests/models/qwen35/one_row_state_test.cpp)
+  target_link_libraries(qwen35_one_row_state_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen35_one_row_state_test COMMAND qwen35_one_row_state_test)
+  set_tests_properties(qwen35_one_row_state_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # a second card's prompt split leaves the session as a read on one card does (27B pack and two GPUs; skipped without)
   add_executable(qwen35_prompt_split_test tests/models/qwen35/prompt_split_test.cpp)
   target_link_libraries(qwen35_prompt_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})

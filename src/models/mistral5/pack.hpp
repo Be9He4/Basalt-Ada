@@ -6,6 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -48,6 +49,10 @@ struct Geometry {
     float v_theta = 10000.f;
     int img_token = 10, img_break = 12, img_end = 13;
 
+    /// The widest product a decode window's scratch holds (session.cpp, ffh and xq).
+    int64_t widest_product() const {
+        return std::max<int64_t>({n_ff, n_ff_exp, (int64_t) n_head * head_dim, 2 * (int64_t) n_embd});
+    }
     int sdsa_layers() const {
         int n = 0;
         for (const Block& b : blocks) n += b.kind == Kind::Sdsa;
@@ -93,5 +98,15 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+// Expert cache admission policy and per-layer slot weights (28 routed layers, then the MTP block) shared by one-card
+// ExpertTier and tensor-mode TpExpertStore.
+constexpr int kAdmitUses = 2;
+constexpr int kClaimsPerRow = 128;
+constexpr int kVictimHalfLife = 256;
+constexpr int kAdmitMargin = 2;
+constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
+                                         0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
+                                         0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 
 }  // namespace basalt::models::mistral5

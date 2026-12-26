@@ -53,7 +53,7 @@ inline constexpr VramReserveDefault kInkling2Reserve = {
 
 inline constexpr VramReserveDefault kMuseglimmerReserve = {
     "museglimmer", 1024, 1024,
-    "the card's spare: the graphs and scratch allocated after the plan",
+    "the card's spare: the graphs and scratch allocated after the plan, and the vision modules' load",
     "1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5"};
 
 inline constexpr VramReserveDefault kGlm5nextReserve = {
@@ -61,7 +61,9 @@ inline constexpr VramReserveDefault kGlm5nextReserve = {
     "nothing beyond the floor: the pass's footprint and its scratch are counted by the model's own floor", ""};
 
 inline constexpr VramReserveDefault kDeepseek41Reserve = {
-    "deepseek41", 0, 0, "nothing: the model's plan counts what it allocates", ""};
+    "deepseek41", 384, 384,
+    "a fixed allowance for the CUDA graphs built while serving, which the model's plan does not count",
+    "384 MiB on DeepSeek V4.1 Flash, on each card of a split"};
 
 inline constexpr VramReserveDefault kErnie55Reserve = {
     "ernie55", 0, 0, "nothing: the model's plan counts what it allocates", ""};

@@ -47,6 +47,24 @@ void ck(cudaError_t e, const char* what) {
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
+// Two values as a byte of E2M1 codes, `lo` in the low nibble, rounded to nearest with ties to the even code (sm_89 has no
+// conversion to E2M1: the same rounding spelled out).
+__device__ __forceinline__ uint32_t e2m1_pair(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned short c;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+        : "=h"(c) : "f"(lo), "f"(hi));   // the first source is the high nibble
+    return (uint32_t) (c & 0xff);
+#else
+    const auto code = [](float v) -> uint32_t {
+        const float a = fabsf(v);
+        const uint32_t m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
+        return m | (v < 0.0f && m ? 8u : 0u);
+    };
+    return code(lo) | (code(hi) << 4);
+#endif
+}
+
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
 // a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
 // NORM: the row is RMSNorm'd first (x * rsqrt(mean(x^2) + eps) * nw), the normed row optionally written to xn (Xn: FP32,
@@ -961,13 +979,10 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
         std::exit(1);
     }
 #if BASALT_CUDA_CC < 100
-    // below sm_100: SwiGLU in fp32 to scratch, then quantize_static rounds it
-    float* f32 = nullptr;
-    ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
-       "swiglu scratch");
-    swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, f32, rows, stream);
-    quantize_static(f32, tokens, rows, rows, input_scale, out, out_gs, stream);
-    ck(cudaFreeAsync(f32, (cudaStream_t) stream), "swiglu scratch");
+    // sm_89: the int8 kernel quantizes the SwiGLU as quantize_static would, in its epilogue
+    const AdaQuant q{(uint8_t*) out, (uint8_t*) out + (size_t) tokens * (size_t) (rows / 2), out_gs, input_scale};
+    launch_ada<true, false, false, true>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, nullptr, rows, nullptr,
+                                         (cudaStream_t) stream, q);
 #else
     Params p{};
     p.gs = gs;

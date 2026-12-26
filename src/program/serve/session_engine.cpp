@@ -12,9 +12,14 @@ int SessionRuntime::init_before_input() {
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+    const int lookup = session().max_lookup_window();
+    const bool timed = session().timed_windows() && !o.reproducible;
+    const bool stabilize = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+                           lookup >= basalt::spec::DraftPolicy::kMaxT &&
+                           session().measured_rounds() && session().copy_drafts();
+    policy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
@@ -25,11 +30,13 @@ int SessionRuntime::init_before_input() {
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
     // and every restore is paid for in major faults.
-    conversations->enable_default_lock();
+    if (o.conversation_cache_page_lock) conversations->enable_default_lock();
     if (o.conversation_cache_disk_mib > 0) {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+        // a replayed read's rows are not a full read's: a server without the option must not resume them
+        if (o.prompt_replay) text += " prompt-replay";
         // the bank steers every row the state holds: its whole contents join the identity, so a conversation
         // saved under another bank, or under none, is never restored; the whole file is hashed, since the sampled
         // helper leaves bytes between its windows unhashed in a large enough bank. A bank that
@@ -41,6 +48,19 @@ int SessionRuntime::init_before_input() {
             bank_hashed = bank.has_value();
             if (bank_hashed) text += " ablate " + std::to_string(*bank);
         }
+        // a merged LoRA adapter steers every weight the conversation's state is computed from, as the bank does: its
+        // whole contents join the identity, and one that does not read in full keeps the disk tier off rather than
+        // restore state another set of weights steered.
+        bool adapter_hashed = true;
+        if (const basalt::model::ModelAdapter* ad = basalt::model::find_adapter(model_.desc().arch); ad != nullptr) {
+            std::string aw, aerr;
+            if (!ad->adapter_identity(o, aw, aerr)) {
+                adapter_hashed = false;
+                basalt::log::warn("basalt serve", "conversation cache on disk off: %s", aerr.c_str());
+            } else if (!aw.empty()) {
+                text += " " + aw;
+            }
+        }
         const uint64_t identity = basalt::core::conversation_store_hash_file(
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
@@ -48,6 +68,8 @@ int SessionRuntime::init_before_input() {
         if (!bank_hashed) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: the direction bank %s did not read in full",
                               o.ablate_file.c_str());
+        } else if (!adapter_hashed) {
+            // named above, where the adapter failed to read in full
         } else if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
@@ -56,9 +78,11 @@ int SessionRuntime::init_before_input() {
             conversations->set_spill(true);
             const auto st = disk.stats();
             basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, indexed in "
-                              "%.0f ms", o.conversation_cache_dir.c_str(), st.files, (double) st.bytes / 1073741824.0,
+                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                              "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
+                              (double) st.bytes / 1073741824.0,
                               (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
+                              park_mode_text(),
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }

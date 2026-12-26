@@ -4,6 +4,7 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
+#include "models/qwen4exp/load/lora_internal.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -28,6 +29,7 @@ constexpr const char* kPrefix = "qwen4exp.";
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return "qwen4exp"; }
+    uint64_t default_full_attention_interval() const override { return 4; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -48,7 +50,9 @@ public:
     // or a context the elastic base covers) holds every slot's cells whole.
     bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool split = gb != std::string::npos &&
+                           (o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0 ||
+                            o.gpu_mode.compare(gb, ge - gb + 1, "tensor") == 0);   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic;
@@ -61,8 +65,9 @@ public:
     size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
 #endif
 
-    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
-    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
+    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
+    // tensor: two cards, each with half of every layer (experts split along their ff rows)
+    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
@@ -89,6 +94,21 @@ public:
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
+    }
+    // --lora merges an adapter into the pack's weights at start: a conversation saved under one adapter must never be
+    // restored under another, so what the merge consumed joins the disk store's identity - the hash of exactly the
+    // bytes read during load plus the effective rank and alpha. Without that snapshot (identity queried before any
+    // merge ran) the disk tier stays off rather than name weights nothing merged.
+    bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const override {
+        const auto& qo = static_cast<const Options&>(o);
+        if (qo.lora_path.empty()) return true;
+        const std::optional<lora_internal::AppliedAdapter> snap = lora_internal::applied_adapter();
+        if (!snap) {
+            err = "the LoRA adapter " + qo.lora_path + " left no merge snapshot to identify";
+            return false;
+        }
+        words = lora_internal::applied_adapter_words(*snap);
+        return true;
     }
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {

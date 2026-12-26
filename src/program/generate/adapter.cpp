@@ -46,39 +46,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 namespace cli = basalt::program::cli;
 
-// The name of the engine's expert profile for a model (data/profiles/<key>.prof).
-std::string profile_key(const basalt::core::Json& meta) {
-    using T = basalt::core::Json::Type;
-    const basalt::core::Json* kv = meta.get("gguf_kv");
-    const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
-    if (arch == nullptr || !arch->is_string() || arch->s.empty()) return {};
-    // the counts under the architecture's own prefix, or under the one other prefix a converter wrote them with
-    std::string prefix = arch->s;
-    if (kv->get(prefix + ".block_count") == nullptr) {
-        prefix.clear();
-        for (const auto& [name, v] : kv->members) {
-            const size_t at = name.size() > 12 ? name.size() - 12 : std::string::npos;
-            if (at == std::string::npos || name.compare(at, 12, ".block_count") != 0) continue;
-            if (!prefix.empty()) return {};
-            prefix = name.substr(0, at);
-        }
-    }
-    const basalt::core::Json* nl = kv->get(prefix + ".block_count");
-    const basalt::core::Json* ne = kv->get(prefix + ".expert_count");
-    if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    uint64_t n_layers = nl->u64();
-    const basalt::core::Json* nn = kv->get(prefix + ".nextn_predict_layers");
-    if (nn != nullptr && nn->type == T::Int && !nn->neg) {
-        const uint64_t nextn = nn->u64();
-        const basalt::core::Json* iv = kv->get(prefix + ".full_attention_interval");
-        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
-        if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
-        if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
-            n_layers -= nextn;
-    }
-    return arch->s + "-" + std::to_string(n_layers) + "x" + std::to_string(ne->u64());
-}
-
 int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
     return 1;
@@ -420,19 +387,19 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
-    const std::string key = profile_key(model_file.meta());
-    {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
-        std::vector<std::string> need;
-        for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
-        }
-        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
+    const std::string key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
+                                                          adapter.block_count_has_nextn());
+    const bool own_profile = o.expert_profile.empty() && adapter.shipped_profile_by_default();
+    {   // what the engine ships for this pack must be there, the main one only where the start reads it
+        const std::string miss = basalt::core::missing_shipped_profile(
+            basalt::platform::install_root() + "/data/profiles",
+            basalt::core::profiles_read(adapter.shipped_profiles(key), key, own_profile));
         if (!miss.empty()) {
             err = miss;
             return false;
         }
     }
-    if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
+    if (own_profile) {   // the engine's own for this model, when it ships one
         const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
@@ -446,6 +413,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.peer_reserve_given = o.peer_reserve_given;
     lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
+    lreq.prompt_replay = o.prompt_replay;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
@@ -597,6 +565,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
         return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+    } catch (const std::bad_alloc&) {
+        return fatal_start_error("out of memory: the host refused an allocation" + basalt::platform::commit_headroom_note());
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

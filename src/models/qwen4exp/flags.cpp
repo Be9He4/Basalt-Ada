@@ -31,6 +31,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
+    case Flag::lora: o.lora_path = text; break;
     case Flag::ple_row_cache: o.ple_row_cache = value.number; break;
     case Flag::ple_inflight: o.ple_inflight = (int) value.number; break;
     case Flag::ple_delay_us: o.ple_delay_us = value.real; break;
@@ -83,6 +84,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;
+    case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
@@ -121,6 +123,11 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
         break;
     }
+    case Flag::loop: o.loop_path = text; break;
+    case Flag::loop_depth: o.loop_depth = value.number; break;
+    case Flag::loopcd_ref: o.loopcd_ref = text; break;
+    case Flag::loopcd_omega: o.loopcd_omega = (float) value.real; break;
+    case Flag::loopcd_outlier_thresh: o.loopcd_outlier_thresh = (float) value.real; break;
     case Flag::ablate: o.ablate_file = text; break;
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
@@ -130,6 +137,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
+    case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
     case Flag::resident_experts:

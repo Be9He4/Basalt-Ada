@@ -140,7 +140,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // graph launch starts the collapse's branch first)
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     } else {
         // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
         if (engram_at(0))
@@ -168,7 +169,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
              hc_ws_, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
@@ -215,6 +217,7 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // these rows run every layer, from pos on
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
@@ -254,6 +257,7 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
 // than `pos` drops out of the n-gram history.
 void Session::sync_rewind(int64_t pos) {
     last_drawn_.drawn = false;
+    ring_top_ = pos == 0 ? 0 : std::max(ring_top_, (int64_t) hist_.size());   // a save shortens what is held too
     if (pos == 0) {
         whole_from_ = 0;
         kv_valid_ = 0;
@@ -279,10 +283,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!may_go(pos)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();

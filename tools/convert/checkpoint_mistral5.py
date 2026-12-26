@@ -11,8 +11,10 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
                           from BF16
                         - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
+                        - vision tower matrices (layers, merger, adapters): Q8_0 (type 8), blocks of 32 with an fp16
+                          scale, one rounding from BF16; the loader still reads the older packs' BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
-                          vision tower: BF16 as stored
+                          the patch embedding: BF16 as stored
                         - norms, convolutions, decays, residual logits, router biases: F32
   tokenizer/*, meta   from params.json and tekken.json (tiktoken ranks as byte-level BPE merges)
 
@@ -24,6 +26,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -37,7 +40,7 @@ import numpy as np
 import checkpoint as C
 import model_sections as S
 from checkpoint_experts import mxfp4_rows
-from fp8_fp4_codecs import _e4m3_f32_into
+from fp8_fp4_codecs import mxfp8_scaled
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -45,7 +48,8 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -63,43 +67,6 @@ def _pread(path: str, off: int, n: int) -> bytes:
 def bf16_to_f32(raw: bytes, shape) -> np.ndarray:
     u = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << np.uint32(16)
     return u.view(np.float32).reshape(shape)
-
-
-def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
-    """[rows][K] values as MXFP8 (type 46). `scales` [rows][K/32] power-of-two FP32 scales (the release's), or None for
-    the smallest power of two that brings each 32 values' largest magnitude within E4M3's 448. Codes round to nearest
-    even, saturating at 448."""
-    rows, K = x.shape
-    if K % 128:
-        raise S.ConvertError(f"an MXFP8 matrix has a multiple of 128 columns, not {K}")
-    b = np.ascontiguousarray(x, dtype=np.float32).reshape(rows, K // 32, 32)
-    if not np.isfinite(b).all():
-        raise S.ConvertError("non-finite weight")
-    if scales is None:
-        amax = np.abs(b).max(axis=2)
-        au = amax.view(np.uint32)
-        exp = (au >> np.uint32(23)).astype(np.int32)
-        mant = au & np.uint32(0x7FFFFF)
-        e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
-        e = np.clip(e, -127, 127)
-    else:
-        s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
-        bits = s.view(np.uint32)
-        exp = bits >> np.uint32(23)
-        if ((bits & np.uint32(0x807FFFFF)) != 0).any() or (exp == 0).any() or (exp == 255).any():
-            raise S.ConvertError("an MXFP8 scale is not a positive power of two")
-        e = exp.astype(np.int32) - 127
-    work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
-    np.clip(work, -448.0, 448.0, out=work)
-    flat = work.reshape(-1)
-    codes = np.empty(flat.size, dtype=np.uint8)
-    step = min(flat.size, 1 << 16)
-    _e4m3_f32_into(flat, codes, np.empty(step, np.uint32), np.empty(step, np.uint32), np.empty(step, np.uint32),
-                   np.empty(step, np.bool_), keep_neg_zero=False)
-    out = np.empty((rows, K // 128, 132), dtype=np.uint8)
-    out[:, :, :4] = (e + 127).astype(np.uint8).reshape(rows, K // 128, 4)
-    out[:, :, 4:] = codes.reshape(rows, K // 128, 128)
-    return out.tobytes()
 
 
 class Checkpoint:
@@ -126,6 +93,9 @@ class Checkpoint:
                 if k in self.t:
                     raise S.ConvertError(f"{p}: duplicate tensor {k}")
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
+                size = ITEM_BYTES.get(v["dtype"])
+                if size and math.prod(v["shape"]) * size != b - a:   # a read by rows would run into the next tensor
+                    raise S.ConvertError(f"{k}: {b - a} bytes for {v['dtype']} {v['shape']}")
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
@@ -211,6 +181,11 @@ class Geometry:
         self.idx_dim = int(dsa["head_dim"])
         self.vocab = int(prm["vocab_size"])
         self.mtp = prm.get("mtp") or {}
+        layers = int(self.mtp.get("n_layers") or 0)
+        if layers > 1:   # one block is converted and one is what the engine runs
+            raise S.ConvertError(f"params.json: mtp.n_layers is {layers}, expected at most 1")
+        if layers == 0:
+            self.mtp = {}
 
 
 def _f32(ck, name):
@@ -225,8 +200,11 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, vision_type: str = "Q8_0"):
+        if vision_type not in ("Q8_0", "BF16"):
+            raise S.ConvertError(f"vision matrices: {vision_type!r}, expected Q8_0 or BF16")
         self.ck, self.g = ck, g
+        self.vision_type = vision_type
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
@@ -315,6 +293,17 @@ class Plan:
         self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
                  "mxfp8_own" if own else "mxfp8_release")
 
+    def q8_0_cat(self, name, srcs, rows, cols):
+        """Q8_0 (ggml blocks of 32: an fp16 scale then 32 int8 codes, 34 bytes) from BF16 rows, one rounding."""
+        if cols % 32:
+            raise S.ConvertError(f"{name}: {cols} columns, Q8_0 needs a multiple of 32")
+        for s, r in zip(srcs, rows):
+            self.ck.need(s, "BF16", [r, cols])
+
+        def fn():
+            return b"".join(S.q8_0(self.ck.values(s)) for s in srcs)
+        self.add(name, "Q8_0", [sum(rows), cols], fn, "q8_0")
+
     def sdsa(self, b, p, H, q_rows, g):
         a = p + "attention."
         self.mx(b + "attn_qkv", [a + "wq.weight", a + "wk.weight", a + "wv.weight"],
@@ -348,26 +337,28 @@ class Plan:
         ps = int(ve["patch_size"])
         self.bf16("v.patch_embd", "vision_encoder.patch_conv.weight", [W, 3, ps, ps])
         self.f32("v.ln_pre", "vision_encoder.ln_pre.weight", [W])
+        # a pack made before the tower was quantized holds its matrices BF16; --verify follows the pack's type
+        mat = self.q8_0_cat if self.vision_type == "Q8_0" else self.bf16_cat
         for l in range(int(ve["num_hidden_layers"])):
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
             self.f32(b + "attn_norm", p + "attention_norm.weight", [W])
             self.f32(b + "ffn_norm", p + "ffn_norm.weight", [W])
-            self.bf16_cat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
-                                           p + "attention.wv.weight"], [W, W, W], W)
-            self.bf16(b + "attn_out", p + "attention.wo.weight", [W, W])
-            self.bf16_cat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
-            self.bf16(b + "ffn_down", p + "feed_forward.w2.weight", [W, F])
+            mat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
+                                 p + "attention.wv.weight"], [W, W, W], W)
+            mat(b + "attn_out", [p + "attention.wo.weight"], [W], W)
+            mat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
+            mat(b + "ffn_down", [p + "feed_forward.w2.weight"], [W], F)
         m = int(ve["spatial_merge_size"])
         self.f32("v.pre_proj_norm", "pre_mm_projector_norm.weight", [W])
-        self.bf16("v.merger", "patch_merger.merging_layer.weight", [W, W * m * m])
-        self.bf16("v.adapter_in", "vision_language_adapter.w_in.weight", [self.g.n_embd, W])
-        self.bf16("v.adapter_out", "vision_language_adapter.w_out.weight", [self.g.n_embd, self.g.n_embd])
+        mat("v.merger", ["patch_merger.merging_layer.weight"], [W], W * m * m)
+        mat("v.adapter_in", ["vision_language_adapter.w_in.weight"], [self.g.n_embd], W)
+        mat("v.adapter_out", ["vision_language_adapter.w_out.weight"], [self.g.n_embd], self.g.n_embd)
 
     # ---- bytes
     @staticmethod
     def type_bytes(type_name, shape):
         n = int(np.prod(shape))
-        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
+        return {"F32": 4 * n, "Q8_0": n // 32 * 34, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
     def mx_jobs(self, spec):
         _, srcs, rows, cols, own = spec
@@ -392,7 +383,7 @@ def drain_on_convert_error(pool):
 def _job(args):
     kind = args[0]
     if callable(kind):
-        return kind(args[1])
+        return kind(*args[1:])
     if kind == "experts":
         out = []
         for label, spec in args[1]:
@@ -421,29 +412,28 @@ def _job(args):
 class Experts:
     """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, *, mtp_only=False):
+    def __init__(self, ck: Checkpoint, g: Geometry, *, mtp_only: bool = False):
         self.ck, self.g = ck, g
         self.up_row = g.latent // 32 * 17
         self.d_row = g.ff_exp // 32 * 17
         self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
-        self.prefixes = [] if mtp_only else [f"layers.{i}." for i in g.moe]
-        if g.mtp:
-            self.prefixes.append("mtp_layers.0.")
+        self.prefixes = (["mtp_layers.0."] if (mtp_only and g.mtp) else []) if mtp_only else (
+            [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else []))
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
+            for e in range(g.n_expert):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
-            self.layers.append((li, MXFP4, MXFP4, off, self.blob_bytes))
+            self.layers.append((li, off, self.blob_bytes))
             off += self.blob_bytes * g.n_expert
         self.total = off
 
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
-        return (head + "".join(f"{l} {up} {dn} {o} {b}\n" for l, up, dn, o, b in self.layers)).encode()
+        return (head + "".join(f"{row[0]} {row[1]} {row[2]} {row[3]} {row[4]}\n" if len(row) == 5 else f"{row[0]} {MXFP4} {MXFP4} {row[1]} {row[2]}\n" for row in self.layers)).encode()
 
     def jobs(self):
         g = self.g
@@ -616,13 +606,6 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
             kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
-
-    def tensor_chunks(fn, label, size):
-        data = fn()
-        if len(data) != size:
-            raise S.ConvertError(f"{label}: {len(data)} bytes, expected {size}")
-        yield data
-
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -652,7 +635,10 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
                             yield blob
                     parts.append(Stream(nbytes, mx_chunks()))
                 else:
-                    parts.append(Stream(nbytes, tensor_chunks(fn, name_, nbytes)))
+                    data = fn()
+                    if len(data) != nbytes:
+                        raise S.ConvertError(f"{name_}: {len(data)} bytes, expected {nbytes}")
+                    parts.append(data)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             for (name_, type_name, shape, _, how), off in zip(plan.items, offs):
@@ -676,7 +662,7 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
                     **({"gguf": "Native up/down blocks, dense projections converted to MXFP8 or BF16",
                         "mtp": "Released MXFP4 experts"} if gguf_paths else {
-                        "experts_mxfp4": "E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                        "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
                         "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
                         "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                     }),

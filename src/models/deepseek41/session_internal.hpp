@@ -62,7 +62,7 @@ namespace session_detail {
 
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
-constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
+constexpr int kStqStepTailTokens = 128; // the same for STQ/EXL3 packs; DsModel::cpu_share() lowers it for a short prompt
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 
@@ -79,8 +79,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -198,6 +202,7 @@ public:
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -412,8 +417,8 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
@@ -427,6 +432,22 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
+    int replay_layer_ = 0;
+    int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
+    bool may_go(int64_t pos) {
+        ring_top_ = std::max(ring_top_, (int64_t) hist_.size());   // before a step back shortens what is held
+        return prefillp::may_resume(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+    }
+    void set_replay_floor(int64_t floor) {
+        if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held
+        if (floor > 0 && floor < replay_floor_)   // rows from before it lower it, and with it where a state is saved from
+            whole_from_ = prefillp::whole_from(0, kWindow, floor, kWindowSlots - kWindow);
+        if (floor == 0 || floor > replay_floor_) ring_top_ = 0;   // a new sequence, or a read whose replay rewrites every ring slot
+        replay_floor_ = floor;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) op_[(size_t) c]->window_floor(floor, replay_layer_);
+    }
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},

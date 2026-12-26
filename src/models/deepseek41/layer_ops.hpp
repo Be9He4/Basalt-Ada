@@ -76,6 +76,9 @@ public:
         err = "deepseek41: this layer ops implementation has no batched compressor";
         return false;
     }
+    /// Windows of `layer` and the ones after it start at `floor` at the earliest, in decode and in prompt chunks
+    /// (--prompt-replay; 0 = whole windows).
+    virtual void window_floor(int64_t floor, int layer) { (void) floor; (void) layer; }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
@@ -99,6 +102,10 @@ public:
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
+    /// The bytes trim_to(0) returns to this card's KV pool.
+    virtual uint64_t kv_pool_held() const { return kv_backing(); }
+    /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
+    virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }

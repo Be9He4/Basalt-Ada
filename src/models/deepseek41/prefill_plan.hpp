@@ -20,9 +20,12 @@ constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one'
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
+constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
+constexpr size_t kFileBanks = 4;                   // two for read-ahead, two for the router's remaining misses
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
@@ -43,8 +46,92 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
-/// `held`: the positions read. Forward and the start need nothing behind them.
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+/// --prompt-replay: the layers from the skip layer on run only a read's last `rows` rows, and the `rewind` positions their
+/// window rings can step back, with their windows clipped there. The first position they run; 0 = off, or where the exact cut
+/// (`exact`, far_below) already starts as late.
+inline int64_t replay_from(int64_t stop, int64_t rows, int64_t rewind, int64_t exact) {
+    if (rows <= 0) return 0;
+    const int64_t from = stop - rows - rewind;
+    return from > std::max<int64_t>(exact, 0) ? from : 0;
+}
+/// The floor of those layers' windows after a piece at `pos0` that skips up to `from` (0 or not past pos0: it skips nothing).
+/// The rows behind a floor were never written, so no window may reach back over it.
+inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return from > pos0 ? from : std::min(floor, pos0); }
+/// whole_from() of a read with a floor: a state is saved only a full window past it (a restore drops the floor), and the
+/// `rewind` positions its rings may step back.
+inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
+    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
+}
+/// `held`: the furthest position written. Forward and the start need nothing behind them. Under a floor a step back in place
+/// goes no further than the floor and `deepest`: before that the unclipped layers' rings hold later rows.
+inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0, int64_t deepest = 0) {
+    return pos == 0 || pos >= held || pos >= (floor > 0 ? std::max(floor, deepest) : whole);
+}
+
+// A direct read can land in a pinned slot if both ends round out inside the expert
+// section. Otherwise FileReads handles the unaligned ends in its own scratch.
+struct FileSpan { uint64_t offset, bytes, skip; };
+
+inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, uint64_t bytes, uint64_t align) {
+    const uint64_t skip = offset % align, start = offset - skip;
+    const uint64_t whole = (skip + bytes + align - 1) / align * align;
+    if (start >= section && whole <= length && start - section <= length - whole) return {start, whole, skip};
+    return {offset, bytes, 0};
+}
+
+inline uint64_t file_stride(uint64_t largest, uint64_t align) {
+    return ((largest + align - 1) / align + 1) * align;
+}
+
+// Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
+inline int file_pieces(uint64_t slot, uint64_t align) {
+    if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
+    const uint64_t need = file_stride(slot, align) * kFileBanks * kFileBatch;
+    return (int) ((need + slot - 1) / slot);
+}
+
+// Two launches share these slots. A short layer leaves less time to copy before its first product.
+struct EarlyExperts {
+    static constexpr int kSlots = 2 * kStageExperts;
+    // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
+    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
+
+    struct Slot {
+        int expert = -1;
+        const uint8_t* src = nullptr;
+        uint8_t* dst = nullptr;
+
+        bool ready(uint64_t group, int e, const uint8_t* pinned) const {
+            return group < 2 && expert == e && src == pinned;
+        }
+    };
+    Slot slots[kSlots];
+
+    // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
+    void match(const std::vector<int>& used, int first) {
+        const auto end = used.begin() + std::min<size_t>(used.size(), first + kStageExperts);
+        Slot ordered[kSlots];
+        uint8_t* spare[kSlots];
+        int n = 0;
+        for (const Slot& s : slots) {
+            // An empty slot has expert -1, which no routed ID equals.
+            const auto it = std::lower_bound(used.begin(), end, s.expert);
+            if (it != end && *it == s.expert) {
+                const int i = (int) (it - used.begin());
+                Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
+                if (!dest.src) {
+                    dest = s;
+                    continue;
+                }
+            }
+            spare[n++] = s.dst;
+        }
+        for (int i = kSlots - 1; i >= 0; --i) {
+            slots[i] = ordered[i];
+            if (!slots[i].src) slots[i].dst = spare[--n];
+        }
+    }
+};
 
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
@@ -78,9 +165,10 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
+    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ).
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const uint64_t stages = d.stq_dq_bytes > 0 ? (uint64_t) kStqStages : 2ull;
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
@@ -149,6 +237,24 @@ struct StqPeerItem {
     uint64_t bytes = 0;
     bool from_ram = true;  ///< false when offloading a main-VRAM expert to an idle split partner
 };
+
+/// How many of a short STQ read's experts the CPU takes, fewest rows first (`rows`: their row counts, ascending), out of
+/// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
+/// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
+/// while one expert is staged and computed on the card.
+constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.06;
+inline size_t stq_cpu_take(const std::vector<int>& rows, int off_card, int workers, int job_rows, int max_rows) {
+    double work = 0;
+    int total = 0;
+    size_t n = 0;
+    for (; n < rows.size(); ++n) {
+        const int r = rows[n];
+        work += (r + job_rows - 1) / job_rows + kStqRowWork * r;
+        total += r;
+        if (total > max_rows || work > kStqStagedWork * workers * (off_card - (int) n - 1)) break;
+    }
+    return n;
+}
 
 struct StqPeerSplit {
     bool peer_f16_ok = false;      ///< true when peer receives zero fused (<= fused_rows) experts and can copy FP16 x

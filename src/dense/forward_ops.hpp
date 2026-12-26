@@ -332,7 +332,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
-    if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+    if (kOneRowAlt && T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
 #if BASALT_CUDA_CC >= 90
     kernels::dec_gdn_rec(a, T, s);
 #else
@@ -674,10 +674,12 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+        // an F8 or NVFP4-planes product applies its tensor scale itself (post_scale is null for those), as the decode
+        // window's products do: applied again here it would square the scale and all but delete the shared expert
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
-        if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
+        if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
